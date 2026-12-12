@@ -4,6 +4,7 @@
 #include <set>
 
 #include "content.h"
+#include "export_log.h"   // 07.12.2026 (S109): ExportLog, write_png
 #include "library.h"
 #include "model_out.h"
 
@@ -24,20 +25,7 @@ struct ExportOptions {
     std::string room_part;
 };
 
-struct ExportLog {
-    std::mutex mu;
-    std::vector<std::string> lines;
-    std::atomic<int> done{0}, total{0}, errors{0};
-    std::atomic<bool> cancel{false}, running{false};
-    std::string current;
-    void add(const std::string& s) {
-        std::lock_guard<std::mutex> lk(mu);
-        lines.push_back(s);
-    }
-};
-
 void create_source_tree(const fs::path& source_root);
-bool write_png(const fs::path& p, int w, int h, const uint32_t* rgba);
 
 class Exporter {
 public:
@@ -91,5 +79,9 @@ fs::path sample_wav_path(const fs::path& root, const LibSample& s);
 // данные комнаты в JSON (collision, cameras, triggers, texts, script) — то же, что пишет выгрузка; only - одна часть
 // (collision, cameras, footsteps, enemies, items, doors, zones, texts, script), пусто - все
 void write_room_json(const fs::path& dir, const FileContent& c, const std::string& only = std::string());
+// 01.11.2026 (4.2.12): cameras.json of the room's camera records (68 bytes each: `raw` plus the named fields)
+json room_cameras_json(const std::string& stem, const std::vector<CameraRec>& recs);
+// 01.11.2026 (4.2.13): collision.json of a room's collision (17 rows of floors and walls)
+json room_collision_json(const std::string& stem, const Collision& coll);
 
 }  // namespace dc

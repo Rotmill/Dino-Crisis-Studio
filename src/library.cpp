@@ -1,13 +1,13 @@
 #include "library.h"
 
-#include "placement.h"
-#include "synth.h"
-
 #include <algorithm>
 #include <cstring>
 #include <map>
+#include <memory>
 #include <set>
 #include <unordered_map>
+
+#include "workers.h"   // 08.12.2026 (S112): work_in_order
 
 namespace dc {
 
@@ -380,14 +380,19 @@ std::vector<int> Library::meshes_of(const std::string& cat) const {
     return v;
 }
 
-void Library::build(Disc& d, std::atomic<int>* done, std::atomic<int>* total) {
+// 08.12.2026 (S112): the files read and analysed on every core (workers.h: work_in_order), the hashes of their textures there
+// too, taken in their order on this thread - the same catalog as one file after another
+void Library::build_core(Disc& d, std::atomic<int>* done, std::atomic<int>* total,
+                         const std::function<void(const DiscFile*, FileContent&)>& more,
+                         const std::function<void(int, int)>& step) {
     actors.clear(); meshes.clear(); sets.clear(); motions.clear(); samples.clear(); songs.clear(); rooms.clear(); chars.clear();
     scene_motions.clear(); tex_owner.clear(); file_actors_.clear(); spawns_.clear();
     motion_by_name_.clear(); motion_by_place_.clear();
     std::unordered_map<uint64_t, int> motkey;
     std::vector<const DiscFile*> files;
     for (auto& f : d.files)
-        if (f.cat == "characters" || f.cat == "rooms" || f.cat == "doors" || f.cat == "sound\\bgm" || (f.cat == "screens" && !f.stream))
+        if (f.cat == "characters" || f.cat == "rooms" || f.cat == "doors" ||
+            (more && (f.cat == "sound\\bgm" || (f.cat == "screens" && !f.stream))))   // (S109) sounds and screens - for more only
             files.push_back(&f);
     // CORE первым, затем костюмы, оружие, комнаты, переходы — порядок имён и «первого файла»
     auto rank = [](const DiscFile* f) {
@@ -404,47 +409,68 @@ void Library::build(Disc& d, std::atomic<int>* done, std::atomic<int>* total) {
     });
     if (total) *total = (int)files.size();
     species.clear();
-    std::unordered_map<uint64_t, int> akey, skey, mkey, smpkey, songkey;
-    std::map<std::string, int> kind_n;
-    for (const DiscFile* f : files) {
+    pieces.clear();
+    std::unordered_map<uint64_t, int> akey, skey, mkey;
+    // a file read on a thread of the work: its content and the hashes of its textures (crops_for_mesh, crops_for_model: the
+    // room's body and the meshes below, the models); without more - only what the catalog takes kept (the blocks, meshes,
+    // models, motions), the rest given back there
+    struct Read {
         FileContent c;
+        bool ok = false;                                   // analysed, a container
+        std::vector<std::vector<std::string>> mesh_tex;    // by c.meshes
+        std::vector<std::vector<std::string>> actor_tex;   // by c.actors
+    };
+    const int nf = (int)files.size();
+    // each made by its work, gone at its turn: only the files in work hold their content (a FileContent holds its VRAM, 1 MB,
+    // from the start - one for every file at once was 236 MB to the textures' catalog, 420 MB with more)
+    std::vector<std::unique_ptr<Read>> reads((size_t)nf);
+    auto hashes = [](std::vector<TexCrop>&& cr) {
+        std::vector<std::string> h;
+        h.reserve(cr.size());
+        for (auto& x : cr) h.push_back(std::move(x.hash));
+        return h;
+    };
+    work_in_order(nf, 0, [&](int fidx) {
+        const DiscFile* f = files[(size_t)fidx];
+        reads[(size_t)fidx].reset(new Read);
+        Read& rd = *reads[(size_t)fidx];
+        FileContent& c = rd.c;
+        if (!analyze(d, *f, c) || !c.container) return;
+        rd.ok = true;
+        if (f->cat == "sound\\bgm" || f->cat == "screens") return;
+        rd.mesh_tex.resize(c.meshes.size());
+        rd.actor_tex.resize(c.actors.size());
+        if (c.is_room)
+            for (size_t mi = 0; mi < c.meshes.size(); mi++)
+                if (c.meshes[mi].kind == "room" && c.meshes[mi].block >= 0) {
+                    rd.mesh_tex[mi] = hashes(crops_for_mesh(c.vram, c.meshes[mi].tris));
+                    break;
+                }
+        for (size_t mi = 0; mi < c.meshes.size(); mi++) {
+            const MeshPart& mp = c.meshes[mi];
+            if (mp.block >= 0 && !mp.hdrs.empty() && mp.kind != "room") rd.mesh_tex[mi] = hashes(crops_for_mesh(c.vram, mp.tris));
+        }
+        for (size_t ai = 0; ai < c.actors.size(); ai++)
+            if (c.actors[ai].block >= 0) rd.actor_tex[ai] = hashes(crops_for_model(c.vram, c.actors[ai].model));
+        if (!more) {
+            Bytes().swap(c.raw);
+            std::vector<DatEntry>().swap(c.ents);
+            std::vector<uint16_t>().swap(c.vram.px);
+            std::vector<Upload>().swap(c.uploads);
+            std::vector<SoundBank>().swap(c.banks);
+            std::vector<SeqData>().swap(c.seqs);
+            std::vector<ImagePart>().swap(c.images);
+        }
+    }, [&](int fidx) {
+        const DiscFile* f = files[(size_t)fidx];
+        const std::unique_ptr<Read> held = std::move(reads[(size_t)fidx]);   // work(i) made it (its exception: no turn)
+        Read& rd = *held;
+        FileContent& c = rd.c;
         if (done) (*done)++;
-        if (!analyze(d, *f, c) || !c.container) continue;
-        // звук: сэмплы банков (ключ — байты ADPCM от начала до блока с меткой конца, как dc_mods.c) и мелодии
-        const bool bgm = f->cat == "sound\\bgm";
-        for (size_t bi = 0; bi < c.banks.size(); bi++) {
-            const SoundBank& sb = c.banks[bi];
-            if (sb.body_entry < 0) continue;
-            const DatEntry& be = c.ents[sb.body_entry];
-            if ((size_t)be.offset + be.size > c.raw.size()) continue;
-            const uint8_t* body = &c.raw[be.offset];
-            for (size_t si = 0; si < sb.vab.samples.size(); si++) {
-                const VabSample& s = sb.vab.samples[si];
-                if (s.off >= be.size) continue;
-                uint32_t nbytes = 0;
-                for (uint32_t b = s.off; b + 16 <= be.size; b += 16) { nbytes += 16; if (body[b + 1] & 1) break; }
-                const uint64_t h = fnv(kFnv0, body + s.off, nbytes) ^ ((uint64_t)nbytes << 1);
-                LibPlace pl{f, -1, 0, 0, (int)bi};
-                auto it = smpkey.find(h);
-                if (it != smpkey.end()) { samples[it->second].also.push_back(pl); continue; }
-                LibSample ls;
-                ls.at = pl; ls.bank = (int)bi; ls.index = (int)si; ls.nbanks = (int)c.banks.size(); ls.hash = h; ls.bgm = bgm;
-                ls.secs = (double)s.pcm.size() / std::max(1, sample_rate_for(s, !bgm));
-                smpkey[h] = (int)samples.size();
-                samples.push_back(ls);
-            }
-        }
-        for (size_t qi = 0; qi < c.seqs.size(); qi++) {
-            const uint64_t k = song_key(c.seqs[qi].data.data(), c.seqs[qi].data.size());
-            LibPlace pl{f, -1, 0, 0, (int)qi};
-            auto it = songkey.find(k);
-            if (it != songkey.end()) { songs[it->second].also.push_back(pl); continue; }
-            LibSong sg;
-            sg.at = pl; sg.index = (int)qi; sg.key = k;
-            songkey[k] = (int)songs.size();
-            songs.push_back(sg);
-        }
-        if (bgm || f->cat == "screens") continue;
+        if (step) step(fidx + 1, nf);
+        if (!rd.ok) return true;
+        if (more) more(f, c);   // 07.12.2026 (S109): sounds, songs, still pieces, enemies (library_more.cpp)
+        if (f->cat == "sound\\bgm" || f->cat == "screens") return true;
         // тело комнаты: ключи групп
         if (c.is_room)
             for (auto& m : c.meshes)
@@ -452,7 +478,7 @@ void Library::build(Disc& d, std::atomic<int>* done, std::atomic<int>* total) {
                     LibRoom r;
                     r.f = f;
                     for (uint32_t h : m.hdrs) r.keys.push_back(group_key_blk(c.blocks[m.block].data, c.blocks[m.block].dest, h, false));
-                    for (auto& cr : crops_for_mesh(c.vram, m.tris)) r.tex.push_back({cr.hash, f, 10000 + (int)(&m - &c.meshes[0])});
+                    for (auto& h : rd.mesh_tex[(size_t)(&m - &c.meshes[0])]) r.tex.push_back({h, f, 10000 + (int)(&m - &c.meshes[0])});
                     rooms.push_back(std::move(r));
                     break;
                 }
@@ -516,9 +542,9 @@ void Library::build(Disc& d, std::atomic<int>* done, std::atomic<int>* total) {
                 actors.push_back(std::move(la));
             }
             // текстуры этого места: та же модель в другой комнате бывает в другой раскраске — своя картинка
-            for (auto& cr : crops_for_model(c.vram, a.model)) {
+            for (auto& h : rd.actor_tex[ai]) {
                 auto& tv = actors[idx].tex;
-                if (std::none_of(tv.begin(), tv.end(), [&](const LibTex& t) { return t.hash == cr.hash; })) tv.push_back({cr.hash, f, (int)ai});
+                if (std::none_of(tv.begin(), tv.end(), [&](const LibTex& t) { return t.hash == h; })) tv.push_back({h, f, (int)ai});
             }
             // движения файла с тем же числом костей — этой модели
             for (int si : file_sets)
@@ -532,60 +558,6 @@ void Library::build(Disc& d, std::atomic<int>* done, std::atomic<int>* total) {
                 if (sets[si].nbones == 15)
                     for (auto& la : actors)
                         if (la.kind == "regina" && std::find(la.sets.begin(), la.sets.end(), si) == la.sets.end()) la.sets.push_back(si);
-        // команды появления комнаты (20/59/5B): модель и таблица её движений — кто какие движения играет
-        if (c.is_room) {
-            std::map<uint32_t, std::pair<int, int>> hdr2m;
-            for (size_t si = 0; si < c.motion_sets.size(); si++) {
-                const MotionSet& ms = c.motion_sets[si];
-                if (ms.block < 0 || ms.ext) continue;
-                for (size_t mi = 0; mi < ms.motions.size(); mi++) hdr2m[c.blocks[ms.block].dest + ms.motions[mi].hdr] = {(int)si, (int)mi};
-            }
-            std::map<uint32_t, uint64_t> mdl2key;
-            for (const ActorPart& a : c.actors)
-                if (a.block >= 0) mdl2key[c.blocks[a.block].dest + a.model.hdr] = actor_key_blk(c.blocks[a.block].data, c.blocks[a.block].dest, a.model.hdr);
-            auto rd32 = [&](uint32_t addr, uint32_t& v) {
-                for (auto& b : c.blocks)
-                    if (addr >= b.dest && addr + 4 <= b.dest + b.data.size()) { v = le32(&b.data[addr - b.dest]); return true; }
-                return false;
-            };
-            const json en = room_enemies_json(c);
-            if (en.is_object() && en.count("enemies"))
-                for (auto& e : en["enemies"]) {
-                    const uint32_t model = (uint32_t)std::stoul(e.value("model", std::string("0")), nullptr, 16);
-                    const uint32_t tab = (uint32_t)std::stoul(e.value("motions", std::string("0")), nullptr, 16);
-                    auto mk = mdl2key.find(model);
-                    if (mk == mdl2key.end() || !tab) continue;
-                    Spawn sp;
-                    sp.f = f;
-                    sp.key = mk->second;
-                    uint32_t first = 0;
-                    for (int i = 0; i < 300; i++) {
-                        uint32_t v = 0;
-                        if (!rd32(tab + i * 4, v) || v < 0x80000000u || v >= 0x80200000u) break;
-                        if (i == 0) first = v;
-                        if (first && tab + i * 4 >= first) break;   // таблица кончилась там, где начались сами движения
-                        auto hm = hdr2m.find(v);
-                        if (hm != hdr2m.end()) sp.mot.push_back(hm->second);
-                    }
-                    {   // 06.10.2026: the kind for the enemy drop-down of every room
-                        LibSpecies s;
-                        s.f = f; s.kind = e.value("kind", 0); s.variant = e.value("variant", 0);
-                        s.ai = e.value("ai", -1); s.hp = e.value("hp", -1); s.nmot = (int)sp.mot.size();
-                        s.model = model; s.motions = tab; s.key = mk->second; s.kind_name = e.value("kind_name", std::string());
-                        for (const ActorPart& a : c.actors)                      // its look in this room
-                            if (a.block >= 0 && c.blocks[a.block].dest + a.model.hdr == model) { model_look(c.vram, a.model, s.look, s.color); break; }
-                        bool have = false;
-                        for (auto& o : species)
-                            if (o.key == s.key && o.kind == s.kind && o.variant == s.variant && o.look == s.look) {
-                                have = true;
-                                if (s.nmot > o.nmot) o = s;
-                                break;
-                            }
-                        if (!have && s.nmot > 0) species.push_back(s);
-                    }
-                    if (!sp.mot.empty()) spawns_.push_back(std::move(sp));
-                }
-        }
         // неподвижные меши (без тел комнат: тело комнаты — своё у каждой, её куски с тем же содержимым игра и так меняет везде)
         for (size_t mi = 0; mi < c.meshes.size(); mi++) {
             const MeshPart& mp = c.meshes[mi];
@@ -602,19 +574,20 @@ void Library::build(Disc& d, std::atomic<int>* done, std::atomic<int>* total) {
             auto it = mkey.find(mk);
             if (it != mkey.end()) {
                 meshes[it->second].also.push_back(pl);
-                for (auto& cr : crops_for_mesh(c.vram, mp.tris)) {
+                for (auto& h : rd.mesh_tex[mi]) {
                     auto& tv = meshes[it->second].tex;
-                    if (std::none_of(tv.begin(), tv.end(), [&](const LibTex& t) { return t.hash == cr.hash; })) tv.push_back({cr.hash, f, 10000 + (int)mi});
+                    if (std::none_of(tv.begin(), tv.end(), [&](const LibTex& t) { return t.hash == h; })) tv.push_back({h, f, 10000 + (int)mi});
                 }
                 continue;
             }
             LibMesh m;
             m.cat = cat; m.kind = mp.kind; m.keys = keys; m.lit = mp.lit; m.at = pl; m.ntris = nt; m.groups = mp.hdrs;
-            for (auto& cr : crops_for_mesh(c.vram, mp.tris)) m.tex.push_back({cr.hash, f, 10000 + (int)mi});
+            for (auto& h : rd.mesh_tex[mi]) m.tex.push_back({h, f, 10000 + (int)mi});
             mkey[mk] = (int)meshes.size();
             meshes.push_back(std::move(m));
         }
-    }
+        return true;
+    });
     // имена (папки) и подписи. Люди — персонажи игры по модели (ключ по содержимому; опознаны по лицам и комнатам, 06.10.2026):
     // у Гейл три модели (с оружием, без оружия, раненый), у Рика две; одна модель учёного (ST202, ST303 — разные раскраски)
     std::map<std::string, int> n;
@@ -676,5 +649,7 @@ void Library::build(Disc& d, std::atomic<int>* done, std::atomic<int>* total) {
     spawns_.clear();
     ready = true;
 }
+
+void Library::build_textures(Disc& d, const std::function<void(int, int)>& step) { build_core(d, nullptr, nullptr, {}, step); }
 
 }  // namespace dc

@@ -6,6 +6,7 @@
 #include "content.h"
 #include "i18n.h"
 #include "library.h"
+#include "lights.h"   // 09.11.2026 (S32): RoomLight (lights_change_name)
 
 namespace dc {
 
@@ -79,11 +80,39 @@ inline std::string file_hint(const DiscFile& f) {
 // накладка комнаты: mask 1 — коллизия, 2 — камеры, 4 — зоны звука шагов; пары точек (x,y,z, r,g,b) в координатах игры
 void room_overlay(const RoomInfo& r, int mask, std::vector<float>& L);
 // расстановка: what 0 — враги, 1 — предметы, 2 — двери, 3 — зоны (JSON из placement.cpp)
-void placement_overlay(const json& arr, int what, std::vector<float>& L);
-// 06.10.2026: то же по всему массиву правки (убранные пропускаются), sel — выбранная запись (ярче, белым), −1 — нет
-void placement_overlay_sel(const json& arr, int what, int sel, std::vector<float>& L);
+// (color: 01.11.2026 - the mark's own colour, else the colour of what)
+void placement_overlay(const json& arr, int what, std::vector<float>& L, const float* color = nullptr);
+// 06.10.2026: то же по всему массиву правки (убранные пропускаются), sel — выбранная запись (ярче, белым), −1 — нет;
+// 01.11.2026: roles - the colour of each enemy by its role (role_color), hov - the one under the mouse (yellow)
+// 02.11.2026 (4.2.15): also - the other picked ones of a group, white as sel
+void placement_overlay_sel(const json& arr, int what, int sel, std::vector<float>& L, const std::vector<int>* roles = nullptr, int hov = -1,
+                           const std::vector<int>* also = nullptr);
+// 01.11.2026 (STUDIO_REVIEW_1101 4.1): the colour of an enemy's mark by its role - 0 enemy, 1 person, 2 scene actor (r, g, b)
+const float* role_color(int role);
 // место записи расстановки для мыши: враг — ноги (x, y, z); предмет — середина зоны на своём этаже. false — места нет (ростер)
 bool placement_point(const json& e, bool items, float& x, float& y, float& z);
+// 01.11.2026: the game's walkable floor (the collision's rectangles, ui_edit.cpp): under x, z the one nearest to the height near_y;
+// the first one the ray o + t d meets (game coordinates, mm, Y down). false - none
+bool floor_at(const RoomInfo& r, float x, float z, float near_y, float& y);
+bool floor_hit(const RoomInfo& r, const float o[3], const float d[3], float p[3]);
+// 01.11.2026 (4.2.13): what changed between two states of a room's collision section / footstep zones (RoomEdit::coll, steps),
+// in words for the history ("Move floor 2"); "" - nothing it can name (ui_coll.cpp)
+std::string coll_change_name(const Bytes& a, const Bytes& b);
+std::string steps_change_name(const Bytes& a, const Bytes& b);
+// 09.11.2026 (S32): the same of the light sources (ui_lights.cpp): "Move Lamp 3", "Add a point light"
+std::string lights_change_name(const std::vector<RoomLight>& a, const std::vector<RoomLight>& b);
+// 01.11.2026: the value of a drag at the cursor - the move from where it started (mm; up positive; axis 0..2 - along that axis,
+// -1 - on the floor) or a turn and its change (4096 = 360)
+std::string drag_move_text(float dx, float dup, float dz, int axis);
+std::string drag_turn_text(int rot, int from);
+// 02.11.2026 (4.2.22): the one position field's numbers (ui_pos.cpp): a stored value (the game's mm, Y down) as shown - metres,
+// a height ('y') up positive - and back (to the mm, into lo..hi); pos_num as the field shows it, pos_text "1.2, 0.5, -3 m"
+double pos_m(int v, char axis);
+int pos_mm(double m, char axis, int lo, int hi);
+std::string pos_num(int v, char axis);
+std::string pos_text(const int* v, const char* axes);
+// 01.11.2026 (review): a turn by Q / E or the wheel: one step st (4096 = 360) the way of dir, the first one onto st's grid
+int turn_step(int rot, int dir, int st);
 
 // ---------------------------------------------------------------- каталог (library.h): подписи без повторов
 // номер варианта из id («raptor_2» → 2, «human_ST106_2» → 2); 0 — первый

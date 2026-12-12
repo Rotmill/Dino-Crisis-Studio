@@ -35,6 +35,9 @@ typedef ptrdiff_t GLintptr;
 #define GL_FUNC_ADD 0x8006
 #define GL_FUNC_REVERSE_SUBTRACT 0x800B
 #define GL_MULTISAMPLE 0x809D
+#define GL_RGBA32F 0x8814       // 10.11.2026 (S37j): the game's light map and its table of polygons
+#define GL_RGBA16F 0x881A
+#define GL_HALF_FLOAT 0x140B
 
 #define DCGL_FUNCS(X)                                                                                         \
     X(void, GenVertexArrays, (GLsizei n, GLuint * a))                                                      \
@@ -53,6 +56,7 @@ typedef ptrdiff_t GLintptr;
     X(void, GetShaderiv, (GLuint s, GLenum p, GLint * v))                                                  \
     X(void, GetShaderInfoLog, (GLuint s, GLsizei m, GLsizei * l, GLchar * log))                            \
     X(void, DeleteShader, (GLuint s))                                                                      \
+    X(void, DeleteProgram, (GLuint p))                                                                     \
     X(GLuint, CreateProgram, (void))                                                                       \
     X(void, AttachShader, (GLuint p, GLuint s))                                                            \
     X(void, LinkProgram, (GLuint p))                                                                       \
@@ -66,6 +70,8 @@ typedef ptrdiff_t GLintptr;
     X(void, Uniform1i, (GLint l, GLint v))                                                                 \
     X(void, Uniform1f, (GLint l, GLfloat v))                                                               \
     X(void, Uniform4f, (GLint l, GLfloat a, GLfloat b, GLfloat c, GLfloat d))                              \
+    X(void, Uniform3fv, (GLint l, GLsizei c, const GLfloat* v))                                            \
+    X(void, Uniform4fv, (GLint l, GLsizei c, const GLfloat* v))                                            \
     X(void, GenFramebuffers, (GLsizei n, GLuint * f))                                                      \
     X(void, BindFramebuffer, (GLenum t, GLuint f))                                                         \
     X(void, FramebufferTexture2D, (GLenum t, GLenum a, GLenum tt, GLuint tex, GLint l))                    \
@@ -77,6 +83,7 @@ typedef ptrdiff_t GLintptr;
     X(void, DeleteFramebuffers, (GLsizei n, const GLuint* f))                                              \
     X(void, DeleteRenderbuffers, (GLsizei n, const GLuint* r))                                             \
     X(void, ActiveTexture, (GLenum t))                                                                     \
+    X(void, GenerateMipmap, (GLenum t))                                                                    \
     X(void, BlendEquation, (GLenum m))
 
 namespace gl {

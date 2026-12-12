@@ -4,9 +4,11 @@
 #include <imgui.h>
 #include <imgui_impl_opengl3.h>
 #include <imgui_impl_sdl2.h>
+#include <imgui_internal.h>
 #include <objbase.h>
 
 #include <algorithm>
+#include <cstdio>
 #include <cstring>
 
 #include "gfx.h"
@@ -17,6 +19,58 @@ using namespace dc;
 
 namespace dc {
 bool write_png(const fs::path& p, int w, int h, const uint32_t* rgba);
+
+// 06.11.2026: the views' own windows (Pop out, ui_view.cpp) drawn as ImGui::RenderPlatformWindowsDefault does; --pop-probe <dir>
+// with --shot: at the shot each window's picture as Windows shows it (pop_N.png) and what it is (pop.txt: place, screen,
+// title, frame, focus)
+void App::pop_render(bool shoot) {
+    if (pop_probe_.empty() || !shoot) {
+        ImGui::RenderPlatformWindowsDefault();
+        return;
+    }
+    ImGuiPlatformIO& pio = ImGui::GetPlatformIO();
+    const ImGuiViewport* mv = ImGui::GetMainViewport();
+    std::string out = pop_log_;
+    out += strfmt("studio at %.0f,%.0f %.0fx%.0f (hidden: a checking shot)\n", mv->Pos.x, mv->Pos.y, mv->Size.x, mv->Size.y);
+    for (int i = 0; i < pio.Monitors.Size; i++) {
+        const ImGuiPlatformMonitor& m = pio.Monitors[i];
+        out += strfmt("screen %d at %.0f,%.0f %.0fx%.0f, work area %.0f,%.0f %.0fx%.0f\n", i, m.MainPos.x, m.MainPos.y, m.MainSize.x,
+                      m.MainSize.y, m.WorkPos.x, m.WorkPos.y, m.WorkSize.x, m.WorkSize.y);
+    }
+    std::vector<ImGuiViewport*> drawn;
+    for (int i = 1; i < pio.Viewports.Size; i++) {
+        ImGuiViewport* v = pio.Viewports[i];
+        if (v->Flags & ImGuiViewportFlags_IsMinimized) continue;
+        if (pio.Platform_RenderWindow) pio.Platform_RenderWindow(v, nullptr);
+        if (pio.Renderer_RenderWindow) pio.Renderer_RenderWindow(v, nullptr);
+        drawn.push_back(v);
+        SDL_Window* w = SDL_GetWindowFromID((Uint32)(intptr_t)v->PlatformHandle);
+        const ImGuiWindow* iw = ((ImGuiViewportP*)v)->Window;
+        const Uint32 sf = w ? SDL_GetWindowFlags(w) : 0;
+        int dw = 0, dh = 0;
+        if (w) SDL_GL_GetDrawableSize(w, &dw, &dh);
+        out += strfmt("window %d '%s': at %.0f,%.0f %.0fx%.0f, screen %d, title '%s', %s, %s, %s; its own %d, no focus on showing %d, owned by the studio %d\n", i,
+                      iw ? iw->Name : "?", v->Pos.x, v->Pos.y, v->Size.x, v->Size.y, (int)((ImGuiViewportP*)v)->PlatformMonitor,
+                      w ? SDL_GetWindowTitle(w) : "?", (sf & SDL_WINDOW_BORDERLESS) ? "no frame" : "framed",
+                      (sf & SDL_WINDOW_RESIZABLE) ? "resizable" : "fixed size", (sf & SDL_WINDOW_SHOWN) ? "shown" : "hidden",
+                      (v->Flags & ImGuiViewportFlags_NoAutoMerge) != 0, (v->Flags & ImGuiViewportFlags_NoFocusOnAppearing) != 0,
+                      win_owner(v->PlatformHandleRaw) == mv->PlatformHandleRaw);
+        if (dw > 0 && dh > 0) {
+            std::vector<uint32_t> px((size_t)dw * dh), fl((size_t)dw * dh);
+            glReadPixels(0, 0, dw, dh, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
+            for (int y = 0; y < dh; y++) memcpy(&fl[(size_t)y * dw], &px[(size_t)(dh - 1 - y) * dw], (size_t)dw * 4);
+            for (auto& q : fl) q |= 0xFF000000u;
+            write_png(u8path(pop_probe_) / ("pop_" + std::to_string(i) + ".png"), dw, dh, fl.data());
+        }
+    }
+    for (ImGuiViewport* v : drawn) {
+        if (pio.Platform_SwapBuffers) pio.Platform_SwapBuffers(v, nullptr);
+        if (pio.Renderer_SwapBuffers) pio.Renderer_SwapBuffers(v, nullptr);
+    }
+    SDL_Window* kf = SDL_GetKeyboardFocus();   // a check takes no focus: none of the studio's windows has the keyboard
+    out += strfmt("keyboard focus: %s\n", kf ? SDL_GetWindowTitle(kf) : "none of the studio's windows");
+    write_text(u8path(pop_probe_) / "pop.txt", out);
+}
 }
 
 static void apply_style(float scale) {
@@ -39,6 +93,8 @@ static void apply_style(float scale) {
     c[ImGuiCol_FrameBgHovered] = ImVec4(0.24f, 0.25f, 0.27f, 1);
     c[ImGuiCol_FrameBgActive] = ImVec4(0.28f, 0.29f, 0.31f, 1);
     c[ImGuiCol_TitleBgActive] = ImVec4(0.16f, 0.17f, 0.19f, 1);
+    // 08.11.2026 (S22f): the buttons, the headers of sections and the tabs orange again, as up to S17 (the player: the grey of S18
+    // made the sections and the buttons less noticeable); anything off - one look, BeginDisabled (DisabledAlpha)
     c[ImGuiCol_Button] = accent_d;
     c[ImGuiCol_ButtonHovered] = accent;
     c[ImGuiCol_ButtonActive] = accent_h;
@@ -48,6 +104,11 @@ static void apply_style(float scale) {
     c[ImGuiCol_Tab] = ImVec4(0.18f, 0.19f, 0.21f, 1);
     c[ImGuiCol_TabHovered] = accent;
     c[ImGuiCol_TabSelected] = accent_d;
+    c[ImGuiCol_TabSelectedOverline] = accent_h;
+    c[ImGuiCol_TabDimmed] = c[ImGuiCol_Tab];
+    c[ImGuiCol_TabDimmedSelected] = accent_d;
+    c[ImGuiCol_TabDimmedSelectedOverline] = accent_h;
+    s.TabBarOverlineSize = 2;
     c[ImGuiCol_CheckMark] = accent_h;
     c[ImGuiCol_SliderGrab] = accent;
     c[ImGuiCol_SliderGrabActive] = accent_h;
@@ -56,6 +117,11 @@ static void apply_style(float scale) {
     c[ImGuiCol_ResizeGrip] = accent_d;
     c[ImGuiCol_ResizeGripHovered] = accent;
     c[ImGuiCol_TextSelectedBg] = ImVec4(0.86f, 0.42f, 0.16f, 0.35f);
+    // 01.11.2026 (review): a ticked box grey and the keyboard's frame orange, not the default blue; a disabled button dimmer,
+    // so it reads as off next to an active one
+    c[ImGuiCol_CheckboxSelectedBg] = ImVec4(0.22f, 0.23f, 0.25f, 1);
+    c[ImGuiCol_NavCursor] = accent;
+    s.DisabledAlpha = 0.45f;
     s.ScaleAllSizes(scale);
 }
 
@@ -70,8 +136,17 @@ int main(int argc, char** argv) {
         }
     SDL_SetHint(SDL_HINT_WINDOWS_DPI_AWARENESS, "permonitorv2");
     if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_TIMER) != 0) return 1;
-    bool shot = false;
-    for (int i = 1; i < argc; i++) if (!strcmp(argv[i], "--shot")) shot = true;
+    bool shot = false, pop_probe = false;
+    int shot_w = 1600, shot_h = 900;   // 08.11.2026 (S22e): --shot-size WxH - the window of a --shot run
+    for (int i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "--shot")) shot = true;
+        if (!strcmp(argv[i], "--shot-size") && i + 1 < argc && sscanf(argv[i + 1], "%dx%d", &shot_w, &shot_h) == 2) {
+            shot_w = std::clamp(shot_w, 640, 3840);
+            shot_h = std::clamp(shot_h, 480, 2160);
+        }
+        if (!strcmp(argv[i], "--pop-probe")) pop_probe = true;   // 06.11.2026: a check of the views' own windows (ui_view.cpp)
+        if (!strcmp(argv[i], "--ui-crawl")) pop_probe = true;    // 08.11.2026 (S22f): real clicks with the studio's own windows on, as the player's
+    }
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_CORE);
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 3);
@@ -83,7 +158,7 @@ int main(int argc, char** argv) {
     SDL_Rect usable{0, 0, 1600, 900};
     SDL_GetDisplayUsableBounds(0, &usable);
     int ww = std::min((int)(1440 * scale), usable.w - 40), wh = std::min((int)(900 * scale), usable.h - 60);
-    if (shot) { ww = 1600; wh = 900; scale = 1; }
+    if (shot) { ww = shot_w; wh = shot_h; scale = 1; }
     SDL_Window* win = SDL_CreateWindow("Dino Crisis ME Studio", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, ww, wh,
                                        SDL_WINDOW_OPENGL | SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI | (shot ? SDL_WINDOW_HIDDEN : 0));
     if (!win) return 1;
@@ -96,6 +171,10 @@ int main(int argc, char** argv) {
     ImGui::CreateContext();
     ImGuiIO& io = ImGui::GetIO();
     io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
+    // 06.11.2026 (player: "the viewport windows can be pulled out: one put on one screen, another maximized on another"): the
+    // free view and the game's camera each in a window of its own (Pop out, ui_view.cpp). A checking shot keeps them in its
+    // picture (no OS windows), --pop-probe makes them
+    if (!shot || pop_probe) io.ConfigFlags |= ImGuiConfigFlags_ViewportsEnable;
     apply_style(scale);
     const char* fonts[] = {"C:\\Windows\\Fonts\\segoeui.ttf", "C:\\Windows\\Fonts\\arial.ttf", nullptr};
     bool font = false;
@@ -123,8 +202,8 @@ int main(int argc, char** argv) {
         SDL_Event e;
         while (SDL_PollEvent(&e)) {
             ImGui_ImplSDL2_ProcessEvent(&e);
-            if (e.type == SDL_QUIT) app.quit = true;
-            if (e.type == SDL_WINDOWEVENT && e.window.event == SDL_WINDOWEVENT_CLOSE && e.window.windowID == SDL_GetWindowID(win)) app.quit = true;
+            if (e.type == SDL_QUIT) app.request_quit();   // 01.11.2026: changes not saved - a box asks first
+            if (e.type == SDL_WINDOWEVENT && e.window.event == SDL_WINDOWEVENT_CLOSE && e.window.windowID == SDL_GetWindowID(win)) app.request_quit();
             if (e.type == SDL_DROPFILE) {
                 app.on_drop(e.drop.file);
                 SDL_free(e.drop.file);
@@ -135,7 +214,10 @@ int main(int argc, char** argv) {
         if (shot) io.DisplaySize = ImVec2((float)ww, (float)wh);
         app.input_probe();   // 14.10.2026: checks that move the mouse themselves (after the backend's own mouse position)
         ImGui::NewFrame();
+        // 06.11.2026 (ImGui 1.92.9): a number typed into a field applies while it is typed, as before 1.92.9 (since: on Enter)
+        ImGui::PushItemFlag(ImGuiItemFlags_LiveEditOnInputScalar, true);
         app.frame();
+        ImGui::PopItemFlag();
         ImGui::Render();
         int dw = ww, dh = wh;
         if (!shot) SDL_GL_GetDrawableSize(win, &dw, &dh);
@@ -144,15 +226,31 @@ int main(int argc, char** argv) {
         glClearColor(0.09f, 0.10f, 0.11f, 1);
         glClear(GL_COLOR_BUFFER_BIT);
         ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
-        if (shot && app.frame_no >= app.shot_after && !app.busy() && app.idle_frames >= 3) {
+        auto grab = [&](const std::string& path) {
             std::vector<uint32_t> px((size_t)dw * dh), fl((size_t)dw * dh);
             glReadPixels(0, 0, dw, dh, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
             for (int y = 0; y < dh; y++) memcpy(&fl[(size_t)y * dw], &px[(size_t)(dh - 1 - y) * dw], (size_t)dw * 4);
             for (auto& p : fl) p |= 0xFF000000u;
-            write_png(u8path(app.shot_path), dw, dh, fl.data());
+            write_png(u8path(path), dw, dh, fl.data());
+        };
+        if (shot && !app.snap_path.empty()) {   // 07.11.2026: a picture of this frame (--panel-probe); the run goes on
+            grab(app.snap_path);
+            app.snap_path.clear();
+        }
+        const bool shoot = shot && app.frame_no >= app.shot_after && !app.busy() && app.idle_frames >= 3;
+        if (shoot) {
+            grab(app.shot_path);
             app.quit = true;
         }
         gl::BindFramebuffer(GL_FRAMEBUFFER, 0);
+        // 06.11.2026: the views' own windows (Pop out) after the studio's picture; then the studio's context again
+        if (io.ConfigFlags & ImGuiConfigFlags_ViewportsEnable) {
+            SDL_Window* bw = SDL_GL_GetCurrentWindow();
+            SDL_GLContext bc = SDL_GL_GetCurrentContext();
+            ImGui::UpdatePlatformWindows();
+            app.pop_render(shoot);
+            SDL_GL_MakeCurrent(bw, bc);
+        }
         SDL_GL_SwapWindow(win);
     }
     app.shutdown();

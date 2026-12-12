@@ -426,4 +426,55 @@ bool scn_move(ScnRegion& g, const std::vector<ScriptAtom>& atoms, const std::str
     return true;
 }
 
+
+// 09.12.2026 (S115): scenario.h. Who starts whom: a run zone (0x28 of type 3, its routine at +30), FORK (0x01), RESTART (0x05),
+// CALL (0x0F; the routine at +2) - by the routine the command is in; a routine named by one that starts it is named by the lowest
+// of them, its name as a line says it ("Event N") unless that one has a name of its own. 10.12.2026 (S117, the player: "all in
+// English. It must be"): the names in English only, whatever the UI's language
+std::map<int, std::string> scn_routine_names(const std::vector<ScriptAtom>& at, int n, const std::set<int>& cam, bool title) {
+    std::map<int, std::set<int>> zone;    // routine -> the zones that run it
+    std::map<int, std::set<int>> by[3];   // routine -> the routines that start it: 0 FORK, 1 RESTART, 2 CALL
+    int cur = -1;
+    for (const ScriptAtom& a : at) {
+        if (a.sub >= 0) cur = a.sub;
+        if (a.kind != ScriptAtom::OP || a.b.size() < 4) continue;
+        const uint8_t op = a.b[0];
+        if (op == 0x28) {
+            if (a.b.size() >= 32 && a.b[2] == 3) zone[(int16_t)(a.b[30] | a.b[31] << 8)].insert(a.b[1]);
+            continue;
+        }
+        const int kd = op == 0x01 ? 0 : op == 0x05 ? 1 : op == 0x0F ? 2 : -1;
+        const int t = (int16_t)(a.b[2] | a.b[3] << 8);
+        if (kd >= 0 && cur >= 0 && t != cur) by[kd][t].insert(cur);
+    }
+    auto num = [&](int k) { return strfmt("Event %d", k); };
+    auto own = [&](int k) -> std::string {   // its own name: the room start, a camera's, a run zone's (a line says the zone already)
+        if (k == 0) return "Room start";
+        if (cam.count(k)) return strfmt("Camera %d", k);
+        const auto z = zone.find(k);
+        if (!title || z == zone.end() || z->second.empty()) return std::string();
+        std::string v;
+        for (int x : z->second) v += (v.empty() ? "" : ", ") + std::to_string(x);
+        if (z->second.size() > 1) return strfmt("Zones %s: Regina enters", v.c_str());
+        return strfmt("Zone %s: Regina enters", v.c_str());
+    };
+    static const char* const en[3] = {"%s (started by %s)", "%s (continues %s)", "%s (part of %s)"};
+    std::map<int, std::string> r;
+    for (int k = 0; k < n; k++) {
+        std::string s = own(k);
+        for (int kd = 0; kd < 3 && s.empty() && title; kd++) {
+            const auto f = by[kd].find(k);
+            if (f == by[kd].end() || f->second.empty()) continue;
+            const int p = *f->second.begin();
+            std::string ps = own(p);
+            if (ps.empty()) ps = num(p);
+            if (f->second.size() > 1) ps += strfmt(" and %d more", (int)f->second.size() - 1);
+            s = strfmt(en[kd], num(k).c_str(), ps.c_str());
+        }
+        if (s.empty() && title) s = strfmt("%s (not started by the script)", num(k).c_str());
+        r[k] = s.empty() ? num(k) : s;
+    }
+    return r;
+}
+
 }  // namespace dc

@@ -103,7 +103,8 @@ struct Vram {
     void apply(const Bytes& file, const std::vector<DatEntry>& ents, std::vector<Upload>* log = nullptr);
     uint16_t at(int x, int y) const { return (x >= 0 && x < 1024 && y >= 0 && y < 512) ? px[(size_t)y * 1024 + x] : 0; }
     // RGBA (байты R,G,B,A в памяти) — правило export_textures.py: 0x0000 прозрачен, бит STP не учитывается
-    void decode_rect(uint16_t tpage, int cx, int cy, int u0, int v0, int w, int h, std::vector<uint32_t>& out) const;
+    // (08.11.2026, S22f: stp_a - the alpha of a texel with STP set; the view draws those see-through, the others solid, as the PS1)
+    void decode_rect(uint16_t tpage, int cx, int cy, int u0, int v0, int w, int h, std::vector<uint32_t>& out, uint8_t stp_a = 255) const;
     void decode_raw15(int x, int y, int w, int h, std::vector<uint32_t>& out) const;
 };
 uint32_t c15_rgba(uint16_t c);
@@ -120,6 +121,11 @@ struct MTri {
     uint16_t group = 0;
     uint32_t rec = 0;     // запись полигона в блоке (смещение): треугольник 40 Б, квад 52 Б
     uint8_t part = 0;     // 0 — треугольник, 1 — квад (0,1,2), 2 — квад (1,3,2)
+    uint8_t opq = 0;      // (S47) Opaque (polygon_uv.json, polys_apply): its texels 0000 drawn black, not see-through (polyuv.h)
+    // 03.12.2026 (S104): a polygon of a piece's copy (a "from" entry; group 0xFFFF, rec 0): its key's group (roombake.h
+    // piece_copy_gp, 0 - none) and its record among the copy's triangles (part 0) or quads (part 1, 2)
+    uint16_t ci = 0;
+    uint32_t cgp = 0;
 };
 struct MeshGroup { uint32_t hdr = 0, tri_off = 0, quad_off = 0; uint16_t nt = 0, nq = 0; };
 // комната: таблица из 9 указателей, группа 0 на +0x24/+0x28
@@ -180,8 +186,10 @@ void pose_bones(const Model& m, const FramePose& f, std::vector<BoneXf>& out, bo
 void rest_bones(const Model& m, std::vector<BoneXf>& out);
 
 // ---------------------------------------------------------------- комната: секции блока
-struct FloorRec { uint8_t type, flags; uint16_t pad; int16_t x, z, sx, sz, h[4]; };
-struct WallRec { uint8_t type, flag, lvl_lo, lvl_hi; int16_t x, z, sx, sz; uint16_t attr; int16_t spare; };
+// 01.11.2026: the sizes sx, sz are unsigned - the rooms over 32.7 m (ST401, ST10E...) have 32800..46160 (read signed, their
+// floor and walls went off to one side of the room)
+struct FloorRec { uint8_t type, flags; uint16_t pad; int16_t x, z; uint16_t sx, sz; int16_t h[4]; };
+struct WallRec { uint8_t type, flag, lvl_lo, lvl_hi; int16_t x, z; uint16_t sx, sz; uint16_t attr; int16_t spare; };
 struct CollRow { uint8_t na = 0, nb = 0; uint16_t pad = 0; uint32_t offa = 0, offb = 0, spare = 0; };
 struct Collision {
     bool ok = false;
@@ -201,6 +209,7 @@ struct RoomInfo {
     Collision coll;
     std::vector<CameraRec> cameras;   uint32_t cam_off = 0;
     std::vector<TriggerRec> triggers; uint32_t trig_off = 0;
+    Bytes lights; uint32_t light_off = 0;   // 09.11.2026 (S32): the lamp table of ptr[0] as it is (lights.h)
     uint32_t script_off = 0, script_size = 0;
     std::vector<uint32_t> script_dir;    // смещения подпрограмм от начала секции
     std::vector<GameString> strings;
@@ -212,6 +221,10 @@ Bytes build_collision(const Collision& c);   // обратно в байты с�
 // ---------------------------------------------------------------- тексты игры
 std::string decode_text(const uint16_t* codes, size_t n);
 bool encode_text(const std::string& s, std::vector<uint16_t>& out, std::string& err);
+// 02.11.2026 (4.2 rest, b2b_wording, finding 24): the {#N} codes of decode_text that the game's texts use, as the signs the font
+// draws in cell N ("{#86}" - "α"); for reading only, a text keeps its codes (room.cpp)
+std::string font_signs(std::string s);
+std::string font_sign_legend(const std::string& s);   // 02.11.2026 (b2b fixes): "{#86} = α   {#87} = β" of the codes in s
 std::vector<GameString> scan_strings(const Bytes& blk, uint32_t from, uint32_t to);
 
 // ---------------------------------------------------------------- звук

@@ -8,6 +8,10 @@
 #pragma once
 #include "script_edit.h"
 
+#include <map>
+#include <set>
+#include <string>
+
 namespace dc {
 
 struct ScnNode {
@@ -55,5 +59,15 @@ bool scn_is_final_end(const ScnRegion& g, const std::vector<ScriptAtom>& atoms, 
 bool scn_remove(Scenario& s, std::vector<ScriptAtom>& atoms, int region, const std::string& key);
 // move a line up (-1) / down (+1): among neighbours, into a neighbouring block, out of its block at the edge
 bool scn_move(ScnRegion& g, const std::vector<ScriptAtom>& atoms, const std::string& key, int dir);
+
+// 09.12.2026 (S115, the main session from the player: "rename the subroutines and the rest that is unclear into normal names?
+// Yes"): the routines named by what starts them - one naming for the Studio (App::sub_titles) and the game's Find (gamefind.cpp).
+// title false - the name a script line says a routine by: "Room start", "Camera N" (its game number), "Event N"; title true - the
+// name of the lists: the room start, a camera's own, a run zone's ("Zone 9: Regina enters"), else by what starts it: a FORK
+// ("Event 14 (started by Room start)"), a RESTART ("Event 7 (continues Event 6)"), a CALL ("Event 13 (part of Zone 9: Regina
+// enters)"), none ("Event 25 (not started by the script)"). at - the script's commands in order (ScriptAtom::sub: the routine of
+// each; -1 - the routine of the one before it), n - the directory's routines, cam - the cameras' own. 10.12.2026 (S117, the
+// player: "all in English. It must be"): in English only, whatever the UI's language
+std::map<int, std::string> scn_routine_names(const std::vector<ScriptAtom>& at, int n, const std::set<int>& cam, bool title);
 
 }  // namespace dc

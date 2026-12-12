@@ -1,0 +1,2 @@
+ufbx 0.23.1 (MIT or public domain, github.com/ufbx/ufbx): ufbx.c and ufbx.h as the game has them (Dev_Clean\psxrecomp_v0823\
+runtime\src), not changed. Used by modelcheck.cpp: Replace... reads an FBX or an OBJ the way the game does (dc_meshrep.cpp).

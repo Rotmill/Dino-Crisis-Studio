@@ -24,6 +24,11 @@ static const uint32_t kModRamBase = 0x81000000u;
 bool species_put(const FileContent& src, uint32_t model, uint32_t motions, const FileContent* dst, Bytes& blk, uint32_t base,
                  uint32_t limit, Bytes& mod, uint32_t mod_base, uint32_t& new_model, uint32_t& new_motions, bool& own_model,
                  std::string& note, std::string& err);
+// 01.11.2026 (STUDIO_REVIEW_1101 4.2.14): the model of dst that shows a kind of another room (its model at `model` of src) as
+// it is - the same body (actor key, bones) wearing the same pictures there (model_look: the texels its polygons take); 0 -
+// none. body: dst has that body at all. A grey raptor of stage 5 in a room of green ones has the body, not the look: the build
+// copies its model and puts its pictures into this room's video memory, this room's model only when they find no place
+uint32_t species_own_model(const FileContent& src, uint32_t model, const FileContent& dst, bool* body = nullptr);
 
 // 14.10.2026: the motions a table holds (a link {another motion, -1} is not counted: a scene raptor's table has 76 entries,
 // all but 3 of them links)

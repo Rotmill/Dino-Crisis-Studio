@@ -19,6 +19,9 @@ std::vector<DatEntry> parse_container(const Bytes& data) {
     for (size_t off = 0; off + 16 <= lim; off += 16) {
         Raw r{le32(&data[off]), le32(&data[off + 4]), le32(&data[off + 8]), le32(&data[off + 12])};
         if (r.t > 20 || r.sz == 0 || r.sz > data.size()) break;
+        // 08.11.2026: a block into RAM (types 0 and 7) goes to an address (0x80.., ours 0x81..): ST3.BIN, a code overlay,
+        // starts with the words 7, 4, 5, 6 - read as an LZSS block of 4 bytes to address 5 (the self-test failed on it)
+        if ((r.t == 0 || r.t == 7) && r.dest < 0x80000000u) break;
         raw.push_back(r);
     }
     uint32_t pos = 0x800;
@@ -222,6 +225,12 @@ void Vram::blit(const uint8_t* d, size_t n, int x, int y, int w, int h) {
 }
 
 void Vram::blit_tiled(const uint8_t* d, size_t n, int x, int y, int w, int h) {
+    // 21.11.2026 (the section Interface): a file keeps every tile whole, 32x32 words, the last row's too (all 82 fills of
+    // USA v1.1 whose height is not a multiple of 32: CORE.DAT 832,0 64x432, CORE00..03, DOOR*.DAT; the game's VRAM agrees) -
+    // the next tile is 2048 bytes on. Was 32 x its height: the last row's tiles after the first came from the wrong bytes (the
+    // map screen's compass and floor arrow at 864..895 x 416..431 empty). A fill too short for whole tiles - as before
+    const size_t full = (size_t)((w + 31) / 32) * ((h + 31) / 32) * 2048;
+    const bool whole = n >= full;
     size_t src = 0;
     for (int ty = 0; ty < h && src < n; ty += 32) {
         int th = std::min(32, h - ty);
@@ -235,7 +244,7 @@ void Vram::blit_tiled(const uint8_t* d, size_t n, int x, int y, int w, int h) {
                     if (tx + col < w && dy < 512 && dx < 1024) px[(size_t)dy * 1024 + dx] = le16(d + s);
                 }
             }
-            src += (size_t)32 * th * 2;
+            src += whole ? (size_t)2048 : (size_t)32 * th * 2;
         }
     }
 }
@@ -258,12 +267,16 @@ void Vram::apply(const Bytes& file, const std::vector<DatEntry>& ents, std::vect
     }
 }
 
-void Vram::decode_rect(uint16_t tp, int cx, int cy, int u0, int v0, int w, int h, std::vector<uint32_t>& out) const {
+void Vram::decode_rect(uint16_t tp, int cx, int cy, int u0, int v0, int w, int h, std::vector<uint32_t>& out, uint8_t stp_a) const {
     out.assign((size_t)w * h, 0);
     const int tpx = (tp & 15) * 64, tpy = ((tp >> 4) & 1) * 256, mode = (tp >> 7) & 3;
+    auto rgba = [stp_a](uint16_t c) {   // 0x8000 (black, STP) is not transparent: STP set - stp_a
+        const uint32_t x = c15_rgba(c);
+        return (c & 0x8000) ? (x & 0xFFFFFFu) | ((uint32_t)stp_a << 24) : x;
+    };
     uint32_t pal[256];
     if (mode < 2)
-        for (int i = 0; i < 256; i++) pal[i] = c15_rgba(at(cx + i, cy));
+        for (int i = 0; i < 256; i++) pal[i] = rgba(at(cx + i, cy));
     for (int v = 0; v < h; v++) {
         int yy = tpy + v0 + v;
         for (int u = 0; u < w; u++) {
@@ -276,7 +289,7 @@ void Vram::decode_rect(uint16_t tp, int cx, int cy, int u0, int v0, int w, int h
                 uint16_t word = at(tpx + (uu >> 1), yy);
                 c = pal[(word >> ((uu & 1) * 8)) & 255];
             } else {
-                c = c15_rgba(at(tpx + uu, yy));
+                c = rgba(at(tpx + uu, yy));
             }
             out[(size_t)v * w + u] = c;
         }

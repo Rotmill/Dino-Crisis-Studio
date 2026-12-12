@@ -4,6 +4,7 @@
 // Строится один раз после открытия образа (свой поток, ~2 с).
 #pragma once
 #include <atomic>
+#include <functional>
 #include <map>
 #include <tuple>
 
@@ -109,6 +110,22 @@ struct LibRoom {                   // тело комнаты: ключи гру
     const DiscFile* twin = nullptr;   // комната с тем же телом раньше по списку (тело — там)
 };
 
+// 08.11.2026 (STUDIO_REVIEW_1101 item 25): a still piece of a room - a mesh group its script puts at a place (CREATE 0x23 with a
+// place or a turn, no animation): door leaves, boxes, fans, pipes. The Pieces sheet's "Piece of another room" brings one into any
+// room (the build copies its group and its pictures, convert.cpp). Each content once (group_key_blk): the first room by the
+// tree's order; rooms - how many rooms have it
+struct LibPiece {
+    const DiscFile* f = nullptr;
+    uint32_t group = 0;            // its group's header in RAM there (the CREATE's +8)
+    int nt = 0;                    // triangles (a quad is two)
+    int lo[3] = {0, 0, 0}, hi[3] = {0, 0, 0};   // its box in its own coordinates (mm, the game's Y down)
+    int ot_mode = 0, ot_slot = 0;  // the CREATE's +3 and +4: how the game sorts its polygons
+    int slot = 0;                  // its slot there (the sheet's "Piece N")
+    int y = 0, rx = 0, ry = 0, rz = 0;   // its height and turn there (one put elsewhere keeps them)
+    uint64_t key = 0;
+    int rooms = 1;
+};
+
 // 06.10.2026: an enemy kind as a room carries it (the room's spawn record: model and motion table addresses there) - every
 // kind of the game once (model key + kind + variant), from the room whose motion table is the longest
 struct LibSpecies {
@@ -127,7 +144,11 @@ void model_look(const Vram& v, const Model& m, uint64_t& look, std::string& colo
 
 class Library {
 public:
-    void build(Disc& d, std::atomic<int>* done = nullptr, std::atomic<int>* total = nullptr);
+    void build(Disc& d, std::atomic<int>* done = nullptr, std::atomic<int>* total = nullptr);   // library_more.cpp
+    // 07.12.2026 (S109): the catalog for the textures - models, meshes, rooms, their textures and names as build() makes
+    // them, without the sounds, songs, still pieces and enemies (the texture pack import builds without those)
+    // 08.12.2026 (S112): step(done, total) - its progress, the files read (from the calling thread)
+    void build_textures(Disc& d, const std::function<void(int done, int total)>& step = nullptr);
     std::vector<LibActor> actors;
     std::vector<LibMesh> meshes;
     std::vector<LibSet> sets;
@@ -137,6 +158,7 @@ public:
     std::vector<LibRoom> rooms;
     std::vector<LibChar> chars;    // персонажи по порядку дерева
     std::vector<LibSpecies> species;   // 06.10.2026: enemy kinds of the game (the enemy drop-down)
+    std::vector<LibPiece> pieces;      // 08.11.2026 (item 25): still pieces of the rooms (the Pieces sheet's other rooms)
     // движения сцен комнаты (люди и Регина в одной сцене; кто кого играет — решает скрипт), каждое — у одной комнаты
     std::map<const DiscFile*, std::vector<int>> scene_motions;
     // текстура (хеш) → чья она в дереве: «a<модель>», «m<меш>», «r<ИМЯ комнаты>» — первое место по порядку дерева
@@ -154,6 +176,12 @@ public:
 private:
     std::map<std::string, int> motion_by_name_;
     std::map<std::tuple<const DiscFile*, int, int>, int> motion_by_place_;
+    // 07.12.2026 (S109): build() and build_textures(); more - the rest of build() for each file read (none: the textures only)
+    // 08.12.2026 (S112): the files read on every core (workers.h: work_in_order), taken in their order - the same catalog; step -
+    // as build_textures'
+    void build_core(Disc& d, std::atomic<int>* done, std::atomic<int>* total,
+                    const std::function<void(const DiscFile*, FileContent&)>& more,
+                    const std::function<void(int done, int total)>& step = nullptr);
     void build_chars();
     void own_motions();
     void own_textures();

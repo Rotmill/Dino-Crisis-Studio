@@ -7,31 +7,19 @@
 #include <unordered_map>
 
 #include "gltf.h"
+#include "lights.h"
 #include "motions.h"
 #include "mp4.h"
 #include "placement.h"
 #include "synth.h"
 
-#define STB_IMAGE_WRITE_IMPLEMENTATION
-#define STBIW_WINDOWS_UTF8
-#include "../deps/stb/stb_image_write.h"
+#include "../deps/stb/stb_image_write.h"   // 07.12.2026 (S109): its implementation and write_png - png.cpp
 
 namespace dc {
 
 static json export_fps(const fs::path& dir, const std::string& name, ModelFormat f);
 static void write_place_info(const fs::path& p, const std::string& what, const std::vector<uint64_t>& keys, const LibPlace& at,
                              const std::vector<LibPlace>& also, const json& fps);
-
-bool write_png(const fs::path& p, int w, int h, const uint32_t* rgba) {
-    Bytes out;
-    stbi_write_png_to_func(
-        [](void* ctx, void* data, int size) {
-            Bytes* o = (Bytes*)ctx;
-            o->insert(o->end(), (uint8_t*)data, (uint8_t*)data + size);
-        },
-        &out, w, h, 4, rgba, w * 4);
-    return !out.empty() && write_file(p, out.data(), out.size());
-}
 
 void create_source_tree(const fs::path& root) {
     std::error_code ec;
@@ -416,29 +404,50 @@ static std::string hex(const uint8_t* p, size_t n) {
 
 void Exporter::write_room_data(const fs::path& dir, const FileContent& c) { write_room_json(dir, c, o_.room_part); }
 
+// 01.11.2026 (4.2.12): one writer of cameras.json - the export and the studio's camera editor (Save to mods)
+json room_cameras_json(const std::string& stem, const std::vector<CameraRec>& recs) {
+    json cams = json::array();
+    for (size_t i = 0; i < recs.size(); i++) {
+        const uint8_t* p = recs[i].raw;
+        json z1 = json::array(), z2 = json::array();
+        for (int k = 0; k < 4; k++) { z1.push_back({s16(p + 4 + k * 4), s16(p + 6 + k * 4)}); z2.push_back({s16(p + 20 + k * 4), s16(p + 22 + k * 4)}); }
+        cams.push_back({{"index", i}, {"type", p[0]}, {"mask", p[1]}, {"camera", p[2]}, {"level", p[3]}, {"zone", z1}, {"zone2", z2},
+                        {"blend", {p[36], p[37], p[38], p[39]}}, {"target", {s16(p + 44), s16(p + 46), s16(p + 48)}},
+                        {"eye", {s16(p + 52), s16(p + 54), s16(p + 56)}}, {"extra", s16(p + 60)}, {"raw", hex(p, 68)}});
+    }
+    return {{"format", "dc-cameras-1"}, {"room", stem},
+            {"about", "Fixed cameras: each record switches to camera `camera` while the player (on floor `level`) stands in "
+                      "`zone` (4 corners x,z). eye/target in mm, Y down. `raw` keeps the bytes not named here."},
+            {"cameras", cams}};
+}
+
+// 01.11.2026 (4.2.13): one writer of collision.json - the export and the studio's collision editor (Save to mods)
+json room_collision_json(const std::string& stem, const Collision& coll) {
+    json rows = json::array();
+    for (int i = 0; i < 17; i++) {
+        json fl = json::array(), wl = json::array();
+        for (auto& f : coll.floors[i])
+            fl.push_back({{"type", f.type}, {"flags", f.flags}, {"pad", f.pad}, {"x", f.x}, {"z", f.z}, {"sx", f.sx}, {"sz", f.sz},
+                          {"h", {f.h[0], f.h[1], f.h[2], f.h[3]}}});
+        for (auto& w : coll.walls[i])
+            wl.push_back({{"type", w.type}, {"flag", w.flag}, {"level_from", w.lvl_lo}, {"level_to", w.lvl_hi}, {"x", w.x}, {"z", w.z},
+                          {"sx", w.sx}, {"sz", w.sz}, {"attr", w.attr}, {"spare", w.spare}});
+        rows.push_back({{"row", i}, {"pad", coll.rows[i].pad}, {"spare", coll.rows[i].spare}, {"floors", fl}, {"walls", wl}});
+    }
+    return {{"format", "dc-collision-1"}, {"room", stem},
+            {"about", "Game collision (what Regina and the dinosaurs walk on and bump into). Row 0: walls for every floor level; "
+                      "row L+1: floors and walls of level L (level = -Y/425). Floor: rectangle x..x+sx, z..z+sz with corner heights h "
+                      "(type 0; 1 = circle radius sx; 2..6 = triangles). Wall: same shapes, active on levels [level_from, level_to) "
+                      "(level_to 0 = all), attr bit 0x8000 = off. Units: mm, Y down."},
+            {"rows", rows}};
+}
+
 void write_room_json(const fs::path& dir, const FileContent& c, const std::string& only) {
     const RoomInfo& r = c.room;
     const Bytes& blk = c.blocks[c.room_block].data;
     auto want = [&](const char* part) { return only.empty() || only == part; };
     if (r.coll.ok && want("collision")) {
-        json rows = json::array();
-        for (int i = 0; i < 17; i++) {
-            json fl = json::array(), wl = json::array();
-            for (auto& f : r.coll.floors[i])
-                fl.push_back({{"type", f.type}, {"flags", f.flags}, {"pad", f.pad}, {"x", f.x}, {"z", f.z}, {"sx", f.sx}, {"sz", f.sz},
-                              {"h", {f.h[0], f.h[1], f.h[2], f.h[3]}}});
-            for (auto& w : r.coll.walls[i])
-                wl.push_back({{"type", w.type}, {"flag", w.flag}, {"level_from", w.lvl_lo}, {"level_to", w.lvl_hi}, {"x", w.x}, {"z", w.z},
-                              {"sx", w.sx}, {"sz", w.sz}, {"attr", w.attr}, {"spare", w.spare}});
-            rows.push_back({{"row", i}, {"pad", r.coll.rows[i].pad}, {"spare", r.coll.rows[i].spare}, {"floors", fl}, {"walls", wl}});
-        }
-        json j = {{"format", "dc-collision-1"}, {"room", c.file->stem},
-                  {"about", "Game collision (what Regina and the dinosaurs walk on and bump into). Row 0: walls for every floor level; "
-                            "row L+1: floors and walls of level L (level = -Y/425). Floor: rectangle x..x+sx, z..z+sz with corner heights h "
-                            "(type 0; 1 = circle radius sx; 2..6 = triangles). Wall: same shapes, active on levels [level_from, level_to) "
-                            "(level_to 0 = all), attr bit 0x8000 = off. Units: mm, Y down."},
-                  {"rows", rows}};
-        write_text(dir / "collision.json", j.dump(1));
+        write_text(dir / "collision.json", room_collision_json(c.file->stem, r.coll).dump(1));
         // наглядно: OBJ (полы — плоскости по высотам углов, стены — призмы)
         std::string obj = "# game collision, native coordinates (mm, Y down)\n";
         int nv = 0;
@@ -468,21 +477,10 @@ void write_room_json(const fs::path& dir, const FileContent& c, const std::strin
         }
         write_text(dir / "collision.obj", obj);
     }
-    if (want("cameras")) {
-        json cams = json::array();
-        for (size_t i = 0; i < r.cameras.size(); i++) {
-            const uint8_t* p = r.cameras[i].raw;
-            json z1 = json::array(), z2 = json::array();
-            for (int k = 0; k < 4; k++) { z1.push_back({s16(p + 4 + k * 4), s16(p + 6 + k * 4)}); z2.push_back({s16(p + 20 + k * 4), s16(p + 22 + k * 4)}); }
-            cams.push_back({{"index", i}, {"type", p[0]}, {"mask", p[1]}, {"camera", p[2]}, {"level", p[3]}, {"zone", z1}, {"zone2", z2},
-                            {"blend", {p[36], p[37], p[38], p[39]}}, {"target", {s16(p + 44), s16(p + 46), s16(p + 48)}},
-                            {"eye", {s16(p + 52), s16(p + 54), s16(p + 56)}}, {"extra", s16(p + 60)}, {"raw", hex(p, 68)}});
-        }
-        json j = {{"format", "dc-cameras-1"}, {"room", c.file->stem},
-                  {"about", "Fixed cameras: each record switches to camera `camera` while the player (on floor `level`) stands in "
-                            "`zone` (4 corners x,z). eye/target in mm, Y down. `raw` keeps the bytes not named here."},
-                  {"cameras", cams}};
-        write_text(dir / "cameras.json", j.dump(1));
+    if (want("cameras")) write_text(dir / "cameras.json", room_cameras_json(c.file->stem, r.cameras).dump(1));
+    if (want("lights")) {   // 09.11.2026 (S32): the lamps of the room (lights.h)
+        RoomLights g;
+        if (lights_parse(r.lights, g)) write_text(dir / "lights.json", lights_json(c.file->stem, g.list).dump(1));
     }
     // зоны звука шагов (hdr[6]; разбор 05.10 — не «триггеры»), расстановка из скрипта: враги, предметы, двери, прочие зоны
     if (!r.triggers.empty() && want("footsteps")) write_text(dir / "footsteps.json", room_footsteps_json(c).dump(1));

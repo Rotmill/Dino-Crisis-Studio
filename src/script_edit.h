@@ -31,7 +31,9 @@ struct ScriptAtom {
     int nid = -1;            // 10.10.2026: a new atom's own number (script.txt label #N): jumps and the directory can point at it
     // 14.10.2026: an enemy (20) the scenario adds: "ROOM MODEL MOTIONS" of a fighter of its kind - the build brings its whole
     // set of motions in (a scene's raptor has 3, the hunting brain asks for ~65: the model would twist and fly).
-    // script.txt: the line "from ROOM MODEL MOTIONS" right after the enemy's line
+    // script.txt: the line "from ROOM MODEL MOTIONS" right after the enemy's line.
+    // 08.11.2026 (STUDIO_REVIEW_1101 item 25): a piece (23) of another room - "from ROOM GROUP" right after its CREATE (its
+    // group bytes 0): the build copies that room's mesh group and its pictures here and gives the CREATE the copy's address
     std::string from;
 };
 
@@ -68,6 +70,11 @@ std::string script_to_text(const ScriptImage& im, const std::string& room);
 std::string script_atoms_text(const ScriptImage& orig, const std::vector<ScriptAtom>& atoms, const std::string& room);
 // обратно: атомы из текста (строки с @ — прежние команды/данные, без @ — новые; пропавшие — удалены)
 bool script_from_text(const ScriptImage& orig, const std::string& text, std::vector<ScriptAtom>& out, std::string& err);
+// 01.11.2026 (STUDIO_REVIEW_1101 4.1): the format of script.txt - its first line "; format: dc-script-text-N" (a comment: every
+// Studio reads past it); a text without one is format 1 (all written before). The newest format this Studio reads:
+constexpr int kScriptTextFormat = 1;
+// the N of that line among the comments and blank lines at the top (0: none)
+int script_text_format(const std::string& text);
 // 10.10.2026: the directory of an atom list - subroutine k -> atom index (-1: its command was removed)
 std::vector<int> script_dir_atoms(const ScriptImage& orig, const std::vector<ScriptAtom>& atoms);
 // a fresh number for a new atom (max nid + 1)
@@ -77,6 +84,34 @@ int script_next_nid(const std::vector<ScriptAtom>& atoms);
 bool script_set_text(ScriptAtom& a, const std::vector<uint16_t>& codes, std::string& err);
 // 14.10.2026: a text reference as a short quote ("..." or "(text)"): read from the bytes up to the end mark, across atoms
 // (a text of the game may start in data and go on in a text atom), control codes left out; for showing only
-std::string script_text_quote(const std::vector<ScriptAtom>& atoms, const ScriptSym& sy, size_t max_len);
+// 02.11.2026 (4.2 rest, b2b_wording, finding 24): signs - the font's codes as their signs (font_signs; the UI), else left out as
+// before (the CLI's scenariodump)
+std::string script_text_quote(const std::vector<ScriptAtom>& atoms, const ScriptSym& sy, size_t max_len, bool signs = false);
+// 21.11.2026 (S84, the player in ST30B: "the cutscene where Regina stands at the levers is not there"): the answers of the
+// question a text asks - its code 08xx (xx: 0 yes / no, 1-3: 3-5 answers; dev main.cpp dc_choice_rects: xx + 2); 0 - it asks none
+int script_text_answers(const std::vector<ScriptAtom>& atoms, const ScriptSym& sy);
+// 10.12.2026 (S120, the player: the ST60B cutscene in the studio is not the game's): the ticks a message that closes by itself
+// (bank 2 bit 12 set when its TEXT ran) stays open, from the TEXT's tick to the tick a task waiting for it (0x12) goes on - the
+// game's message update func_8001E448 reads the text once a tick after the task runner: TEXT sets its first delay to 1
+// (func_8001E2D4 +25), a letter waits the typing speed (+24, 0 at TEXT; a space waits nothing; func_8001E558), 0x10NN sets the
+// speed to NN and waits NN (func_8001E770), 0x2xNN a colour, the end 0xA000 closes the window and clears 2/0. A voiced line of
+// the English version ("spaces {10NN}") - NN + 3; seen in the dev on all 9 lines of ST60B S0318 (NN 60 / 90 / 120: 63 / 93 / 123).
+// -1: the text waits for the player on the way (a page 0x01xx, a question 0x08xx, a code not known) or cannot be read
+int script_text_ticks(const std::vector<ScriptAtom>& atoms, const ScriptSym& sy);
+
+// 11.11.2026 (S38d, the player: "pick by polygons the whole object, a chair say, and delete it, or duplicate it, and move it where
+// I want, and how I want"): the line under a piece's CREATE (23) "from ROOM GROUP [T0 T3-5 Q1 ...] [GROUP Q7 ...]" - without
+// polygons the whole mesh group of ROOM (item 25); with them a piece of those polygons (triangles T, quads Q of each group of
+// ROOM's mesh): the build copies them into one new group, their corners less the middle of their box (pieces.h
+// piece_from_build) - the CREATE's place is where that middle stands, its turn turns them about it
+struct PieceFrom {
+    std::string room;                                                             // upper case
+    std::vector<std::pair<uint32_t, std::vector<std::pair<char, int>>>> groups;   // address -> its polygons ('t' / 'q', index)
+    bool polys = false;                                                           // polygons named (every group has some)
+};
+bool piece_from_parse(const std::string& text, PieceFrom& f, std::string* err = nullptr);   // text: after "from " (";" ends it)
+// its one name (convert.cpp, room_pieces, the view): ROOM, the groups by address, each one's T then Q in order, runs as a-b
+std::string piece_from_text(const PieceFrom& f);
+std::string piece_from_norm(const std::string& text);   // that name of a text (unreadable: its upper case)
 
 }  // namespace dc

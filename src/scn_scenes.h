@@ -9,6 +9,7 @@
 //   "leap to" a point inside (0x3A raptor mode 4), shown after 10 frames with the glass sound 144, then back to its AI.
 // Both stand inside "If the raptor's death flag is clear": killed once, it does not come again (like the game's own).
 #pragma once
+#include <set>
 #include "scenario.h"
 #include "scn_ops.h"
 
@@ -36,7 +37,17 @@ const char* scn_scene_name(int kind);
 // values that fit the room (death_flag is the caller's: it must be free in the whole game). false + err: not possible here.
 // model 0: the room has no raptor - the caller names a fighter of another room (model, motions, from): the build brings
 // its body and motions in, as for any enemy in any room
-bool scn_scene_defaults(const std::vector<ScriptAtom>& atoms, int kind, ScnScene& s, std::string& err);
+// 01.11.2026 (STUDIO_REVIEW_1101 4.1): near - a point clicked in the view (mm, Y down): the raptor comes in through the door
+// nearest to it (no door: at the point), leaps in at it; nullptr - the room's first door
+bool scn_scene_defaults(const std::vector<ScriptAtom>& atoms, int kind, ScnScene& s, std::string& err, const float* near = nullptr);
+// 10.12.2026 (S121): the bits of flag bank 3 (the room's signals: 64 bits, zeroed when a room is entered) the room's lines
+// use - the flag lines that test, wait for, set or clear one (0x14 0x18 0x25 0x26), the done flags of scripted moves (0x3A +3,
+// 0x5A +2: the game's code raises them when the move ends) and the flags of zones (0x28: type 2 sets one, 7 examine, 11 switch)
+std::set<int> room_signals_used(const std::vector<ScriptAtom>& atoms);
+// a lasting signal of the room none of them uses, from the top (63 .. 32); -1 - every one taken. Bits 0..31 live one tick: the
+// game zeroes them every tick (func_8004A554: 16..31 right after the task runner, 0..15 after the actors), so a signal there
+// reaches only the tasks after its setter in that tick. The enemy scenes and the flag blocks take their signals here
+int room_signal_free(const std::vector<ScriptAtom>& atoms);
 // the scene as a tree node; its atoms are appended to `atoms`
 ScnNode scn_scene_build(std::vector<ScriptAtom>& atoms, const ScnScene& s);
 
@@ -53,5 +64,41 @@ void scn_scene_apply(std::vector<ScriptAtom>& atoms, const ScnNode& n, const Scn
 // slot): it never holds up the event it is added to (room start goes on setting the room up)
 bool scn_scene_add(Scenario& s, std::vector<ScriptAtom>& atoms, int region, const std::string& key, const ScnScene& sc,
                    int wait, std::string& err);
+
+// 02.11.2026 (STUDIO_REVIEW_1101 4.2.17): ready blocks - one entry of "+ Add" puts in the lines the game's own scripts use for
+// the same thing (the rooms and places each pattern was copied from: scn_scenes.cpp)
+enum ScnBlockKind { BLK_WAIT, BLK_FLAG_SET, BLK_FLAG_CLEAR, BLK_MESSAGE, BLK_ITEM_GIVE, BLK_ITEM_TAKE, BLK_CAMERA, BLK_CHANCE,
+                    BLK_MUSIC,   // 02.11.2026 (4.2 rest, 17f): room music (0x6A)
+                    BLK_COUNT };
+
+struct ScnBlock {
+    int kind = BLK_WAIT;
+    int frames = 30;          // wait, camera shot: how long (30 per second)
+    int flag = -1;            // set / clear flag: bank * 1000 + bit (-1: none picked yet)
+    int item = 0;             // give / take: the bit of flag bank 11 the item is held by (the item table's b: its own number)
+    int camera = 0;           // camera shot: the record of the room's camera list (0x30 mode 9 takes its place in the list)
+    bool hands_off = true;    // camera shot: the player's control off and the enemies standing by meanwhile
+    bool glide = false;       // camera shot: glide back to the room camera (0x30 mode 0 with 1)
+    int chance = 50;          // with chance: percent, 1..99
+    bool pause = true;        // message: the game paused until the player closes it
+    ScriptSym text;           // message: the text - an old place (target) or a new text atom (tnew); at and type are the builder's
+    // 02.11.2026 (4.2 rest, 17f): room music - the value of the game's music table (group << 4 | variant; 0x0FFF: none), the room
+    // (stage << 8 | room, -1: none picked), the music started as the player comes in (0x8000)
+    int music = 0x0FFF;
+    int room = -1;
+    bool on_entry = true;
+};
+
+const char* scn_block_name(int kind);
+// the lines of a block as tree nodes, in order (atoms appended to `atoms`); a chance block ends with its If - the lines it
+// holds go into it. false + err: a value does not fit
+bool scn_block_build(std::vector<ScriptAtom>& atoms, const ScnBlock& b, std::vector<ScnNode>& out, std::string& err);
+// a chance block found again by its shape: ns[i] is its If and the three lines before it make the random number; its percent
+// (-1: not one). The game's rooms have none (their random tests jump on other conditions)
+int scn_chance_at(const std::vector<ScriptAtom>& atoms, const std::vector<ScnNode>& ns, int i);
+// 02.11.2026 (4.2 rest, b2b): the lines a chance block's If takes with it when it is deleted - the three before it and the line
+// right after it that picks the object picked before the block again (its builder puts one there when a later line needs it);
+// `before` - the object picked before the block (category, number) as the event's lines go. Empty: ns[i] is not a chance block
+std::vector<int> scn_chance_lines(const std::vector<ScriptAtom>& atoms, const std::vector<ScnNode>& ns, int i, std::pair<int, int> before);
 
 }  // namespace dc

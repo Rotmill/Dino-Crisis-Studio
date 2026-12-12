@@ -65,6 +65,14 @@ struct ScnCtx {
     std::function<std::string(int)> sub;                 // subroutine number -> its title
     std::function<int(int)> actor_kind;                  // actor slot -> kind (from the room's actor commands), -1 unknown
     std::function<std::string(int, int)> obj_note;       // (category, number) -> what the room uses it for ("" none)
+    // 02.11.2026 (STUDIO_REVIEW_1101 4.2.16): names instead of numbers ("" or unset: the numbers, as the CLI dumps them); the
+    // numbers a name stood for go to *raw (the Script view shows them in the line's tooltip)
+    std::function<std::string(int)> flag;                // bank * 1000 + bit -> its name
+    std::function<std::string(const ScriptAtom&, const ScnField&, uint32_t)> ptr;   // an address -> what is there
+    // 02.11.2026 (b2 fixes): a place (xyz, the game's mm) or a turn (one value, 4096 a circle) as the Studio's fields show it
+    // (metres, up positive; degrees); "" or unset: the numbers (the places' numbers then go to *raw)
+    std::function<std::string(const ScnField&, const int*)> units;
+    std::vector<std::string>* raw = nullptr;
     int sel_cat = 0, sel_num = 0;                        // the object selected before the command (a new task: 0, 0)
     int last_test = -1;                                  // the opcode of the last condition command before (raw jumps)
 };
@@ -123,5 +131,12 @@ struct ScnPoint {
 std::vector<ScnPoint> scn_points(const ScriptAtom& a);
 int scn_quad_at(const ScriptAtom& a);           // -1: no area
 float scn_quad_y(const ScriptAtom& a);          // the height of the zone's floor (floor L: y = -425 * L)
+// 10.11.2026 (S37c, the player: "pull a side, so that it all stays even"): side k of a zone (corner k to corner k+1, x z in mm).
+// quad_side_normal - its outward unit normal (0 0: no length). quad_side_pull - the side moved by s mm along that normal: it stays
+// parallel to itself, each of its two corners slides along its other side (the neighbours keep their lines: a rectangle stays
+// one); s held so that the zone keeps at least min_mm across and its sides at least min_mm long (never inside out). q: the
+// corners at the press, out: the corners now; returns the s taken
+void quad_side_normal(const float q[4][2], int k, float n[2]);
+float quad_side_pull(const float q[4][2], int k, float s, float out[4][2], float min_mm = 50);
 
 }  // namespace dc

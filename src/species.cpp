@@ -3,8 +3,8 @@
 #include "library.h"
 #include "placement.h"
 
-#include <functional>
 #include <map>
+#include <set>
 #include <vector>
 
 namespace dc {
@@ -29,8 +29,8 @@ bool species_put(const FileContent& src, uint32_t model, uint32_t motions, const
     if (!parse_model(mb->data, mb->dest, model - mb->dest, m)) { err = strfmt("no model at %08X", model); return false; }
     const int nb = (int)m.bones.size();
     // ---- the same body in this room: its own model (its pictures are here)
-    uint32_t own = 0;
-    if (dst) {
+    uint32_t own = dst ? species_own_model(src, model, *dst) : 0;   // 01.11.2026 (4.2.14): the one wearing the same pictures first
+    if (dst && !own) {
         const uint64_t k = actor_key_blk(mb->data, mb->dest, model - mb->dest);
         for (const ActorPart& a : dst->actors) {
             if (!k || a.block < 0 || a.block >= (int)dst->blocks.size() || (int)a.model.bones.size() != nb) continue;
@@ -83,30 +83,14 @@ bool species_put(const FileContent& src, uint32_t model, uint32_t motions, const
     const uint32_t at_tab = (uint32_t)blk.size();
     blk.resize(blk.size() + tab.size() * 4u, 0);
     std::map<uint32_t, uint32_t> moved;
-    uint32_t mbytes = 0;
-    // one motion to the end of the block (once); a record {u32 address of another motion, u32 -1} is a link to that motion
-    // (ST100 raptor: entries 57 and the last ones) - the motion it links to goes too, the link gets its new address
-    std::function<bool(uint32_t, int, uint32_t&)> put_motion = [&](uint32_t addr, int depth, uint32_t& na) -> bool {
-        auto it = moved.find(addr);
-        if (it != moved.end()) { na = it->second; return true; }
+    uint32_t mbytes = 0, first_real = 0;
+    // one motion to the end of the block (once): header, keys, frames, its pointer to the frames moved; false - no motion there
+    auto put_real = [&](uint32_t addr, uint32_t& na) -> bool {
         const RamBlock* b = block_of(src, addr);
-        if (!b || addr + 8 > b->dest + b->data.size()) { err = strfmt("the motion %08X is not in the blocks", addr); return false; }
+        if (!b || addr + 8 > b->dest + b->data.size()) return false;
         const uint32_t o = addr - b->dest;
-        if (le32(&b->data[o + 4]) == 0xFFFFFFFFu) {
-            if (depth > 4) { err = strfmt("the motion link %08X goes round", addr); return false; }
-            uint32_t tgt = 0;
-            if (!put_motion(le32(&b->data[o]), depth + 1, tgt)) return false;
-            while (blk.size() % 4) blk.push_back(0);
-            const uint32_t at = (uint32_t)blk.size();
-            blk.resize(blk.size() + 8u, 0);
-            put32(&blk[at], tgt);
-            put32(&blk[at + 4], 0xFFFFFFFFu);
-            na = base + at;
-            moved.emplace(addr, na);
-            return true;
-        }
         std::vector<Motion> ms = walk_motions(b->data, b->dest, o, nb);
-        if (ms.empty() || ms[0].hdr != o) { err = strfmt("the motion %08X is not a motion of %d bones", addr, nb); return false; }
+        if (ms.empty() || ms[0].hdr != o) return false;
         const Motion& mo = ms[0];
         const uint32_t len = mo.data + (uint32_t)mo.nframes * (uint32_t)mo.fsize - mo.hdr;
         while (blk.size() % 4) blk.push_back(0);
@@ -116,11 +100,53 @@ bool species_put(const FileContent& src, uint32_t model, uint32_t motions, const
         na = base + at;
         moved.emplace(addr, na);
         mbytes += len;
+        if (!first_real) first_real = na;
+        return true;
+    };
+    // a record {u32 address, u32 -1} is a link: its word points 8 bytes on, at the next record, and the links run on to the
+    // next motion of the table (ST100 raptor: entries 57, 63-66, 71-74). 31.10.2026 (player: "the game takes no one but the
+    // raptors"): a chain is as long as the table has empty places (ST10D raptor of variant 10: 49 links in one), and the last
+    // chain of a table may end at what is no motion - the next table (ST405 pteranodon: entries 39-42; ST10D variant 10:
+    // 27-75). Copied link by link, each with the new address of the next; a chain that ends at no motion is pointed at the
+    // first motion of the table, so nothing ever plays bytes of another room. Before, 4 links were the most and such a kind
+    // could not be built at all
+    std::vector<uint32_t> dangling;                     // links of ours whose word gets the first motion at the end
+    auto put_entry = [&](uint32_t addr, uint32_t& na) -> bool {
+        std::vector<uint32_t> chain;
+        std::set<uint32_t> seen;
+        uint32_t a = addr;
+        for (;;) {
+            if (moved.count(a)) break;
+            const RamBlock* b = block_of(src, a);
+            if (!b || a + 8 > b->dest + b->data.size() || le32(&b->data[a - b->dest + 4]) != 0xFFFFFFFFu) break;
+            if (!seen.insert(a).second) break;          // a chain that goes round: ends here, at no motion
+            chain.push_back(a);
+            a = le32(&b->data[a - b->dest]);
+        }
+        uint32_t t = 0;
+        bool end_ok = true;
+        auto it = moved.find(a);
+        if (it != moved.end()) t = it->second;
+        else if (!put_real(a, t)) {
+            if (chain.empty()) { err = strfmt("the motion %08X is not a motion of %d bones", addr, nb); return false; }
+            end_ok = false;
+        }
+        for (size_t k = chain.size(); k-- > 0;) {
+            while (blk.size() % 4) blk.push_back(0);
+            const uint32_t at = (uint32_t)blk.size();
+            blk.resize(blk.size() + 8u, 0);
+            put32(&blk[at], t);
+            put32(&blk[at + 4], 0xFFFFFFFFu);
+            if (!end_ok) { dangling.push_back(at); end_ok = true; }
+            t = base + at;
+            moved.emplace(chain[k], t);
+        }
+        na = t;
         return true;
     };
     for (size_t i = 0; i < tab.size(); i++) {
         uint32_t na = 0;
-        if (!put_motion(tab[i], 0, na)) {
+        if (!put_entry(tab[i], na)) {
             blk_room.resize(start_room);
             mod.resize(start_mod);
             err = strfmt("motion %d of the table: %s", (int)i, err.c_str());
@@ -128,6 +154,13 @@ bool species_put(const FileContent& src, uint32_t model, uint32_t motions, const
         }
         put32(&blk[at_tab + (uint32_t)i * 4u], na);
     }
+    if (!first_real) {
+        blk_room.resize(start_room);
+        mod.resize(start_mod);
+        err = strfmt("the motion table %08X has no motion of %d bones", motions, nb);
+        return false;
+    }
+    for (uint32_t at : dangling) put32(&blk[at], first_real);
     const uint32_t kModMax = 32u << 20;                   // the runtime maps 32 MB (memory.c, DC_MOD_RAM_MB)
     if (mod.size() > kModMax) {
         blk_room.resize(start_room);
@@ -140,12 +173,36 @@ bool species_put(const FileContent& src, uint32_t model, uint32_t motions, const
     if (own)
         note = strfmt("the room's own model of this body at %08X (its pictures), %d motion(s) %u bytes, table at %08X (memory for mods)",
                       own, (int)moved.size(), mbytes, new_motions);
-    else
-        note = strfmt("model %u bytes (%d bones, %s; this room has no such body - its pictures are of %s, here other pictures lie "
-                      "at those places), %d motion(s) %u bytes, table at %08X (memory for mods)", (unsigned)md.size(), nb,
-                      in_room ? "room block" : "memory for mods", src.file ? src.file->stem.c_str() : "the other room",
+    else   // 01.11.2026 (4.2.14): no dst - the caller copies it on purpose (this room's model of the body wears other pictures)
+        note = strfmt("model %u bytes (%d bones, %s; %s %s%s), %d motion(s) %u bytes, table at %08X (memory for mods)", (unsigned)md.size(), nb,
+                      in_room ? "room block" : "memory for mods", dst ? "this room has no such body - its pictures are of" : "its own pictures, of",
+                      src.file ? src.file->stem.c_str() : "the other room", dst ? ", here other pictures lie at those places" : "",
                       (int)moved.size(), mbytes, new_motions);
     return true;
+}
+
+uint32_t species_own_model(const FileContent& src, uint32_t model, const FileContent& dst, bool* body) {
+    if (body) *body = false;
+    const ActorPart* sa = nullptr;
+    for (const ActorPart& a : src.actors)
+        if (a.block >= 0 && a.block < (int)src.blocks.size() && ((src.blocks[a.block].dest + a.model.hdr) & 0x1FFFFFu) == (model & 0x1FFFFFu)) { sa = &a; break; }
+    if (!sa) return 0;
+    const RamBlock& sb = src.blocks[sa->block];
+    const uint64_t k = actor_key_blk(sb.data, sb.dest, sa->model.hdr);
+    uint64_t want = 0;
+    bool have = false;
+    std::string col;
+    for (const ActorPart& a : dst.actors) {
+        if (!k || a.block < 0 || a.block >= (int)dst.blocks.size() || a.model.bones.size() != sa->model.bones.size()) continue;
+        const RamBlock& b = dst.blocks[a.block];
+        if (actor_key_blk(b.data, b.dest, a.model.hdr) != k) continue;
+        if (body) *body = true;
+        if (!have) { model_look(src.vram, sa->model, want, col); have = true; }
+        uint64_t lk = 0;
+        model_look(dst.vram, a.model, lk, col);
+        if (lk == want) return b.dest + a.model.hdr;
+    }
+    return 0;
 }
 
 int species_motions(const FileContent& c, uint32_t tab) {

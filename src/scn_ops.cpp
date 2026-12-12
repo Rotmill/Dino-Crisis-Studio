@@ -4,6 +4,7 @@
 // the operator of the jump; objects of SELECT named by what the room does with them.
 #include "scn_ops.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <map>
@@ -524,18 +525,39 @@ std::string scn_phrase(const ScriptAtom& a, const ScnCtx& c) {
         for (auto& x : o->fields) if (key == x.name) f = &x;
         if (!f) continue;
         const int v = scn_get(a, *f);
+        // 01.11.2026 (review: "a random item x0"): "x{count}" only when more than one
+        if (key == "count" && v <= 1 && out.size() >= 2 && out.compare(out.size() - 2, 2, " x") == 0) { out.resize(out.size() - 2); continue; }
         switch (f->t) {
         case FT_FRAMES: out += frames_text(v); break;
-        case FT_FLAG: out += strfmt("%d/%d", v / 1000, v % 1000); break;
+        case FT_FLAG: {
+            const std::string n = c.flag ? c.flag(v) : std::string();   // 02.11.2026 (4.2.16): by name, the numbers aside
+            if (n.empty()) out += strfmt("%d/%d", v / 1000, v % 1000);
+            else {
+                out += "\"" + n + "\"";
+                if (c.raw) c.raw->push_back(strfmt("%s %d/%d", f->name, v / 1000, v % 1000));
+            }
+            break;
+        }
         case FT_SUB: out += c.sub ? c.sub(v) : strfmt("subroutine %d", v); break;
         case FT_ROOMCODE: out += room_code(v); break;
         case FT_KIND: out += kind_text(v); break;
         case FT_ITEM: out += item_text(v); break;
         case FT_LOCK: if (v) out += " (" + scn_lock_name(v) + ")"; break;
-        case FT_TURN: out += strfmt("%d deg", (int)lround(v * 360.0 / 4096.0)); break;
-        case FT_XYZ:
-            out += strfmt("%d, %d, %d", (int)(int16_t)le16(&a.b[f->at]), (int)(int16_t)le16(&a.b[f->at + 2]), (int)(int16_t)le16(&a.b[f->at + 4]));
+        case FT_TURN: {   // 02.11.2026 (b2 fixes, finding 20): as the Studio's turn fields (c.units), the CLI as before
+            const std::string u = c.units ? c.units(*f, &v) : std::string();
+            out += u.empty() ? strfmt("%d deg", (int)lround(v * 360.0 / 4096.0)) : u;
             break;
+        }
+        case FT_XYZ: {   // 02.11.2026 (b2 fixes, finding 12): a place as the field under the line shows it, its mm in the tooltip
+            const int xyz[3] = {(int)(int16_t)le16(&a.b[f->at]), (int)(int16_t)le16(&a.b[f->at + 2]), (int)(int16_t)le16(&a.b[f->at + 4])};
+            const std::string u = c.units ? c.units(*f, xyz) : std::string();
+            if (u.empty()) out += strfmt("%d, %d, %d", xyz[0], xyz[1], xyz[2]);
+            else {
+                out += u;
+                if (c.raw) c.raw->push_back(strfmt("%s %d, %d, %d", f->name, xyz[0], xyz[1], xyz[2]));
+            }
+            break;
+        }
         case FT_SELCAT: out += scn_object_name(v, a.b.size() > 2 ? a.b[2] : 0, c); break;
         case FT_FIELD: {
             const std::string n = scn_field_name(c.sel_cat, v);
@@ -556,7 +578,16 @@ std::string scn_phrase(const ScriptAtom& a, const ScnCtx& c) {
             for (auto& kv : scn_names(f->names)) if (v & kv.first) out += ", " + kv.second;
             break;
         }
-        case FT_PTR: out += (uint32_t)v >= 0x80000000u ? strfmt("%08X", (uint32_t)v) : strfmt("#%d", v); break;
+        case FT_PTR: {
+            const std::string n = c.ptr ? c.ptr(a, *f, (uint32_t)v) : std::string();   // 02.11.2026 (4.2.16): what is there
+            if (!n.empty()) {
+                out += n;
+                if (c.raw) c.raw->push_back(strfmt("%s %08X", f->name, (uint32_t)v));
+            } else {
+                out += (uint32_t)v >= 0x80000000u ? strfmt("%08X", (uint32_t)v) : strfmt("#%d", v);
+            }
+            break;
+        }
         case FT_TEXT: {
             const ScriptSym* sy = nullptr;
             for (auto& s : a.syms) if (s.at == f->at && s.type == 2) sy = &s;
@@ -722,5 +753,68 @@ int scn_quad_at(const ScriptAtom& a) {
 }
 
 float scn_quad_y(const ScriptAtom& a) { return a.b.size() > 22 ? -425.0f * a.b[22] : 0.0f; }
+
+void quad_side_normal(const float q[4][2], int k, float n[2]) {
+    k &= 3;
+    const int j = (k + 1) & 3;
+    const float ex = q[j][0] - q[k][0], ez = q[j][1] - q[k][1], l = std::hypot(ex, ez);
+    n[0] = n[1] = 0;
+    if (l < 1e-3f) return;
+    n[0] = ez / l;
+    n[1] = -ex / l;
+    float cx = 0, cz = 0;   // outward: away from the zone's middle
+    for (int i = 0; i < 4; i++) {
+        cx += q[i][0] * 0.25f;
+        cz += q[i][1] * 0.25f;
+    }
+    if (((q[k][0] + q[j][0]) * 0.5f - cx) * n[0] + ((q[k][1] + q[j][1]) * 0.5f - cz) * n[1] < 0) {
+        n[0] = -n[0];
+        n[1] = -n[1];
+    }
+}
+
+float quad_side_pull(const float q[4][2], int k, float s, float out[4][2], float min_mm) {
+    for (int i = 0; i < 4; i++) {
+        out[i][0] = q[i][0];
+        out[i][1] = q[i][1];
+    }
+    k &= 3;
+    float n[2];
+    quad_side_normal(q, k, n);
+    if (n[0] == 0 && n[1] == 0) return 0;
+    const int c[2] = {k, (k + 1) & 3}, o[2] = {(k + 3) & 3, (k + 2) & 3};   // the side's corners, the far end of each one's other side
+    float u[2][2];   // each corner's way per mm along the normal: along its other side (that side keeps its line); a side within
+                     // ~78 degrees of this one's line (it would run off far): straight along the normal
+    for (int t = 0; t < 2; t++) {
+        const float ux = q[c[t]][0] - q[o[t]][0], uz = q[c[t]][1] - q[o[t]][1], l = std::hypot(ux, uz);
+        const float dn = l > 1e-3f ? (ux * n[0] + uz * n[1]) / l : 0;
+        if (dn < 0.2f) {
+            u[t][0] = n[0];
+            u[t][1] = n[1];
+        } else {
+            u[t][0] = ux / l / dn;
+            u[t][1] = uz / l / dn;
+        }
+    }
+    // held: the side at least min_mm off the far corners' line (inwards), and itself at least min_mm long (its corners converge
+    // when the neighbours lean in)
+    float lo = -1e9f, hi = 1e9f;
+    for (int t = 0; t < 2; t++) {
+        const float w = (q[k][0] - q[o[t]][0]) * n[0] + (q[k][1] - q[o[t]][1]) * n[1];   // the far corner's depth behind the side
+        lo = std::max(lo, std::min(0.0f, min_mm - w));
+    }
+    const float ex = q[c[1]][0] - q[c[0]][0], ez = q[c[1]][1] - q[c[0]][1], len = std::hypot(ex, ez);
+    if (len > 1e-3f) {
+        const float a = ((u[1][0] - u[0][0]) * ex + (u[1][1] - u[0][1]) * ez) / len;   // the side's length per mm of s
+        if (a < -1e-4f) hi = std::max(0.0f, (len - min_mm) / -a);
+        if (a > 1e-4f) lo = std::max(lo, std::min(0.0f, -(len - min_mm) / a));
+    }
+    s = std::clamp(s, lo, std::max(lo, hi));
+    for (int t = 0; t < 2; t++) {
+        out[c[t]][0] = q[c[t]][0] + u[t][0] * s;
+        out[c[t]][1] = q[c[t]][1] + u[t][1] * s;
+    }
+    return s;
+}
 
 }  // namespace dc

@@ -1,5 +1,6 @@
 #include "content.h"
 #include "library.h"
+#include "i18n.h"
 
 #include <algorithm>
 #include <cstring>
@@ -493,6 +494,76 @@ bool analyze_raw(Disc& disc, const DiscFile& f, Bytes raw, FileContent& c) {
     name_parts(c);
     link_actor_motions(c);
     return true;
+}
+
+// 02.11.2026 (4.2 rest, F15): the sound of Regina's step on a material. A step plays sound B0 or B1 (the feet in turn; func_8004D034)
+// through func_8005D11C, which adds twice the material of the first zone of her level that holds her; the sound's entry - 4
+// bytes at 0x801FE900 + id * 4 (the room file loads 90..DF there): byte 0 bits 0-5 the bank's slot (its header - the table at
+// 0x8009E538), byte 1 bits 0-6 the program, byte 2 bits 4-7 its first tone (func_8005CBF8); the bank - the room file's VAB
+// header loaded for that slot (its entry's param, bits 16-23). The sample - the one that tone plays (its SPU address)
+StepSound step_sound(const FileContent& c, int m, int foot) {
+    StepSound s;
+    s.id = (0xB0 + foot + 2 * m) & 0xFF;
+    const uint32_t a = 0x801FE900u + 4u * (uint32_t)s.id;
+    const uint8_t* e = nullptr;
+    for (const RamBlock& b : c.blocks)   // the last record of the file that writes it
+        if (b.dest <= a && a + 4 <= b.dest + b.data.size()) e = &b.data[a - b.dest];
+    if (!e) { s.why = strfmt(T("This room's file does not set sound %02X", "Файл комнаты не задаёт звук %02X"), s.id); return s; }
+    memcpy(s.e, e, 4);
+    if (!(e[0] | e[1] | e[2] | e[3])) { s.why = strfmt(T("This room sets no sound %02X (its entry is zeros)", "Комната не задаёт звук %02X (запись из нулей)"), s.id); return s; }
+    s.slot = e[0] & 0x3F;
+    s.prog = e[1] & 0x7F;
+    s.tone = e[2] >> 4;
+    for (int bi = 0; bi < (int)c.banks.size() && s.bank < 0; bi++) {
+        const int he = c.banks[bi].hdr_entry;
+        if (he >= 0 && he < (int)c.ents.size() && (int)((c.ents[he].param >> 16) & 0xFF) == s.slot) s.bank = bi;
+    }
+    if (s.bank < 0) { s.why = strfmt(T("Sound %02X: its bank (slot %d) is not in this room's file", "Звук %02X: его банк (слот %d) не в файле комнаты"), s.id, s.slot); return s; }
+    const Vab& v = c.banks[s.bank].vab;
+    if (s.prog >= (int)v.tones.size() || s.tone >= (int)v.tones[s.prog].size()) {
+        s.why = strfmt(T("Sound %02X: the bank has no such tone", "Звук %02X: в банке нет такого тона"), s.id);
+        return s;
+    }
+    const uint16_t addr = v.tones[s.prog][s.tone].addr;
+    for (int si = 0; si < (int)v.samples.size() && s.sample < 0; si++)
+        if (v.samples[si].addr == addr && !v.samples[si].pcm.empty()) s.sample = si;
+    if (s.sample < 0) s.why = strfmt(T("Sound %02X: the bank has no sample at its tone's address", "Звук %02X: в банке нет сэмпла по адресу тона"), s.id);
+    return s;
+}
+
+// 08.11.2026 (S16, D6: "the material's number -> its name"): a material is the sound its steps play - the room's entry B0 + foot +
+// 2 * material - so a name goes by the sample (fnv-1a 32 of its PCM). The CLI's stepsounds over the 121 rooms of USA v1.1
+// (WORK_2026-10-31_STUDIO\room_display\r56\s16_steps): 36 samples; six are steps, named by the surface their zones lie on in
+// the rooms (the grates of ST306's corridor, the glass under ST202's window, the earth patch of ST407 among its concrete, the
+// carpet of the 2F offices); the others are the rooms' own sounds on entries no zone of theirs uses
+static const char* step_sample_name(uint32_t h) {
+    switch (h) {
+    case 0xFFB9A800u: return "Hard floor";          // material 0 of 105 rooms
+    case 0x8BBBC1CAu: return "Metal grate";         // ST306's 12 grates and 60 more rooms
+    case 0x9C92EA7Au: return "Metal grate, softer"; // the same sound quieter: ST10F, ST30B, ST112 (the lift area)
+    case 0xD64E6BB1u: return "Earth";               // material 0 outdoors (ST10E, ST114, ST404, ST40A), ST407's patch
+    case 0x8765D99Au: return "Carpet";              // material 0 of the 2F offices (ST202-ST206)
+    case 0x7847324Eu: return "Broken glass";        // ST202 and ST203, by the window the T-rex broke
+    }
+    return nullptr;
+}
+
+std::string step_material_name(const FileContent& c, int m) {
+    const char* nm[2] = {nullptr, nullptr};
+    bool plays[2] = {false, false};
+    for (int foot = 0; foot < 2; foot++) {
+        const StepSound s = step_sound(c, m, foot);
+        if (!s.why.empty()) continue;
+        plays[foot] = true;
+        const std::vector<int16_t>& pcm = c.banks[s.bank].vab.samples[s.sample].pcm;
+        const uint8_t* p = (const uint8_t*)pcm.data();
+        uint32_t h = 0x811C9DC5u;
+        for (size_t i = 0; i < pcm.size() * 2; i++) { h ^= p[i]; h *= 0x01000193u; }
+        nm[foot] = step_sample_name(h);
+    }
+    if (!nm[0] && !nm[1]) return std::string();
+    if (!plays[0] || !plays[1] || (nm[0] && nm[1] && !strcmp(nm[0], nm[1]))) return nm[0] ? nm[0] : nm[1];
+    return std::string(nm[0] ? nm[0] : "another sound") + " / " + (nm[1] ? nm[1] : "another sound");
 }
 
 }  // namespace dc

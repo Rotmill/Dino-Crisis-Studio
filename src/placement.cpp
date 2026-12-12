@@ -177,6 +177,16 @@ json room_enemies_json(const FileContent& c) {
             {"enemies", arr}};
 }
 
+json item_record_json(const uint8_t* p) {
+    const uint8_t* r = p + 4;
+    json e = {{"zone_index", p[1]}, {"zone", quad_out(r)}};
+    fields_out(e, r, kZone, NF(kZone));
+    fields_out(e, r, kItem, NF(kItem));
+    const int id = le16(r + 24);
+    e["item_name"] = id == 0xFF ? std::string("random") : item_name(id);
+    return e;
+}
+
 json room_items_json(const FileContent& c) {
     json arr = json::array();
     if (!c.is_room) return arr;
@@ -185,12 +195,9 @@ json room_items_json(const FileContent& c) {
         if (o.op != 0x28 || o.size < 44) continue;
         const uint8_t* p = &blk[c.room.script_off + o.pc];
         if (p[2] != 4) continue;
-        const uint8_t* r = p + 4;
-        json e = {{"zone_index", p[1]}, {"subroutine", o.sub}, {"offset", o.pc}, {"zone", quad_out(r)}};
-        fields_out(e, r, kZone, NF(kZone));
-        fields_out(e, r, kItem, NF(kItem));
-        int id = le16(r + 24);
-        e["item_name"] = id == 0xFF ? std::string("random") : item_name(id);
+        json e = item_record_json(p);
+        e["subroutine"] = o.sub;
+        e["offset"] = o.pc;
         arr.push_back(e);
     }
     return {{"format", "dc-items-1"}, {"room", c.file->stem},
@@ -330,6 +337,9 @@ void PlacementCtx::ensure(Disc& d) {
         if (n >= 64 && n <= 4096) bits7 = (int)n;
     }
     used45.insert(0);                                   // 0 - "no flag" for the ACTOR op
+    // 02.11.2026: the game's enemy_count cheat gives its copies death flags 150 + slot (slots 9..0, banks 4 and 5) and clears
+    // them before each copy: a new enemy with one of them would come back to life
+    for (int b = 150; b <= 159; b++) used45.insert(b);
     for (auto& f : d.files) {
         if (f.cat != "rooms" || f.stream) continue;
         FileContent c;
@@ -338,6 +348,15 @@ void PlacementCtx::ensure(Disc& d) {
         for (auto& o : room_ops(c)) {
             const uint8_t* p = &blk[c.room.script_off + o.pc];
             if (o.op == 0x28 && o.size >= 44 && p[2] == 4) used7.insert(le16(p + 4 + 28));
+            if (o.op == 0x28 && o.size >= 44 && p[2] == 4 && core_item.empty()) {
+                const uint8_t* r = p + 4;
+                if ((le32(r + 32) & 0x1FFFFFu) == 0x180000u && r[16] == 4 && r[30] != 0xFF && r[31] == 0 && le32(r + 36) == 0 &&
+                    le16(r + 24) != 0xFF) {
+                    core_item.assign(p, p + 44);
+                    core_item_room = f.stem;
+                    core_item_off = o.pc;
+                }
+            }
             if ((o.op == 0x25 || o.op == 0x26 || o.op == 0x18) && p[1] == 7) used7.insert(p[2]);
             if (o.op == 0x28 && o.size >= 32 && p[2] == 2 && p[4 + 24] == 7) used7.insert(p[4 + 25]);
             if (o.op == 0x20 && o.size >= 24) used45.insert(p[4]);
@@ -468,6 +487,13 @@ bool room_placement_structure(const json& j, const char* what, std::vector<Scrip
     try {
         if (!j.count(w)) return true;
         const json& arr = j.at(w);
+        // 01.11.2026: the records to copy as they are before anything is removed - a copy outlives the removal of its model
+        std::map<uint32_t, ScriptAtom> models;
+        for (auto& e : arr) {
+            if (!e.count("copy_of") || e.count("offset") || !e["copy_of"].is_number_integer() || e["copy_of"].get<int64_t>() < 0) continue;
+            const int i = find_old(e["copy_of"].get<uint32_t>());
+            if (i >= 0) models[e["copy_of"].get<uint32_t>()] = atoms[i];
+        }
         // убрать
         for (auto& e : arr) {
             if (!e.value("removed", false) || !e.count("offset")) continue;
@@ -500,16 +526,41 @@ bool room_placement_structure(const json& j, const char* what, std::vector<Scrip
         };
         std::map<uint32_t, int> added_after;   // образец → сколько копий уже встало за ним
         int added_entry = 0;                   // 06.10.2026: сколько уже встало в начало кода входа
+        int ei = -1;                           // 01.11.2026: the index of e in the array (ctx.new_slots)
         for (auto& e : arr) {
+            ei++;
             if (!e.count("copy_of") || e.count("offset")) continue;
-            const uint32_t src = e["copy_of"].get<uint32_t>();
-            const int i = find_old(src);
-            if (i < 0 || (w == "enemies" ? !is_enemy(atoms[i]) : !is_item(atoms[i])))
+            // 01.11.2026 (player: "add anything there is in the game"): copy_of -1 - a new ACTOR record from nothing (a room without
+            // an enemy record to copy); its fields give all its bytes, as they give those of a copy turned into op 20 below
+            const bool scratch = e["copy_of"].is_number_integer() && e["copy_of"].get<int64_t>() < 0;
+            // 01.11.2026 (STUDIO_REVIEW_1101 4.1): a new item from nothing - the bytes of the disc's common box item (its model is
+            // in every room's memory), the fields give the rest; another model would point into the memory of its own room
+            if (scratch && w != "enemies") {
+                if (!ctx.ready || ctx.core_item.size() < 44)
+                    throw std::runtime_error("a new item (copy_of -1) is made of an item of the common box (CORE): none on the disc");
+                if (!e.count("zone") || !e.count("floor") || !e.count("item"))
+                    throw std::runtime_error("a new item (copy_of -1) needs \"zone\", \"floor\" and \"item\"");
+                uint32_t grp = 0x80180000u;
+                try { grp = (uint32_t)std::stoul(e.value("model_group", std::string("80180000")), nullptr, 16); } catch (...) { grp = 0; }
+                if ((grp & 0x1FFFFFu) != 0x180000u)
+                    throw std::runtime_error("a new item (copy_of -1) has the model of the common box: \"model_group\" 80180000");
+            }
+            const uint32_t src = scratch ? 0 : e["copy_of"].get<uint32_t>();
+            auto mi = models.find(src);
+            if (!scratch && (mi == models.end() || (w == "enemies" ? !is_enemy(mi->second) : !is_item(mi->second))))
                 throw std::runtime_error(strfmt("copy_of %u: no such %s in the script", src, w == "enemies" ? "enemy" : "item"));
             ScriptAtom a;
             a.kind = ScriptAtom::OP;
-            a.b = atoms[i].b;
-            a.sub = atoms[i].sub;
+            if (scratch && w == "items") {
+                a.b = ctx.core_item;
+            } else if (scratch) {
+                a.b.assign(24, 0);
+                a.b[0] = 0x20;
+                a.b[5] = 1;                                      // hunting, as the game's own placed raptors
+            } else {
+                a.b = mi->second.b;
+                a.sub = mi->second.sub;
+            }
             // 06.10.2026: a new enemy is a plain ACTOR record (op 20, like the two raptors at the entry of ST401) even when its
             // model came from a roster (59) or follower (5B) record: kind, model and motions of that one, place, own flag
             if (w == "enemies" && e.value("op", std::string()) == "20" && a.b[0] != 0x20) {
@@ -528,6 +579,7 @@ bool room_placement_structure(const json& j, const char* what, std::vector<Scrip
                     p[1] = (uint8_t)s;
                 }
                 slots.insert(p[1]);
+                if (ctx.new_slots) ctx.new_slots->push_back({ei, p[1]});
                 // 06.10.2026: one-time like the game's own enemies - a free death flag (banks 4/5) unless one is given
                 if (p[0] == 0x20 && p[4] == 0) {
                     if (!ctx.ready) throw std::runtime_error("internal: enemy flags not collected");
@@ -537,7 +589,8 @@ bool room_placement_structure(const json& j, const char* what, std::vector<Scrip
                     p[4] = (uint8_t)bit;
                 }
                 if (p[0] == 0x20) ctx.used45.insert(p[4]);
-                notes.push_back(strfmt("enemy added: copy of the record at %u, slot %d, death flag %d", src, p[1], p[0] == 0x20 ? p[4] : 0));
+                if (scratch) notes.push_back(strfmt("enemy added: a new record, kind %d, slot %d, death flag %d", p[2], p[1], p[4]));
+                else notes.push_back(strfmt("enemy added: copy of the record at %u, slot %d, death flag %d", src, p[1], p[0] == 0x20 ? p[4] : 0));
             } else {
                 uint8_t* rec = p + 4;
                 if (e.count("zone")) quad_in(e["zone"], rec);
@@ -554,9 +607,9 @@ bool room_placement_structure(const json& j, const char* what, std::vector<Scrip
                 }
                 zones.insert(p[1]);
                 if (!e.count("taken_flag")) {
-                    ctx.used7.insert(le16(atoms[i].b.data() + 4 + 28));
+                    if (!scratch) ctx.used7.insert(le16(mi->second.b.data() + 4 + 28));
                     int bit = -1;
-                    for (int b = ctx.bits7 - 1; b >= 0 && bit < 0; b--) if (!ctx.used7.count(b)) bit = b;   // сверху: подальше от игры
+                    for (int b = ctx.bits7 - 1; b >= 1 && bit < 0; b--) if (!ctx.used7.count(b)) bit = b;   // сверху: подальше от игры; 0 - у 12 предметов игры
                     if (bit < 0) throw std::runtime_error("no free bit in flag bank 7 for the new item");
                     put16(rec + 28, (uint16_t)bit);
                 }
@@ -566,19 +619,28 @@ bool room_placement_structure(const json& j, const char* what, std::vector<Scrip
                     rec[30] = (uint8_t)(s < 0 ? 0xFF : s);
                 }
                 if (rec[30] != 0xFF) sections.insert(rec[30]);
-                notes.push_back(strfmt("item added: copy of the record at %u, zone %d, taken flag 7/%d, model section %s", src, p[1],
-                                       le16(rec + 28), rec[30] == 0xFF ? "none" : std::to_string(rec[30]).c_str()));
+                const std::string secn = rec[30] == 0xFF ? std::string("none") : std::to_string(rec[30]);
+                if (scratch)
+                    notes.push_back(strfmt("item added: a new record (the common box item of %s at %u), zone %d, taken flag 7/%d, model section %s",
+                                           ctx.core_item_room.c_str(), ctx.core_item_off, p[1], le16(rec + 28), secn.c_str()));
+                else
+                    notes.push_back(strfmt("item added: copy of the record at %u, zone %d, taken flag 7/%d, model section %s", src, p[1],
+                                           le16(rec + 28), secn.c_str()));
             }
             if (w == "items" || a.b[0] == 0x20) {
                 // 06.10.2026: the start of the room's entry code (after what is already added there - the order is kept)
                 a.sub = 0;
                 const size_t pos = entry_insert_at(atoms);
                 const int sec = w == "items" ? a.b[4 + 30] : 0xFF;
+                // (a new item from nothing has the common box in its bytes even without "model_group" in its fields)
+                const bool upright = item_core_upright(e) || (scratch && w == "items" && !item_has_turn(e) && le16(&a.b[4 + 24]) < 11);
                 atoms.insert(atoms.begin() + (long)pos, std::move(a));
                 added_entry++;
-                if (sec != 0xFF && (item_has_turn(e) || item_core_upright(e))) item_turn(atoms, pos, sec, e);   // turned: its section, right after it
+                if (sec != 0xFF && (item_has_turn(e) || upright)) item_turn(atoms, pos, sec, e);   // turned: its section, right after it
             } else {
-                const int k = added_after[src]++;   // roster (59) and follower (5B) records stay next to their model
+                const int i = find_old(src);        // roster (59) and follower (5B) records stay next to their model
+                if (i < 0) throw std::runtime_error(strfmt("copy_of %u: the record it stays next to is removed", src));
+                const int k = added_after[src]++;
                 atoms.insert(atoms.begin() + i + 1 + k, std::move(a));
             }
         }
@@ -699,6 +761,37 @@ std::string item_name(int id) {
     std::string t = decode_text(s.data(), s.size());
     while (!t.empty() && (t.back() == ' ' || t.back() == '\n')) t.pop_back();
     return t;
+}
+
+int key_item_of_bit(int bit) {
+    const ExeImage& x = exe();
+    if (!x.ok() || bit <= 0 || bit > 255) return -1;
+    for (int i = 0; i < 0x70; i++) {
+        const uint8_t* r = x.ptr(0x800A576Cu + 12u * i);
+        if (!r) break;
+        if (le16(r) == 1 && r[2] == bit && !item_name(i).empty()) return i;
+    }
+    return -1;
+}
+
+int item_group(int id) {
+    if (id < 1 || id >= 0x70) return -1;
+    if (id <= 10) return kItemWeapon;
+    if (id <= 15) return kItemPart;
+    if (id <= 26) return kItemAmmo;
+    if (id <= 35) return kItemHeal;
+    if (id < 43) return -1;   // 36-42: empty records
+    // keys, key cards, crane cards, key chips (USA names: Locker Room Key ... B2 Key Chip 2)
+    static const uint8_t kKeys[] = {44, 45, 46, 47, 48, 49, 50, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 67, 69, 70, 71, 72,
+                                    73, 74, 75, 86, 87, 94, 95, 96};
+    for (uint8_t k : kKeys) if (k == id) return kItemKey;
+    if (id == 91 || id >= 97) return kItemDisc;   // Secret Disc, Planning Disc, the DDK discs
+    return kItemOther;
+}
+
+const char* item_group_name(int g) {
+    static const char* n[kItemGroups] = {"Weapons", "Weapon parts", "Ammo", "Healing", "Keys and cards", "Discs", "Key items"};
+    return g >= 0 && g < kItemGroups ? n[g] : "";
 }
 
 json exe_door_scenes_json() {
@@ -852,6 +945,80 @@ bool apply_exe(const json& j, const char* what, Bytes& f, std::string& err) {
         err = e.what();
         return false;
     }
+    return true;
+}
+
+// 08.11.2026 (review 4.4): found by their compare loops (WORK_2026-10-31_STUDIO\room_display\r56\t13_puzzle_codes_1108.md)
+const std::vector<CodeRow>& code_rows() {
+    static const std::vector<CodeRow> rows = {
+        {5, {{1, 0x800E80DCu, 0x800EDE40u}, {5, 0x800E8004u, 0x800EA4E4u}, {8, 0x800E8004u, 0x800EA3F8u}}},   // 57036
+        {5, {{1, 0x800E80E4u, 0x800EDE40u}, {5, 0x800E800Cu, 0x800EA4E4u}, {8, 0x800E800Cu, 0x800EA3F8u}}},   // 58104
+        {5, {{1, 0x800E80ECu, 0x800EE008u}, {5, 0x800E8014u, 0x800EA6ACu}, {8, 0x800E8014u, 0x800EA5C0u}}},   // 31415
+        {4, {{5, 0x800FA2E4u, 0x800E9438u}, {8, 0x800FA0A8u, 0x800E934Cu}}},                                 // 0392
+        {6, {{5, 0x800FA864u, 0x800F8D00u}, {8, 0x800FA628u, 0x800F8C14u}}},                                 // 367204
+        {4, {{3, 0x800F9E58u, 0x800EB738u}, {7, 0x800F9BBCu, 0x800EB610u}}},                                 // 3695
+        // the keypads' table: 6 codes of 4 digits as digit+1, a keypad takes code (its byte +0x2F) (08.11.2026)
+        {4, {{1, 0x800EF828u, 0x800E8B18u}, {2, 0x800F0228u, 0x800EDB84u}, {3, 0x800F9C58u, 0x800E86F0u},
+             {5, 0x800FA728u, 0x800F5588u}, {7, 0x800F99BCu, 0x800E85C8u}, {8, 0x800FA4ECu, 0x800F549Cu}}, true},   // 0426
+        {4, {{1, 0x800EF82Cu, 0x800E8B18u}, {2, 0x800F022Cu, 0x800EDB84u}, {3, 0x800F9C5Cu, 0x800E86F0u},
+             {5, 0x800FA72Cu, 0x800F5588u}, {7, 0x800F99C0u, 0x800E85C8u}, {8, 0x800FA4F0u, 0x800F549Cu}}, true},   // 8159
+        {4, {{1, 0x800EF830u, 0x800E8B18u}, {2, 0x800F0230u, 0x800EDB84u}, {3, 0x800F9C60u, 0x800E86F0u},
+             {5, 0x800FA730u, 0x800F5588u}, {7, 0x800F99C4u, 0x800E85C8u}, {8, 0x800FA4F4u, 0x800F549Cu}}, true},   // 7248
+        {4, {{1, 0x800EF834u, 0x800E8B18u}, {2, 0x800F0234u, 0x800EDB84u}, {3, 0x800F9C64u, 0x800E86F0u},
+             {5, 0x800FA734u, 0x800F5588u}, {7, 0x800F99C8u, 0x800E85C8u}, {8, 0x800FA4F8u, 0x800F549Cu}}, true},   // 0367
+        {4, {{1, 0x800EF838u, 0x800E8B18u}, {2, 0x800F0238u, 0x800EDB84u}, {3, 0x800F9C68u, 0x800E86F0u},
+             {5, 0x800FA738u, 0x800F5588u}, {7, 0x800F99CCu, 0x800E85C8u}, {8, 0x800FA4FCu, 0x800F549Cu}}, true},   // 0204
+        {4, {{1, 0x800EF83Cu, 0x800E8B18u}, {2, 0x800F023Cu, 0x800EDB84u}, {3, 0x800F9C6Cu, 0x800E86F0u},
+             {5, 0x800FA73Cu, 0x800F5588u}, {7, 0x800F99D0u, 0x800E85C8u}, {8, 0x800FA500u, 0x800F549Cu}}, true},   // 1281
+        {6, {{2, 0x800F025Cu, 0x800EE4D0u}}, true},                                                           // 705037
+    };
+    return rows;
+}
+
+// 09.11.2026 (S27): checked against the overlays' handler tables (0x800B56EC) and every room's 0x42 (r56\t13_puzzle_codes_1108.md)
+int keypad_code_row(int stage, int type, int variant) {
+    const bool four = ((stage == 1 || stage == 3 || stage == 7) && type == 14) || ((stage == 2 || stage == 5 || stage == 8) && type == 18);
+    if (four) return variant >= 0 && variant < 6 ? 6 + variant : -1;
+    if (stage == 2 && type == 15) return 12;
+    return -1;
+}
+
+std::string code_at(const Bytes& ovl, const CodeSpot& s, int n, bool plus1) {
+    if (s.at < kOverlayBase || s.loop < kOverlayBase) return std::string();
+    const size_t o = s.at - kOverlayBase, l = s.loop - kOverlayBase;
+    if (o + (size_t)n > ovl.size() || l + 4 > ovl.size() || (l & 3)) return std::string();
+    const uint32_t w = le32(&ovl[l]);
+    if (((w >> 26) != 0x0A && (w >> 26) != 0x0B) || (w & 0xFFFF) != (uint32_t)n) return std::string();   // slti/sltiu rX, rI, n
+    std::string d;
+    for (int i = 0; i < n; i++) {
+        const int v = (int)ovl[o + i] - (plus1 ? 1 : 0);
+        if (v < 0 || v > 9) return std::string();
+        d += (char)('0' + v);
+    }
+    return d;
+}
+
+bool apply_codes(const json& j, Bytes& ovl, int stage, std::string& err) {
+    if (!j.is_object() || !j.contains("codes") || !j["codes"].is_array()) { err = "no codes list"; return true; }
+    const auto& rows = code_rows();
+    for (const json& e : j["codes"]) {
+        if (!e.is_object() || !e.contains("index") || !e["index"].is_number_integer() || !e.contains("digits") || !e["digits"].is_string()) continue;
+        const int r = e["index"].get<int>();
+        if (r < 0 || r >= (int)rows.size()) { err = strfmt("code %d: no such code", r); return false; }
+        bool here = false;   // checked by the stage files that hold it (one line each, not one per stage of the game)
+        for (const CodeSpot& s : rows[r].spots) here |= s.stage == stage;
+        if (!here) continue;
+        const std::string d = e["digits"].get<std::string>();
+        bool ok = (int)d.size() == rows[r].n;
+        for (char c : d) ok &= c >= '0' && c <= '9';
+        if (!ok) { err = strfmt("code %d: %d digits wanted", r, rows[r].n); return false; }
+        for (const CodeSpot& s : rows[r].spots) {
+            if (s.stage != stage) continue;
+            if (code_at(ovl, s, rows[r].n, rows[r].plus1).empty()) { err = strfmt("code %d: not this version of the game", r); return false; }
+            for (int i = 0; i < rows[r].n; i++) ovl[s.at - kOverlayBase + i] = (uint8_t)(d[i] - '0' + (rows[r].plus1 ? 1 : 0));
+        }
+    }
+    err.clear();
     return true;
 }
 

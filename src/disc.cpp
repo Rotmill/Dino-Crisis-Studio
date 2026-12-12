@@ -11,8 +11,17 @@
 namespace dc {
 
 // ---------------------------------------------------------------- utils
+// 07.12.2026 (S109): C++20 (the game builds the texture pack import with it) - u8string() is std::u8string there
+#if defined(__cpp_char8_t)
+fs::path u8path(const std::string& s) { return fs::path(std::u8string(s.begin(), s.end())); }
+std::string path_u8(const fs::path& p) {
+    const std::u8string u = p.u8string();
+    return std::string(u.begin(), u.end());
+}
+#else
 fs::path u8path(const std::string& s) { return fs::u8path(s); }
 std::string path_u8(const fs::path& p) { return p.u8string(); }
+#endif
 
 bool read_file(const fs::path& p, Bytes& out) {
     std::ifstream f(p, std::ios::binary);

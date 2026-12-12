@@ -16,7 +16,7 @@ Windows 10 or 11, 64-bit, OpenGL 3.3.
 
 Each mod in its own folder: `mods\<name>\` with `mod.json` and the same folders inside (textures, characters, rooms...). The game reads every package that is on; a file two packages have is taken from the lower one in the list.
 
-Click **mods** at the top: on and off, order, New, Install .zip, Build .zip. Convert all and the room editors write into the highlighted line.
+Click **Mod** at the top, then **Mod packages**: on and off, order, New, Install .zip, Build .zip. Save and Rebuild mod write into the highlighted line.
 
 ## Build
 
@@ -32,6 +32,6 @@ Output: `build\Release\DinoCrisisME_Studio.exe` and the command-line `DinoCrisis
 
 ## Licence
 
-MIT (`LICENSE`). Libraries: `THIRD-PARTY.txt` (SDL2, Dear ImGui, nlohmann/json, stb).
+MIT (`LICENSE`). Libraries: `THIRD-PARTY.txt` (SDL2, Dear ImGui, nlohmann/json, stb, ufbx, xxHash).
 
 Dino Crisis belongs to Capcom. This is a fan tool, not made or endorsed by Capcom, and nothing of the game is inside. What you export stays Capcom's: share only what you made yourself.

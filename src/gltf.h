@@ -1,11 +1,9 @@
 // Небольшой писатель glTF 2.0 (.gltf + .bin), изображения — внешними PNG (относительные пути).
 #pragma once
 #include "core.h"
-#include "../deps/json/json.hpp"
+#include "json_inc.h"   // 07.12.2026 (S109): json
 
 namespace dc {
-
-using json = nlohmann::json;
 
 struct Gltf {
     json j = json::object();

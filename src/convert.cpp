@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <cstring>
 #include <memory>
 #include <set>
@@ -15,63 +16,15 @@
 #include "script_edit.h"
 #include "species.h"
 #include "export.h"
+#include "lights.h"
+#include "polyuv.h"
+#include "pieces.h"   // 11.11.2026 (S38d): piece_from_build
+#include "roombake.h"   // 03.12.2026 (S104): bake_sig of the copies of pieces
+#include "iface_map.h"   // 21.11.2026: the pictures of the section Interface (textures/ui/map) into textures/index.txt
 
-#define STB_IMAGE_IMPLEMENTATION
-#define STBI_WINDOWS_UTF8
-#define STBI_ONLY_PNG
-#include "../deps/stb/stb_image.h"
+#include "../deps/stb/stb_image.h"   // 07.12.2026 (S109): its implementation - png.cpp
 
 namespace dc {
-
-static uint32_t align2k(uint32_t v) { return (v + 2047u) & ~2047u; }
-
-// Блок с новым содержимым (plain — распакованный вид) на место записи entry. ⭐ Каждый блок занимает СТОЛЬКО ЖЕ секторов,
-// сколько на диске: загрузчик игры другую раскладку не принимает (05.10.2026, титул: блок на 2 сектора короче — в RAM нули,
-// экран чёрный; в прежних секторах — цел). LZSS короче — добиваем литералами (lzss_encode_min), длиннее — «не влезает».
-bool rebuild_container(const Bytes& orig, const std::vector<DatEntry>& ents, int entry, const Bytes& plain, uint32_t limit,
-                       Bytes& out, std::string& err, bool grow_last) {
-    const bool may_grow = grow_last && entry == (int)ents.size() - 1;
-    std::vector<Bytes> data(ents.size());
-    for (size_t i = 0; i < ents.size(); i++) {
-        if ((int)i != entry) data[i].assign(orig.begin() + ents[i].offset, orig.begin() + ents[i].offset + ents[i].size);
-    }
-    const uint32_t sectors = (ents[entry].size + 2047u) / 2048u;
-    if (ents[entry].type == 7 || ents[entry].type == 8) {
-        Bytes enc = lzss_encode(plain.data(), plain.size());
-        const bool grown = enc.size() > sectors * 2048u;
-        if (grown && !may_grow) {
-            err = strfmt("the packed block is %u bytes, the game has room for %u (%u sectors)", (unsigned)enc.size(), sectors * 2048u, sectors);
-            return false;
-        }
-        if (!grown && (enc.size() + 2047u) / 2048u < sectors) enc = lzss_encode_min(plain.data(), plain.size(), (sectors - 1) * 2048u + 1);
-        Bytes check;
-        if (!lzss_decode(enc.data(), enc.size(), check) || check != plain || (!grown && (enc.size() + 2047u) / 2048u != sectors)) {
-            err = "internal error: packing check failed";
-            return false;
-        }
-        data[entry] = std::move(enc);
-    } else {
-        if ((plain.size() + 2047u) / 2048u != sectors) {
-            err = strfmt("the block is %u bytes, it must stay within %u sectors", (unsigned)plain.size(), sectors);
-            return false;
-        }
-        data[entry] = plain;
-    }
-    uint32_t t = 0x800;
-    for (auto& d : data) t = align2k(t + (uint32_t)d.size());
-    if (t > limit && !may_grow) {
-        err = strfmt("the file would be %u bytes, the game has room for %u", t, limit);
-        return false;
-    }
-    out.assign(orig.begin(), orig.begin() + std::min<size_t>(0x800, orig.size()));
-    out.resize(0x800, 0);
-    for (size_t i = 0; i < ents.size(); i++) put32(&out[i * 16 + 4], (uint32_t)data[i].size());
-    for (auto& d : data) {
-        out.insert(out.end(), d.begin(), d.end());
-        out.resize(align2k((uint32_t)out.size()), 0);
-    }
-    return true;
-}
 
 // 06.10.2026 (player: "can't our mod add memory from the PC side... so a hundred enemies can be added"): the block of the
 // memory for mods - a container entry of its own after the last one (type 7: LZSS into RAM at 0x81000000), its data at the
@@ -83,44 +36,241 @@ bool rebuild_container(const Bytes& orig, const std::vector<DatEntry>& ents, int
 static bool ours_entry(const DatEntry& e) {
     return e.type == 7 && (e.dest >= kModRamBase || (e.dest >= kOverlayBase && e.dest < 0x80100000u));
 }
-static bool container_put_ours(Bytes& file, const std::vector<std::pair<uint32_t, Bytes>>& blocks, std::string& err) {
+// 31.10.2026: pictures of ours too - uploads to video memory (type 8 - LZSS in 32x32 tiles, as the rooms' pages; type 2 -
+// rows, as their palettes). The 16 bytes after their data, in the padding of the sector the loader does not take (it takes
+// the size of the entry), tell a later build they are ours. The game unpacks a type 8 entry into RAM at 0x80100000 before it
+// sends the tiles (func_8002B26C) - where the room block lands: the rooms' own pictures come before their RAM blocks, and
+// ours go there too (after the last of them a black screen: the room block overwritten)
+static const char kPicSig[17] = "DCME Studio pic.";
+static bool pic_padded(size_t n) { return n % 2048u != 0 && n % 2048u <= 2032u; }
+static bool ours_pic(const Bytes& file, const DatEntry& e) {
+    return (e.type == 2 || e.type == 8) && pic_padded(e.size) && (size_t)e.offset + e.size + 16 <= file.size() &&
+           !memcmp(&file[e.offset + e.size], kPicSig, 16);
+}
+struct OursBlock { uint32_t type = 7, dest = 0, param = 0; Bytes plain; };   // type 7: plain RAM bytes; 8 / 2: pixels (tiles / rows)
+static bool container_put_ours(Bytes& file, const std::vector<OursBlock>& blocks, std::string& err) {
     auto ents = parse_container(file);
     if (ents.empty()) { err = "the room file has no blocks"; return false; }
     size_t n = ents.size();
-    while (n > 0 && ours_entry(ents[n - 1])) n--;
-    if (n == 0) { err = "the room file has only blocks of ours"; return false; }
-    const uint32_t end = n < ents.size() ? ents[n].offset : align2k(ents.back().offset + ents.back().size);
-    if ((n + blocks.size() + 1) * 16 > 0x800) { err = "the room file has no free entries in its header"; return false; }
-    file.resize(end, 0);
-    for (size_t k = 0; k < blocks.size(); k++) {
-        const Bytes& plain = blocks[k].second;
-        Bytes enc = lzss_encode(plain.data(), plain.size());
-        Bytes check;
-        if (!lzss_decode(enc.data(), enc.size(), check) || check != plain) { err = "internal error: packing check failed"; return false; }
-        const size_t h = (n + k) * 16;
-        put32(&file[h], 7);
-        put32(&file[h + 4], (uint32_t)enc.size());
-        put32(&file[h + 8], blocks[k].first);
-        put32(&file[h + 12], 0);
-        file.insert(file.end(), enc.begin(), enc.end());
-        file.resize(align2k((uint32_t)file.size()), 0);
+    while (n > 0 && (ours_entry(ents[n - 1]) || ours_pic(file, ents[n - 1]))) n--;
+    struct Put { uint32_t type, size, dest, param; Bytes data; };   // data: the entry's sectors (its size, then padding)
+    std::vector<Put> keep, pics, rams;
+    for (size_t i = 0; i < n; i++) {
+        const DatEntry& e = ents[i];
+        if (ours_pic(file, e)) continue;
+        const size_t to = std::min<size_t>(file.size(), align2k(e.offset + e.size));
+        keep.push_back({e.type, e.size, e.dest, e.param, Bytes(file.begin() + e.offset, file.begin() + to)});
     }
-    // the header ends where an entry does not parse: the game's own filler text after the last of ours
+    if (keep.empty()) { err = "the room file has only blocks of ours"; return false; }
+    if ((keep.size() + blocks.size() + 1) * 16 > 0x800) { err = "the room file has no free entries in its header"; return false; }
+    uint32_t span = 0;                                 // the most a type 8 one of ours unpacks at 0x80100000
+    for (const OursBlock& b : blocks) {
+        if (b.type == 8) span = std::max(span, (uint32_t)b.plain.size());
+        const Bytes& plain = b.plain;
+        Bytes enc;
+        if (b.type == 2) enc = plain;
+        else {
+            enc = lzss_encode(plain.data(), plain.size());
+            for (int t = 0; b.type == 8 && t < 8 && !pic_padded(enc.size()); t++)   // room for the mark after it
+                enc = lzss_encode_min(plain.data(), plain.size(), enc.size() + 24);
+            Bytes check;
+            if (!lzss_decode(enc.data(), enc.size(), check) || check != plain) { err = "internal error: packing check failed"; return false; }
+        }
+        if (b.type != 7 && !pic_padded(enc.size())) { err = "internal error: no room for the mark of a picture"; return false; }
+        Put p{b.type, (uint32_t)enc.size(), b.dest, b.param, std::move(enc)};
+        if (b.type != 7) p.data.insert(p.data.end(), kPicSig, kPicSig + 16);
+        (b.type == 7 ? rams : pics).push_back(std::move(p));
+    }
+    // before the room's first type 7 block and any RAM bytes that unpacking would overwrite (the room's own pictures there)
+    auto barrier = [&](const Put& e) {
+        const uint32_t d = e.dest & 0x1FFFFFFFu;
+        return e.type == 7 || (e.type == 0 && d < 0x100000u + span && d + e.size > 0x100000u);
+    };
+    size_t at = 0;
+    while (at < keep.size() && !barrier(keep[at])) at++;
+    std::vector<Put*> order;
+    for (size_t i = 0; i < at; i++) order.push_back(&keep[i]);
+    for (auto& p : pics) order.push_back(&p);
+    for (size_t i = at; i < keep.size(); i++) order.push_back(&keep[i]);
+    for (auto& p : rams) order.push_back(&p);
+    Bytes out(file.begin(), file.begin() + 0x800);
+    for (size_t k = 0; k < order.size(); k++) {
+        put32(&out[k * 16], order[k]->type);
+        put32(&out[k * 16 + 4], order[k]->size);
+        put32(&out[k * 16 + 8], order[k]->dest);
+        put32(&out[k * 16 + 12], order[k]->param);
+    }
+    // the header ends where an entry does not parse: the game's own filler text after the last entry
     static const char pad[17] = "dummy header    ";
-    for (size_t h = (n + blocks.size()) * 16; h < ents.size() * 16 + 16 && h + 16 <= 0x800; h += 16) memcpy(&file[h], pad, 16);
+    for (size_t h = order.size() * 16; h < std::max(ents.size(), order.size()) * 16 + 16 && h + 16 <= 0x800; h += 16)
+        memcpy(&out[h], pad, 16);
+    for (const Put* p : order) {
+        out.insert(out.end(), p->data.begin(), p->data.end());
+        out.resize(align2k((uint32_t)out.size()), 0);
+    }
+    file.swap(out);
     return true;
 }
 
-static bool load_json(const fs::path& p, json& j, std::string& err) {
-    Bytes b;
-    if (!read_file(p, b)) { err = "cannot read"; return false; }
-    try {
-        j = json::parse(b.begin(), b.end());
-    } catch (const std::exception& e) {
-        err = e.what();
-        return false;
-    }
+// 31.10.2026 (player: "the T-rex sometimes vanishes, and its textures land at garbage places"): a kind whose body this room
+// has not is drawn by Dino Crisis ME from kinds\ with its own pictures - but while those cannot be used (their first frames,
+// the pool of pictures of mods full, mods off) the game draws it itself with this room's video memory: its page there holds
+// what an earlier room left, its palette row the room's own (the T-rex of ST403 in ST10E: page x640 a leftover, palette row
+// 510 the raptors'). Rooms keep pages in the columns x320..767 and palettes in the rows 498, 505..511 of x768..1023 (an enemy
+// kind of a room has a 64-pixel column and a palette row of its own); the kind's pages and palettes go to places of those
+// no upload of this room or CORE takes (its own place first), and its copy of the model gets them
+struct KindPics { bool ok = false; std::map<uint16_t, uint16_t> page, clut; std::vector<OursBlock> puts; std::string where; };
+static void pic_mark(std::vector<uint8_t>& m, int x, int y, int w, int h) {
+    for (int yy = std::max(0, y); yy < std::min(512, y + h); yy++)
+        for (int xx = std::max(0, x); xx < std::min(1024, x + w); xx++) m[(size_t)yy * 1024 + xx] = 1;
+}
+static bool pic_free(const std::vector<uint8_t>& m, int x, int y, int w, int h) {
+    if (x < 0 || y < 0 || w <= 0 || h <= 0 || x + w > 1024 || y + h > 512) return false;
+    for (int yy = y; yy < y + h; yy++)
+        for (int xx = x; xx < x + w; xx++)
+            if (m[(size_t)yy * 1024 + xx]) return false;
     return true;
+}
+// sv - the video memory of the kind's room, tv - of this one (both with CORE's); known - what this room and CORE upload;
+// taken - that and the places of the kinds before (marked when all the kind's pictures have places)
+static KindPics kind_pics_here(const Model& m, const Vram& sv, const Vram& tv, const std::vector<uint8_t>& known, std::vector<uint8_t>& taken) {
+    KindPics kp;
+    struct R { int u0 = 255, v0 = 255, u1 = 0, v1 = 0; };
+    std::map<uint16_t, R> pages;
+    std::map<uint16_t, int> cluts;                      // palette -> its width (16 or 256)
+    for (const APrim& p : m.prims) {
+        R& r = pages[p.tpage];
+        for (int k = 0; k < 3; k++) {
+            const int u = p.uv[k] & 0xFF, v = p.uv[k] >> 8;
+            r.u0 = std::min(r.u0, u); r.u1 = std::max(r.u1, u); r.v0 = std::min(r.v0, v); r.v1 = std::max(r.v1, v);
+        }
+        const int depth = (p.tpage >> 7) & 3;
+        if (depth < 2) cluts[p.clut] = std::max(cluts[p.clut], depth == 1 ? 256 : 16);
+    }
+    // this room has those pixels there as the kind's room has them (CORE's, a page both rooms upload): nothing to move
+    auto same = [&](int x, int y, int w, int h) {
+        if (x < 0 || y < 0 || x + w > 1024 || y + h > 512) return false;
+        for (int yy = y; yy < y + h; yy++)
+            for (int xx = x; xx < x + w; xx++) {
+                const size_t i = (size_t)yy * 1024 + xx;
+                if (!known[i] || tv.px[i] != sv.px[i]) return false;
+            }
+        return true;
+    };
+    std::vector<uint8_t> tk = taken;
+    for (auto& kv : pages) {
+        const uint16_t tp = kv.first;
+        const int depth = (tp >> 7) & 3, div = depth == 0 ? 4 : depth == 1 ? 2 : 1;
+        const int bx = (tp & 0xF) * 64, by = ((tp >> 4) & 1) * 256;
+        // the used part in whole 32x32 tiles, as the game's own uploads (a tile keeps its place in the page)
+        const int rx = (kv.second.u0 / div) & ~31, ry = kv.second.v0 & ~31;
+        const int rw = ((kv.second.u1 / div + 32) & ~31) - rx, rh = ((kv.second.v1 + 32) & ~31) - ry;
+        if (same(bx + rx, by + ry, rw, rh)) continue;
+        if (bx + rx + rw > 1024) return kp;
+        std::vector<std::pair<int, int>> cand = {{tp & 0xF, (tp >> 4) & 1}};
+        for (int px = 5; px <= 11; px++)
+            for (int py = 0; py < 2; py++) cand.push_back({px, py});
+        int at = -1, dx = 0, dy = 0;
+        for (auto& c : cand) {
+            dx = c.first * 64 + rx; dy = c.second * 256 + ry;
+            if (dx >= 320 && dx + rw <= 768 && pic_free(tk, dx, dy, rw, rh)) { at = c.first | (c.second << 4); break; }
+        }
+        if (at < 0) return kp;
+        OursBlock b;
+        b.type = 8; b.dest = ((uint32_t)dy << 16) | (uint32_t)dx; b.param = ((uint32_t)rh << 16) | (uint32_t)rw;
+        b.plain.reserve((size_t)rw * rh * 2);
+        for (int ty = 0; ty < rh; ty += 32)                 // tile by tile, each 32 pixels a row (Vram::blit_tiled)
+            for (int tx = 0; tx < rw; tx += 32)
+                for (int row = 0; row < 32; row++)
+                    for (int col = 0; col < 32; col++) {
+                        const uint16_t c = sv.px[(size_t)(by + ry + ty + row) * 1024 + bx + rx + tx + col];
+                        b.plain.push_back((uint8_t)c); b.plain.push_back((uint8_t)(c >> 8));
+                    }
+        kp.puts.push_back(std::move(b));
+        pic_mark(tk, dx, dy, rw, rh);
+        kp.page[tp] = (uint16_t)((tp & ~0x1Fu) | (uint16_t)at);
+        kp.where += strfmt("%spage at %d,%d", kp.where.empty() ? "" : ", ", dx, dy);
+    }
+    // the palettes by rows: a row of the kind's room into a palette row here no upload takes, the same x (768 when left of it)
+    std::map<int, std::pair<int, int>> rows;            // its row -> x from, x to
+    for (auto& kv : cluts) {
+        const int cx = clut_x(kv.first), cy = clut_y(kv.first);
+        auto it = rows.find(cy);
+        if (it == rows.end()) rows[cy] = {cx, cx + kv.second};
+        else it->second = {std::min(it->second.first, cx), std::max(it->second.second, cx + kv.second)};
+    }
+    static const int kRows[] = {509, 510, 511, 498, 508, 507, 506, 505};
+    for (auto& r : rows) {
+        bool keep = true;
+        for (auto& kv : cluts)
+            if (clut_y(kv.first) == r.first && !same(clut_x(kv.first), r.first, kv.second, 1)) keep = false;
+        if (keep) continue;
+        const int x0 = r.second.first, w = r.second.second - x0, nx = std::max(x0, 768);
+        if (x0 + w > 1024 || nx + w > 1024) return kp;
+        std::vector<int> cand;
+        for (int y : kRows) if (y == r.first) cand.push_back(y);    // its own row first
+        for (int y : kRows) if (y != r.first) cand.push_back(y);
+        int at = -1;
+        for (int y : cand)
+            if (pic_free(tk, nx, y, w, 1)) { at = y; break; }
+        if (at < 0) return kp;
+        OursBlock b;
+        b.type = 2; b.dest = ((uint32_t)at << 16) | (uint32_t)nx; b.param = (1u << 16) | (uint32_t)w;
+        for (int i = 0; i < w; i++) {
+            const uint16_t c = sv.px[(size_t)r.first * 1024 + x0 + i];
+            b.plain.push_back((uint8_t)c); b.plain.push_back((uint8_t)(c >> 8));
+        }
+        kp.puts.push_back(std::move(b));
+        pic_mark(tk, nx, at, w, 1);
+        for (auto& kv : cluts)
+            if (clut_y(kv.first) == r.first) kp.clut[kv.first] = (uint16_t)(((clut_x(kv.first) - x0 + nx) >> 4) | (at << 6));
+        kp.where += strfmt("%spalettes in row %d", kp.where.empty() ? "" : ", ", at);
+    }
+    kp.ok = true;
+    taken.swap(tk);
+    return kp;
+}
+
+KindPicsAt kind_pics_view(const Model& m, const Vram& sv, Vram& tv, const std::vector<uint8_t>& known, std::vector<uint8_t>& taken) {
+    const KindPics kp = kind_pics_here(m, sv, tv, known, taken);
+    KindPicsAt r;
+    r.ok = kp.ok;
+    if (!kp.ok) return r;
+    r.page = kp.page;
+    r.clut = kp.clut;
+    r.where = kp.where;
+    for (const OursBlock& b : kp.puts) {   // the blocks as the game's loader puts them: type 8 tile by tile (32 x 32), type 2 rows
+        const int x = (int)(b.dest & 0xFFFF), y = (int)(b.dest >> 16), w = (int)(b.param & 0xFFFF), h = (int)(b.param >> 16);
+        size_t i = 0;
+        auto px = [&](int xx, int yy) {
+            if (i + 1 < b.plain.size() && xx >= 0 && xx < 1024 && yy >= 0 && yy < 512)
+                tv.px[(size_t)yy * 1024 + xx] = (uint16_t)(b.plain[i] | (b.plain[i + 1] << 8));
+            i += 2;
+        };
+        if (b.type == 8)
+            for (int ty = 0; ty < h; ty += 32)
+                for (int tx = 0; tx < w; tx += 32)
+                    for (int row = 0; row < 32; row++)
+                        for (int col = 0; col < 32; col++) px(x + tx + col, y + ty + row);
+        else
+            for (int yy = 0; yy < h; yy++)
+                for (int xx = 0; xx < w; xx++) px(x + xx, y + yy);
+    }
+    return r;
+}
+
+// the copy of the kind's model (its header at `at` of blk) gets the pages and palettes of kind_pics_here
+static void kind_pics_patch(Bytes& blk, size_t at, const Model& m, const KindPics& kp) {
+    std::set<uint32_t> done;
+    for (const APrim& p : m.prims) {
+        if (p.rec < m.hdr || !done.insert(p.rec).second) continue;
+        const size_t o = at + (p.rec - m.hdr);
+        if (o + 16 > blk.size()) continue;
+        const auto pg = kp.page.find(le16(&blk[o + 14]));
+        if (pg != kp.page.end()) put16(&blk[o + 14], pg->second);
+        const auto cl = kp.clut.find(le16(&blk[o + 10]));
+        if (cl != kp.clut.end() && ((le16(&blk[o + 14]) >> 7) & 3) < 2) put16(&blk[o + 10], cl->second);
+    }
 }
 
 static bool from_hex(const std::string& s, Bytes& out) {
@@ -130,6 +280,69 @@ static bool from_hex(const std::string& s, Bytes& out) {
     return true;
 }
 
+// 01.11.2026 (4.2.12): one record of cameras.json (raw, then the named fields over it) - the build and the studio
+Bytes camera_rec_from_json(const json& x) {
+    Bytes raw;
+    if (!from_hex(x.value("raw", std::string()), raw) || raw.size() != 68) raw.assign(68, 0);
+    raw[0] = (uint8_t)x.value("type", (int)raw[0]); raw[1] = (uint8_t)x.value("mask", (int)raw[1]);
+    raw[2] = (uint8_t)x.value("camera", (int)raw[2]); raw[3] = (uint8_t)x.value("level", (int)raw[3]);
+    if (x.count("zone")) for (int k = 0; k < 4; k++) { put16(&raw[4 + k * 4], (uint16_t)(int)x["zone"][k][0]); put16(&raw[6 + k * 4], (uint16_t)(int)x["zone"][k][1]); }
+    if (x.count("zone2")) for (int k = 0; k < 4; k++) { put16(&raw[20 + k * 4], (uint16_t)(int)x["zone2"][k][0]); put16(&raw[22 + k * 4], (uint16_t)(int)x["zone2"][k][1]); }
+    if (x.count("blend")) for (int k = 0; k < 4; k++) raw[36 + k] = (uint8_t)(int)x["blend"][k];
+    if (x.count("target")) for (int k = 0; k < 3; k++) put16(&raw[44 + k * 2], (uint16_t)(int)x["target"][k]);
+    if (x.count("eye")) for (int k = 0; k < 3; k++) put16(&raw[52 + k * 2], (uint16_t)(int)x["eye"][k]);
+    if (x.count("extra")) put16(&raw[60], (uint16_t)(int)x["extra"]);
+    return raw;
+}
+
+// 01.11.2026 (4.2.13): the rows of collision.json over c (the room's collision: what the file does not name stays) - the build
+// and the studio's collision editor; false - err says what is wrong
+bool collision_from_json(const json& j, Collision& c, std::string& err) {
+    try {
+        auto& rows = j.at("rows");
+        if (rows.size() != 17) throw std::runtime_error("need 17 rows");
+        for (int i = 0; i < 17; i++) {
+            auto& row = rows[i];
+            c.rows[i].pad = row.value("pad", 0);
+            c.rows[i].spare = row.value("spare", 0u);
+            c.floors[i].clear();
+            c.walls[i].clear();
+            for (auto& x : row.at("floors")) {
+                FloorRec fl{};
+                fl.type = x.value("type", 0); fl.flags = x.value("flags", 0); fl.pad = x.value("pad", 0);
+                fl.x = x.at("x"); fl.z = x.at("z"); fl.sx = x.at("sx"); fl.sz = x.at("sz");
+                for (int k = 0; k < 4; k++) fl.h[k] = x.at("h")[k];
+                c.floors[i].push_back(fl);
+            }
+            for (auto& x : row.at("walls")) {
+                WallRec w{};
+                w.type = x.value("type", 0); w.flag = x.value("flag", 0); w.lvl_lo = x.value("level_from", 0); w.lvl_hi = x.value("level_to", 0);
+                w.x = x.at("x"); w.z = x.at("z"); w.sx = x.at("sx"); w.sz = x.at("sz");
+                w.attr = x.value("attr", 0); w.spare = x.value("spare", 0);
+                c.walls[i].push_back(w);
+            }
+            if (c.floors[i].size() > 255 || c.walls[i].size() > 255) throw std::runtime_error("more than 255 records in a row");
+        }
+    } catch (const std::exception& e) {
+        err = e.what();
+        return false;
+    }
+    return true;
+}
+
+// 01.11.2026 (4.2.13): one zone of footsteps.json as the build writes it (20 bytes: the game's record of that number, raw, then
+// the named fields over it) - the build and the studio's footsteps editor
+Bytes footstep_rec_from_json(const json& x, const uint8_t* orig) {
+    Bytes raw(20, 0);
+    if (orig) memcpy(raw.data(), orig, 20);
+    if (x.count("raw")) from_hex(x["raw"].get<std::string>(), raw);
+    if (raw.size() != 20) raw.assign(20, 0);
+    if (x.count("zone")) for (int k = 0; k < 4; k++) { put16(&raw[k * 4], (uint16_t)(int)x["zone"][k][0]); put16(&raw[2 + k * 4], (uint16_t)(int)x["zone"][k][1]); }
+    raw[16] = (uint8_t)x.value("floor", x.value("level", (int)raw[16]));
+    raw[17] = (uint8_t)x.value("material", x.value("value", (int)raw[17]));
+    return raw;
+}
+
 static std::string uri_decode(const std::string& s) {
     std::string u;
     for (size_t i = 0; i < s.size(); i++) {
@@ -137,15 +350,6 @@ static std::string uri_decode(const std::string& s) {
         else u += s[i];
     }
     return u;
-}
-
-// путь от папки base через «/» (так его пишут списки index.txt)
-static std::string rel_to(const fs::path& p, const fs::path& base) {
-    std::error_code ec;
-    std::string r = path_u8(fs::relative(p, base, ec));
-    if (ec || r.empty()) r = path_u8(p);
-    for (auto& ch : r) if (ch == '\\') ch = '/';
-    return r;
 }
 
 // секция в блоке: на месте, если влезает; иначе — в конец блока, указатель ptr[slot] переводится на новое место
@@ -162,51 +366,6 @@ static void place_section(Bytes& blk, uint32_t base, int slot, uint32_t old_off,
     put32(&blk[slot * 4], base + off);
     notes.push_back(strfmt("%s grew %u -> %u bytes: moved to the end of the room block", what, old_size, (unsigned)sec.size()));
     section_old_place_clear(blk, base, old_off, old_size, notes, what);
-}
-
-// ---------------------------------------------------------------- свой прежний вывод
-// Метка собранного файла — mods\<папка>\.dcme\<ИМЯ>.json (sha1 вывода): родной файл игрока в mods (без метки или с чужим
-// sha1) — основа сборки, наш прежний — пересобирается с диска. Прежнее место метки (до 06.10) — <папка правок>\.dcme_built.json.
-static fs::path built_marker(const fs::path& out) { return out.parent_path() / ".dcme" / u8path(path_u8(out.filename()) + ".json"); }
-
-static bool marker_ours(const fs::path& out, const fs::path& old_marker) {
-    if (!fs::exists(out)) return false;
-    Bytes cur;
-    read_file(out, cur);
-    const std::string h = sha1_hex(cur.data(), cur.size());
-    json mk;
-    std::string e;
-    const fs::path m = built_marker(out);
-    if (fs::exists(m) && load_json(m, mk, e) && mk.value("output_sha1", "") == h) return true;
-    return !old_marker.empty() && fs::exists(old_marker) && load_json(old_marker, mk, e) && mk.value("output_sha1", "") == h;
-}
-
-static void write_marker(const fs::path& out, const json& mk, const fs::path& old_marker) {
-    std::error_code ec;
-    const fs::path m = built_marker(out);
-    fs::create_directories(m.parent_path(), ec);
-    write_text(m, mk.dump(1));
-    if (!old_marker.empty()) fs::remove(old_marker, ec);
-}
-
-static void drop_output(const fs::path& out, const fs::path& old_marker) {
-    std::error_code ec;
-    fs::remove(out, ec);
-    fs::remove(built_marker(out), ec);
-    if (!old_marker.empty()) fs::remove(old_marker, ec);
-}
-
-// основа сборки: свой родной файл игрока в mods (если он не наш прежний вывод), иначе файл с диска
-static bool load_base(Disc& d, const DiscFile& f, const fs::path& out, const fs::path& old_marker, Bytes& orig, bool& base_mods,
-                      ConvertReport& rep) {
-    orig.clear();
-    base_mods = false;
-    if (fs::exists(out) && !marker_ours(out, old_marker)) {
-        read_file(out, orig);
-        base_mods = true;
-    }
-    if (orig.empty() && !d.read_file(f, orig)) { rep.errors++; rep.lines.push_back(f.name + ": cannot read the disc file"); return false; }
-    return true;
 }
 
 // ---------------------------------------------------------------- движения: задания из glTF каталога
@@ -231,18 +390,20 @@ bool convert_room(Disc& d, const DiscFile& f, const fs::path& pd, const fs::path
                   PlacementCtx* pctx) {
     PlacementCtx own;
     PlacementCtx& pc = pctx ? *pctx : own;
-    auto merge = [&](const ConvertReport& r) {
+    auto merge = [&](const ConvertReport& r, bool built) {
         rep.built += r.built; rep.unchanged += r.unchanged; rep.errors += r.errors;
         rep.lines.insert(rep.lines.end(), r.lines.begin(), r.lines.end());
+        if (built) for (auto& kv : r.places) rep.places[kv.first] = kv.second;   // (S81) of the room built only
+        if (built) for (auto& kv : r.pieces) rep.pieces[kv.first] = kv.second;   // (S104)
     };
     ConvertReport r1;
     bool reloc = false;
-    if (convert_room_try(d, f, pd, out, r1, true, reloc, jobs, pc)) { merge(r1); return true; }
-    if (!reloc) { merge(r1); return false; }
+    if (convert_room_try(d, f, pd, out, r1, true, reloc, jobs, pc)) { merge(r1, true); return true; }
+    if (!reloc) { merge(r1, false); return false; }
     ConvertReport r2;
     bool dummy = false;
     bool ok = convert_room_try(d, f, pd, out, r2, false, dummy, jobs, pc);
-    merge(r2);
+    merge(r2, ok);
     return ok;
 }
 
@@ -250,7 +411,8 @@ static bool convert_room_try(Disc& d, const DiscFile& f, const fs::path& pd, con
                              bool& relocated, const std::vector<MotionJob>* jobs, PlacementCtx& pctx) {
     relocated = false;
     const char* files[] = {"collision.json", "cameras.json", "footsteps.json", "triggers.json", "texts.json", "script.json",
-                           "enemies.json", "items.json", "doors.json", "zones.json", "script.txt"};
+                           "enemies.json", "items.json", "doors.json", "zones.json", "script.txt", "lights.json",
+                           "polygon_uv.json"};
     bool any = jobs && !jobs->empty();
     auto has = [&](const char* n) { return !pd.empty() && fs::exists(pd / n); };
     for (auto* n : files) if (has(n)) any = true;
@@ -284,39 +446,30 @@ static bool convert_room_try(Disc& d, const DiscFile& f, const fs::path& pd, con
     }
     RoomInfo r;
     if (!parse_room(blk, base, r)) { rep.errors++; rep.lines.push_back(f.name + ": not a room block"); return false; }
+    // ---- 10.11.2026 (S37): the textures of polygons of the room mesh (polygon_uv.json): their records' u, v, page, palette
+    std::vector<PolyUV> poly_uv;   // 11.11.2026 (S38d): and on the copies of this room's polygons (piece_from_build)
+    if (has("polygon_uv.json")) {
+        json j;
+        std::vector<PolyUV> list;
+        if (!load_json(pd / "polygon_uv.json", j, err) || !polys_from_json(j, list, err)) {
+            rep.errors++;
+            rep.lines.push_back(f.name + ": polygon_uv.json: " + err);
+            return false;
+        }
+        std::vector<std::string> ln;
+        const int done = polys_patch(blk, list, ln);
+        poly_uv = list;
+        for (auto& s : ln) notes.push_back("polygon_uv: " + s);
+        if (done) applied++;
+    }
     // ---- коллизия
     if (has("collision.json") && r.coll.ok) {
         json j;
         if (!load_json(pd / "collision.json", j, err)) { rep.errors++; rep.lines.push_back(f.name + ": collision.json: " + err); return false; }
         Collision c = r.coll;
-        try {
-            auto& rows = j.at("rows");
-            if (rows.size() != 17) throw std::runtime_error("need 17 rows");
-            for (int i = 0; i < 17; i++) {
-                auto& row = rows[i];
-                c.rows[i].pad = row.value("pad", 0);
-                c.rows[i].spare = row.value("spare", 0u);
-                c.floors[i].clear();
-                c.walls[i].clear();
-                for (auto& x : row.at("floors")) {
-                    FloorRec fl{};
-                    fl.type = x.value("type", 0); fl.flags = x.value("flags", 0); fl.pad = x.value("pad", 0);
-                    fl.x = x.at("x"); fl.z = x.at("z"); fl.sx = x.at("sx"); fl.sz = x.at("sz");
-                    for (int k = 0; k < 4; k++) fl.h[k] = x.at("h")[k];
-                    c.floors[i].push_back(fl);
-                }
-                for (auto& x : row.at("walls")) {
-                    WallRec w{};
-                    w.type = x.value("type", 0); w.flag = x.value("flag", 0); w.lvl_lo = x.value("level_from", 0); w.lvl_hi = x.value("level_to", 0);
-                    w.x = x.at("x"); w.z = x.at("z"); w.sx = x.at("sx"); w.sz = x.at("sz");
-                    w.attr = x.value("attr", 0); w.spare = x.value("spare", 0);
-                    c.walls[i].push_back(w);
-                }
-                if (c.floors[i].size() > 255 || c.walls[i].size() > 255) throw std::runtime_error("more than 255 records in a row");
-            }
-        } catch (const std::exception& e) {
+        if (!collision_from_json(j, c, err)) {
             rep.errors++;
-            rep.lines.push_back(f.name + ": collision.json: " + e.what());
+            rep.lines.push_back(f.name + ": collision.json: " + err);
             return false;
         }
         Bytes sec = build_collision(c);
@@ -332,16 +485,7 @@ static bool convert_room_try(Disc& d, const DiscFile& f, const fs::path& pd, con
             auto& cams = j.at("cameras");
             put32(&sec[0], (uint32_t)cams.size());
             for (auto& x : cams) {
-                Bytes raw;
-                if (!from_hex(x.value("raw", std::string()), raw) || raw.size() != 68) raw.assign(68, 0);
-                raw[0] = (uint8_t)x.value("type", (int)raw[0]); raw[1] = (uint8_t)x.value("mask", (int)raw[1]);
-                raw[2] = (uint8_t)x.value("camera", (int)raw[2]); raw[3] = (uint8_t)x.value("level", (int)raw[3]);
-                if (x.count("zone")) for (int k = 0; k < 4; k++) { put16(&raw[4 + k * 4], (uint16_t)(int)x["zone"][k][0]); put16(&raw[6 + k * 4], (uint16_t)(int)x["zone"][k][1]); }
-                if (x.count("zone2")) for (int k = 0; k < 4; k++) { put16(&raw[20 + k * 4], (uint16_t)(int)x["zone2"][k][0]); put16(&raw[22 + k * 4], (uint16_t)(int)x["zone2"][k][1]); }
-                if (x.count("blend")) for (int k = 0; k < 4; k++) raw[36 + k] = (uint8_t)(int)x["blend"][k];
-                if (x.count("target")) for (int k = 0; k < 3; k++) put16(&raw[44 + k * 2], (uint16_t)(int)x["target"][k]);
-                if (x.count("eye")) for (int k = 0; k < 3; k++) put16(&raw[52 + k * 2], (uint16_t)(int)x["eye"][k]);
-                if (x.count("extra")) put16(&raw[60], (uint16_t)(int)x["extra"]);
+                Bytes raw = camera_rec_from_json(x);
                 sec.insert(sec.end(), raw.begin(), raw.end());
             }
         } catch (const std::exception& e) {
@@ -350,6 +494,28 @@ static bool convert_room_try(Disc& d, const DiscFile& f, const fs::path& pd, con
             return false;
         }
         place_section(blk, base, 3, r.cam_off, 4 + (uint32_t)r.cameras.size() * 68u, sec, notes, "cameras");
+        applied++;
+    }
+    // ---- 09.11.2026 (S32): the lamps (lights.json, lights.h): the table of ptr[0] rebuilt - the game's lamps keep their numbers
+    // (a deleted one stays switched off), the new ones at its end; the game reads ptr[0] when it enters the room (0x800554A0)
+    if (has("lights.json") && !r.lights.empty()) {
+        json j;
+        std::vector<RoomLight> list;
+        RoomLights g;
+        if (!load_json(pd / "lights.json", j, err) || !lights_from_json(j, list, err)) {
+            rep.errors++;
+            rep.lines.push_back(f.name + ": lights.json: " + err);
+            return false;
+        }
+        if (!lights_parse(r.lights, g)) {
+            rep.errors++;
+            rep.lines.push_back(f.name + ": lights.json: the room's lamp table is not read");
+            return false;
+        }
+        std::vector<std::string> ln;
+        const Bytes sec = lights_build(g, list, &ln);
+        for (auto& s : ln) notes.push_back("lights: " + s);
+        place_section(blk, base, 0, r.light_off, (uint32_t)r.lights.size(), sec, notes, "lights");
         applied++;
     }
     // ---- зоны звука шагов (hdr[6]; footsteps.json, прежнее имя — triggers.json)
@@ -362,14 +528,7 @@ static bool convert_room_try(Disc& d, const DiscFile& f, const fs::path& pd, con
             auto& tr = j.count("zones") ? j.at("zones") : j.at("triggers");
             put32(&sec[0], (uint32_t)tr.size());
             for (size_t i = 0; i < tr.size(); i++) {
-                const json& x = tr[i];
-                Bytes raw(20, 0);
-                if (i < r.triggers.size()) memcpy(raw.data(), r.triggers[i].raw, 20);
-                if (x.count("raw")) from_hex(x["raw"].get<std::string>(), raw);
-                if (raw.size() != 20) raw.assign(20, 0);
-                if (x.count("zone")) for (int k = 0; k < 4; k++) { put16(&raw[k * 4], (uint16_t)(int)x["zone"][k][0]); put16(&raw[2 + k * 4], (uint16_t)(int)x["zone"][k][1]); }
-                raw[16] = (uint8_t)x.value("floor", x.value("level", (int)raw[16]));
-                raw[17] = (uint8_t)x.value("material", x.value("value", (int)raw[17]));
+                const Bytes raw = footstep_rec_from_json(tr[i], i < r.triggers.size() ? r.triggers[i].raw : nullptr);
                 sec.insert(sec.end(), raw.begin(), raw.end());
             }
         } catch (const std::exception& e) {
@@ -407,8 +566,13 @@ static bool convert_room_try(Disc& d, const DiscFile& f, const fs::path& pd, con
     bool have_put = false;
     Bytes modblk;                       // 06.10.2026: the block of the memory for mods (species_put; written at the end)
     std::vector<std::pair<uint32_t, Bytes>> foreign_blocks;   // 06.10.2026: other stages' code (banks) and table entries
+    std::vector<OursBlock> pic_blocks;  // 31.10.2026: pictures of those kinds in this room's video memory (kind_pics_here)
     // 14.10.2026: enemies the scenario adds - "from ROOM MODEL MOTIONS" + kind -> model, motions, kind in this room
     std::map<std::string, std::array<uint32_t, 3>> from_put;
+    // 08.11.2026 (STUDIO_REVIEW_1101 item 25): pieces of other rooms the script puts here - "ROOM GROUP" -> the copy's address
+    std::set<std::string> piece_froms;
+    std::map<std::string, uint32_t> piece_put;
+    rep.pieces[f.stem];   // 05.12.2026 (S104): the room's copies built (none: the marks of its bake on copies are held)
     if (has("enemies.json") || has("script.txt")) {
         json j = json::object();
         if (has("enemies.json") && !load_json(pd / "enemies.json", j, err)) { rep.errors++; rep.lines.push_back(f.name + ": enemies.json: " + err); return false; }
@@ -427,14 +591,24 @@ static bool convert_room_try(Disc& d, const DiscFile& f, const fs::path& pd, con
                 if (p0 == std::string::npos) continue;
                 if (ln.compare(p0, 5, "from ") != 0) {
                     if (ln[p0] == '#' || ln[p0] == '@') prev = ln.substr(p0);
+                    // 08.11.2026: a new command without a #label ("23 14 00 ...") is a line above a "from" as well
+                    else if (p0 + 2 <= ln.size() && isxdigit((unsigned char)ln[p0]) && isxdigit((unsigned char)ln[p0 + 1]) &&
+                             (p0 + 2 == ln.size() || ln[p0 + 2] == ' ' || ln[p0 + 2] == '\t'))
+                        prev = "- " + ln.substr(p0);
                     continue;
                 }
                 char room[16] = {};
                 unsigned mo = 0, mt = 0;
-                if (sscanf(ln.c_str() + p0 + 5, "%15s %x %x", room, &mo, &mt) != 3) continue;
+                const int nf = sscanf(ln.c_str() + p0 + 5, "%15s %x %x", room, &mo, &mt);
                 std::istringstream ps(prev);
                 std::string lab, op, slot, kind;
                 ps >> lab >> op >> slot >> kind;
+                if (op == "23") {   // 08.11.2026; 11.11.2026 (S38d): its one name, its polygons too (script_edit.h PieceFrom)
+                    PieceFrom pf;
+                    if (piece_from_parse(ln.substr(p0 + 5), pf)) piece_froms.insert(piece_from_text(pf));
+                    continue;
+                }
+                if (nf != 3) continue;
                 const std::string id = strfmt("%s %08X %08X %s", room, mo, mt, kind.c_str());
                 if (op != "20" || seen.count(id)) continue;
                 seen.insert(id);
@@ -515,6 +689,51 @@ static bool convert_room_try(Disc& d, const DiscFile& f, const fs::path& pd, con
         const fs::path kinds_dir = pd.empty() ? fs::path() : pd / "kinds";
         std::vector<std::string> kinds_index;
         if (!kinds_dir.empty()) { std::error_code ec2; fs::remove_all(kinds_dir, ec2); }
+        // 31.10.2026: and its pictures into this room's video memory as well (kind_pics_here): "ROOM model" -> where they went
+        std::map<std::string, KindPics> kind_pics;
+        FileContent core;
+        bool core_ok = false;
+        Vram pics_tv;
+        std::vector<uint8_t> pics_known, pics_taken;
+        // 31.10.2026: its pictures into this room's video memory (kind_pics_here), once per "ROOM model". 01.11.2026 (4.2.14): body -
+        // this room has the body in other pictures (the kind's model is copied only when they find a place here)
+        auto pics_of = [&](const FileContent& sc, int part, const std::string& room, uint32_t mo, bool body) -> const KindPics& {
+            const std::string pk = strfmt("%s %08X", room.c_str(), mo);
+            auto kp = kind_pics.find(pk);
+            if (kp == kind_pics.end()) {
+                // the video memory of both rooms with CORE's over it (as the Studio's view, room_vram)
+                auto with_core = [&](Vram& v) {
+                    if (!core_ok) return;
+                    for (const Upload& u : core.uploads)
+                        for (int y = std::max(0, u.y); y < u.y + u.h && y < 512; y++)
+                            for (int x = std::max(0, u.x); x < u.x + u.w && x < 1024; x++)
+                                v.px[(size_t)y * 1024 + x] = core.vram.px[(size_t)y * 1024 + x];
+                };
+                if (pics_taken.empty()) {
+                    if (const DiscFile* cf = d.find("CORE.DAT")) core_ok = analyze(d, *cf, core);
+                    pics_tv = fc.vram;
+                    with_core(pics_tv);
+                    pics_known.assign((size_t)1024 * 512, 0);
+                    for (const Upload& u : fc.uploads) pic_mark(pics_known, u.x, u.y, u.w, u.h);
+                    if (core_ok) for (const Upload& u : core.uploads) pic_mark(pics_known, u.x, u.y, u.w, u.h);
+                    pics_taken = pics_known;
+                }
+                Vram sv = sc.vram;
+                with_core(sv);
+                kp = kind_pics.emplace(pk, kind_pics_here(sc.actors[part].model, sv, pics_tv, pics_known, pics_taken)).first;
+                // 01.11.2026 (batch1, review): only a kind whose pictures all found a place - a failed one may have placed some pages
+                // before (kind_pics_here does not take their places), no model uses them, and they cost the header's entries
+                if (kp->second.ok)
+                    for (const OursBlock& b : kp->second.puts) pic_blocks.push_back(b);
+                notes.push_back(kp->second.ok ? "its pictures in this room's video memory (the game's own drawing of it): " +
+                                                    (kp->second.where.empty() ? std::string("all there already") : kp->second.where)
+                                : body ? std::string("no free place in this room's video memory for its own pictures (pages x320..767, palette rows "
+                                                     "498, 505..511): this room's model of the body, in this room's colors")
+                                       : std::string("no free place in this room's video memory for its pictures (pages x320..767, "
+                                                     "palette rows 498, 505..511): wrong colors whenever Dino Crisis ME does not draw it from kinds"));
+            }
+            return kp->second;
+        };
         if (j.count("enemies"))
             for (auto& e : j["enemies"]) {
                 if (!e.count("species") || !e["species"].is_object() || e.value("removed", false)) continue;
@@ -540,18 +759,33 @@ static bool convert_room_try(Disc& d, const DiscFile& f, const fs::path& pd, con
                     uint32_t nm = 0, nt = 0;
                     bool own = false;
                     std::string note;
-                    if (!species_put(sc, mo, mt, &fc, blk, base, 0x5D000, modblk, kModRamBase, nm, nt, own, note, err)) {
+                    int part = -1;
+                    for (size_t ai = 0; ai < sc.actors.size() && part < 0; ai++) {
+                        const ActorPart& a = sc.actors[ai];
+                        if (a.block >= 0 && a.block < (int)sc.blocks.size() && sc.blocks[a.block].dest + a.model.hdr == mo) part = (int)ai;
+                    }
+                    // 01.11.2026 (STUDIO_REVIEW_1101 4.2.14: a grey raptor of ST502 in ST401 came out green): this room's model of the
+                    // same body serves only when it wears the same pictures; else the kind's model is copied and wears its own (below),
+                    // when they find a place in this room's video memory - else this room's model, as before
+                    bool body = false;
+                    const bool look_here = species_own_model(sc, mo, fc, &body) != 0;
+                    const bool repaint = body && !look_here && part >= 0 && pics_of(sc, part, room, mo, true).ok;
+                    if (!species_put(sc, mo, mt, repaint ? nullptr : &fc, blk, base, 0x5D000, modblk, kModRamBase, nm, nt, own, note, err)) {
                         rep.errors++;
                         rep.lines.push_back(f.name + ": the enemy from " + room + ": " + err);
                         return false;
                     }
                     notes.push_back("an enemy kind of " + room + " put into the room: " + note);
-                    if (!own && !kinds_dir.empty()) {
-                        int part = -1;
-                        for (size_t ai = 0; ai < sc.actors.size() && part < 0; ai++) {
-                            const ActorPart& a = sc.actors[ai];
-                            if (a.block >= 0 && a.block < (int)sc.blocks.size() && sc.blocks[a.block].dest + a.model.hdr == mo) part = (int)ai;
+                    if (!own && part >= 0) {   // 31.10.2026: its pictures into this room's video memory (kind_pics_here)
+                        const KindPics& kp = pics_of(sc, part, room, mo, body);
+                        if (kp.ok) {
+                            if (nm >= kModRamBase) kind_pics_patch(modblk, nm - kModRamBase, sc.actors[part].model, kp);
+                            else kind_pics_patch(blk, nm - base, sc.actors[part].model, kp);
                         }
+                    }
+                    // 01.11.2026 (4.2.14): not for a body this room has - Dino Crisis ME finds kinds\ by the body (its key has no page
+                    // or palette), this room's own ones would wear the kind's pictures too
+                    if (!own && !body && !kinds_dir.empty()) {
                         const std::string kname = s.value("actor", std::string("kind")) + "_" + room;
                         uint64_t key = 0;
                         if (part >= 0) {
@@ -582,6 +816,114 @@ static bool convert_room_try(Disc& d, const DiscFile& f, const fs::path& pd, con
                                                                   (uint32_t)e.value("kind", 0)};
             }
             j["enemies"] = std::move(keep);
+        }
+        // 08.11.2026 (STUDIO_REVIEW_1101 item 25): the pieces of other rooms - that room's mesh group (a 12-byte header: its
+        // triangles' and quads' pointers and counts, then triangles of 40 bytes and quads of 52, the corners in them) copied to
+        // the end of the room block while it fits, else into the memory for mods, its two pointers moved; its pictures into
+        // this room's video memory after the kinds' (kind_pics_here), the copy's polygons get the new pages and palettes
+        for (const std::string& pf : piece_froms) {
+            char room[16] = {};
+            unsigned g = 0;
+            if (sscanf(pf.c_str(), "%15s %x", room, &g) != 2) continue;
+            const DiscFile* sf = d.find(std::string(room) + ".DAT");
+            FileContent sc;
+            if (!sf || !analyze(d, *sf, sc)) { rep.errors++; rep.lines.push_back(f.name + ": script.txt: cannot read " + room); return false; }
+            const MeshPart* mp = nullptr;
+            for (const MeshPart& m : sc.meshes)
+                if (m.kind == "room" && m.block >= 0 && m.block < (int)sc.blocks.size()) { mp = &m; break; }
+            int gi = -1;
+            if (mp)
+                for (size_t k = 0; k < mp->hdrs.size(); k++)
+                    if (((sc.blocks[mp->block].dest + mp->hdrs[k]) & 0x1FFFFFu) == (g & 0x1FFFFFu)) { gi = (int)k; break; }
+            const Bytes* sbp = mp ? &sc.blocks[mp->block].data : nullptr;
+            const uint32_t h = gi >= 0 ? mp->hdrs[gi] : 0;
+            if (gi < 0 || h + 12 > sbp->size()) {
+                rep.errors++;
+                rep.lines.push_back(f.name + ": script.txt: no mesh group " + strfmt("%08X", g) + " in " + room);
+                return false;
+            }
+            const Bytes& sb = *sbp;
+            uint32_t nt = le16(&sb[h + 8]), nq = le16(&sb[h + 10]), len = 12 + nt * 40u + nq * 52u;
+            if (h + len > sb.size()) { rep.errors++; rep.lines.push_back(f.name + ": script.txt: the group " + pf + " runs past its block"); return false; }
+            Bytes grp(sb.begin() + h, sb.begin() + h + len);
+            // 11.11.2026 (S38d): a piece of picked polygons - only they, their corners less the middle of their box (pieces.h
+            // piece_from_build); of this room - with the polygon textures of the mod on them (polygon_uv.json)
+            PieceFrom pfr;
+            const bool sub = piece_from_parse(pf, pfr) && pfr.polys;
+            std::vector<MTri> sub_tris;
+            if (sub) {
+                std::string why;
+                const bool here = upper(std::string(room) + ".DAT") == upper(f.name);
+                if (!piece_from_build(sc, pfr, &grp, &sub_tris, nullptr, &why, here ? &poly_uv : nullptr)) {
+                    rep.errors++;
+                    rep.lines.push_back(f.name + ": script.txt: " + why);
+                    return false;
+                }
+                nt = le16(&grp[8]);
+                nq = le16(&grp[10]);
+                len = (uint32_t)grp.size();
+            }
+            // its pictures: the pages and palettes its polygons take, as a kind's (kind_pics_here reads tpage, palette, corners)
+            Model fm;
+            for (const MTri& t : sub ? sub_tris : mp->tris) {
+                if (!sub && t.group != (uint16_t)gi) continue;
+                APrim p{};
+                p.tpage = t.tpage; p.clut = t.clut;
+                for (int k = 0; k < 3; k++) p.uv[k] = (uint16_t)(t.v[k].u | (t.v[k].v << 8));
+                fm.prims.push_back(p);
+            }
+            auto core_over = [&](Vram& v) {
+                if (!core_ok) return;
+                for (const Upload& u : core.uploads)
+                    for (int y = std::max(0, u.y); y < u.y + u.h && y < 512; y++)
+                        for (int x = std::max(0, u.x); x < u.x + u.w && x < 1024; x++) v.px[(size_t)y * 1024 + x] = core.vram.px[(size_t)y * 1024 + x];
+            };
+            if (pics_taken.empty()) {   // as pics_of starts them: both rooms' video memory with CORE's over it
+                if (const DiscFile* cf = d.find("CORE.DAT")) core_ok = analyze(d, *cf, core);
+                pics_tv = fc.vram;
+                core_over(pics_tv);
+                pics_known.assign((size_t)1024 * 512, 0);
+                for (const Upload& u : fc.uploads) pic_mark(pics_known, u.x, u.y, u.w, u.h);
+                if (core_ok) for (const Upload& u : core.uploads) pic_mark(pics_known, u.x, u.y, u.w, u.h);
+                pics_taken = pics_known;
+            }
+            Vram sv = sc.vram;
+            core_over(sv);
+            const KindPics kp = kind_pics_here(fm, sv, pics_tv, pics_known, pics_taken);
+            if (kp.ok) {
+                for (const OursBlock& b : kp.puts) pic_blocks.push_back(b);
+                auto remap = [&](uint32_t o_page, uint32_t o_clut) {
+                    const auto pg = kp.page.find(le16(&grp[o_page]));
+                    if (pg != kp.page.end()) put16(&grp[o_page], pg->second);
+                    const auto cl = kp.clut.find(le16(&grp[o_clut]));
+                    if (cl != kp.clut.end() && ((le16(&grp[o_page]) >> 7) & 3) < 2) put16(&grp[o_clut], cl->second);
+                };
+                for (uint32_t i = 0; i < nt; i++) remap(12 + i * 40u + 24, 12 + i * 40u + 26);
+                for (uint32_t i = 0; i < nq; i++) remap(12 + nt * 40u + i * 52u + 32, 12 + nt * 40u + i * 52u + 34);
+            }
+            // at the end of the room block while it fits (the limit the kinds' models keep), else in the memory for mods
+            const bool in_room = ((blk.size() + 3u) & ~(size_t)3u) + len <= 0x5D000u;
+            Bytes& to = in_room ? blk : modblk;
+            to.resize((to.size() + 3u) & ~(size_t)3u, 0);
+            const uint32_t addr = (in_room ? base : kModRamBase) + (uint32_t)to.size();
+            put32(&grp[0], addr + 12);
+            put32(&grp[4], addr + 12 + nt * 40u);
+            to.insert(to.end(), grp.begin(), grp.end());
+            piece_put[pf] = addr;
+            {   // 03.12.2026 (S104): where the Studio's marks of its polygons go (the bake's group of the copy, its sig)
+                PieceCopyPut& pc = rep.pieces[f.stem][pf];
+                pc.addr = addr;
+                pc.in_room = in_room;
+                pc.nt = (uint16_t)nt;
+                pc.nq = (uint16_t)nq;
+                pc.sig = bake_sig(grp, 12, nt, 12 + nt * 40u, nq);
+            }
+            notes.push_back(strfmt("a piece of %s put into the room: %s, %u bytes at %08X (%s); its pictures: %s", room,
+                                   sub ? strfmt("%u of its polygons (%s)", nt + nq, pf.substr(pf.find(' ') + 1).c_str()).c_str()
+                                       : strfmt("its group %08X", g).c_str(), len, addr,
+                                   in_room ? "the room block" : "the memory for mods",
+                                   kp.ok ? (kp.where.empty() ? "all there already" : kp.where.c_str())
+                                         : "no free place in this room's video memory (pages x320..767, palette rows 498, 505..511): wrong colors"));
         }
         if (have_put && has("enemies.json")) { enemies_put = std::move(j); applied++; }
         if (!kinds_index.empty()) {
@@ -641,9 +983,25 @@ static bool convert_room_try(Disc& d, const DiscFile& f, const fs::path& pd, con
         if (has("script.txt")) {
             Bytes t;
             read_file(pd / "script.txt", t);
-            if (!script_from_text(im, std::string(t.begin(), t.end()), atoms, err)) { rep.errors++; rep.lines.push_back(f.name + ": script.txt: " + err); return false; }
+            // 01.11.2026 (STUDIO_REVIEW_1101 4.1): the format line - a script.txt of a newer Studio is told
+            const std::string txt(t.begin(), t.end());
+            const int fmt = script_text_format(txt);
+            const std::string newer = fmt > kScriptTextFormat
+                ? strfmt("made by a newer Studio (format %d, this one reads up to %d): update the Studio", fmt, kScriptTextFormat) : std::string();
+            if (!script_from_text(im, txt, atoms, err)) {
+                rep.errors++;
+                rep.lines.push_back(f.name + ": script.txt: " + err + (newer.empty() ? std::string() : " - " + newer));
+                return false;
+            }
+            if (!newer.empty()) rep.lines.push_back(f.name + ": script.txt: " + newer);
             for (auto& a : atoms) {   // 14.10.2026: an enemy of the scenario takes the fighter brought in above
                 if (a.from.empty() || a.b.size() < 24) continue;
+                if (a.b[0] == 0x23) {   // 08.11.2026 (item 25): a piece of another room takes its group brought in above
+                    const auto pp = piece_put.find(upper(a.from));
+                    if (pp == piece_put.end()) { rep.errors++; rep.lines.push_back(f.name + ": script.txt: the piece " + a.from + " was not brought in"); return false; }
+                    put32(&a.b[8], pp->second);
+                    continue;
+                }
                 auto fp = from_put.find(a.from + strfmt(" %02X", a.b[2]));
                 if (fp == from_put.end()) { rep.errors++; rep.lines.push_back(f.name + ": script.txt: the fighter " + a.from + " was not brought in"); return false; }
                 a.b[2] = (uint8_t)fp->second[2];
@@ -718,6 +1076,16 @@ static bool convert_room_try(Disc& d, const DiscFile& f, const fs::path& pd, con
         // атомы строк, которых правка на месте коснулась, не трогались (у таких строк нет своего атома)
         Bytes sec;
         if (!script_assemble(im, atoms, sec, err)) { rep.errors++; rep.lines.push_back(f.name + ": script: " + err); return false; }
+        {   // 21.11.2026 (S81): where each command stands in the script built (ConvertReport::places; script_assemble's start)
+            auto& pl = rep.places[f.stem];
+            pl.clear();
+            uint32_t pos = 0;
+            for (const ScriptAtom& a : atoms) {
+                if (a.old >= 0) pl[strfmt("%04X", (unsigned)a.old)] = strfmt("%04X", (unsigned)pos);
+                else if (a.nid >= 0) pl[strfmt("N%d", a.nid)] = strfmt("%04X", (unsigned)pos);
+                pos += (uint32_t)a.b.size();
+            }
+        }
         const Bytes cur(blk.begin() + r2.script_off, blk.begin() + r2.script_off + r2.script_size);
         if (sec != cur) {
             if (!script_install(blk, base, r2, sec, 0x5D000, notes, err, &im)) { rep.errors++; rep.lines.push_back(f.name + ": " + err); return false; }
@@ -730,7 +1098,7 @@ static bool convert_room_try(Disc& d, const DiscFile& f, const fs::path& pd, con
         if (kv.first != fc.room_block && kv.second != fc.blocks[kv.first].data) other_changed = true;
     // ничего не изменилось (папку скопировали из source как есть) — файл не собираем, прежний свой вывод убираем
     if (blk == fc.blocks[fc.room_block].data && !other_changed) {
-        if (!base_mods && fs::exists(out)) drop_output(out, old_marker);
+        drop_unchanged(out, old_marker, base_mods);
         rep.unchanged++;
         return true;
     }
@@ -764,11 +1132,13 @@ static bool convert_room_try(Disc& d, const DiscFile& f, const fs::path& pd, con
     }
     {   // 06.10.2026: models and motions of enemies from other rooms - the memory for mods. Blocks of ours left by an earlier
         // build of a mods file go first: a build without them must not keep a stale one
-        std::vector<std::pair<uint32_t, Bytes>> ours;
-        if (!modblk.empty()) ours.push_back({kModRamBase, modblk});
-        for (auto& fb : foreign_blocks) ours.push_back(std::move(fb));
+        // 31.10.2026: the pictures go before the room's RAM blocks, as its own uploads (container_put_ours)
+        std::vector<OursBlock> ours = pic_blocks;
+        const int n_pics = (int)pic_blocks.size(), n_foreign = (int)foreign_blocks.size();
+        if (!modblk.empty()) { OursBlock b; b.dest = kModRamBase; b.plain = modblk; ours.push_back(std::move(b)); }
+        for (auto& fb : foreign_blocks) { OursBlock b; b.dest = fb.first; b.plain = std::move(fb.second); ours.push_back(std::move(b)); }
         bool had_ours = false;
-        for (auto& e : parse_container(file)) had_ours = had_ours || ours_entry(e);
+        for (auto& e : parse_container(file)) had_ours = had_ours || ours_entry(e) || ours_pic(file, e);
         if ((!ours.empty() || had_ours) && !container_put_ours(file, ours, err)) {
             rep.errors++;
             rep.lines.push_back(f.name + ": " + err);
@@ -777,11 +1147,12 @@ static bool convert_room_try(Disc& d, const DiscFile& f, const fs::path& pd, con
         if (!modblk.empty())
             notes.push_back(strfmt("memory for mods: %u bytes at %08X (enemies from other rooms; the room block has its own room)",
                                    (unsigned)modblk.size(), kModRamBase));
-        if (ours.size() > (modblk.empty() ? 0u : 1u))
-            notes.push_back(strfmt("%d block(s) for enemy kinds of other stages", (int)(ours.size() - (modblk.empty() ? 0u : 1u))));
+        if (n_foreign) notes.push_back(strfmt("%d block(s) for enemy kinds of other stages", n_foreign));
+        if (n_pics) notes.push_back(strfmt("%d upload(s) of pictures of enemy kinds of other rooms", n_pics));
     }
     std::error_code ec;
     fs::create_directories(out.parent_path(), ec);
+    if (!keep_player_file(f, out, old_marker, rep)) return false;
     if (!write_file(out, file.data(), file.size())) { rep.errors++; rep.lines.push_back(f.name + ": cannot write " + path_u8(out)); return false; }
     json mk = {{"source", f.name}, {"base", base_mods ? "mods file" : "disc"}, {"applied", applied}, {"output_sha1", sha1_hex(file.data(), file.size())}};
     write_marker(out, mk, old_marker);
@@ -794,109 +1165,6 @@ static bool convert_room_try(Disc& d, const DiscFile& f, const fs::path& pd, con
 }
 
 // ---------------------------------------------------------------- экраны: image.png 320x240 → картинка в блоке файла
-bool convert_screen(Disc& d, const DiscFile& f, const fs::path& pd, const fs::path& out, ConvertReport& rep) {
-    std::vector<fs::path> pngs;
-    for (int k = 1; k <= 8; k++) {
-        fs::path p = pd / (k == 1 ? std::string("image.png") : strfmt("image_%d.png", k));
-        if (fs::exists(p)) pngs.push_back(p);
-        else if (k > 1) break;
-        else pngs.push_back(fs::path());
-    }
-    bool any = false;
-    for (auto& p : pngs) any |= !p.empty();
-    const fs::path old_marker = pd / ".dcme_built.json";
-    if (!any) {
-        if (marker_ours(out, old_marker)) drop_output(out, old_marker);
-        return true;
-    }
-    Bytes orig;
-    bool base_mods = fs::exists(out) && !marker_ours(out, old_marker);
-    if (base_mods) read_file(out, orig);
-    else if (!d.read_file(f, orig)) { rep.errors++; rep.lines.push_back(f.name + ": cannot read the disc file"); return false; }
-    auto ents = parse_container(orig);
-    // картинки — блоки в RAM размером 320x240x16 (TITLE: + 64 байта заголовка), по порядку
-    std::vector<int> img_entries;
-    for (size_t i = 0; i < ents.size(); i++) {
-        if (ents[i].type != 7 && ents[i].type != 0) continue;
-        Bytes blk;
-        if (ents[i].type == 7) { if (!lzss_decode(&orig[ents[i].offset], ents[i].size, blk)) continue; }
-        else blk.assign(orig.begin() + ents[i].offset, orig.begin() + ents[i].offset + ents[i].size);
-        if (blk.size() == 153600 || blk.size() == 153664) img_entries.push_back((int)i);
-    }
-    Bytes file = orig;
-    int applied = 0;
-    for (size_t k = 0; k < pngs.size(); k++) {
-        if (pngs[k].empty()) continue;
-        if (k >= img_entries.size()) { rep.errors++; rep.lines.push_back(f.name + ": " + path_u8(pngs[k].filename()) + ": the screen has no such picture"); return false; }
-        int w = 0, h = 0, n = 0;
-        Bytes png;
-        read_file(pngs[k], png);
-        unsigned char* px = stbi_load_from_memory(png.data(), (int)png.size(), &w, &h, &n, 4);
-        if (!px) { rep.errors++; rep.lines.push_back(f.name + ": " + path_u8(pngs[k].filename()) + ": not a PNG"); return false; }
-        if (w != 320 || h != 240) {
-            // картинка другого размера (крупнее) — не в формат игры: игра показывает её сама вместо залитой (растр, по ключу
-            // пикселей картинки игры — FNV-1a 64 без бита 15, как dcvk_screen_begin)
-            stbi_image_free(px);
-            auto cur = parse_container(file);
-            const DatEntry& e = cur[img_entries[k]];
-            Bytes blk;
-            if (e.type == 7) lzss_decode(&file[e.offset], e.size, blk);
-            else blk.assign(file.begin() + e.offset, file.begin() + e.offset + e.size);
-            const size_t o = blk.size() - 153600;
-            uint64_t key = 0xCBF29CE484222325ull;
-            for (int i = 0; i < 320 * 240; i++) {
-                const uint16_t c = le16(&blk[o + i * 2]) & 0x7FFF;
-                key ^= (uint8_t)c; key *= 0x100000001B3ull;
-                key ^= (uint8_t)(c >> 8); key *= 0x100000001B3ull;
-            }
-            rep.screen_index.push_back(strfmt("320 240 %016llx %s/%s", (unsigned long long)key, f.stem.c_str(),
-                                              path_u8(pngs[k].filename()).c_str()));
-            rep.lines.push_back(strfmt("%s: %s %dx%d is shown instead of the picture", f.name.c_str(),
-                                       path_u8(pngs[k].filename()).c_str(), w, h));
-            continue;
-        }
-        auto cur = parse_container(file);
-        const DatEntry& e = cur[img_entries[k]];
-        Bytes blk;
-        if (e.type == 7) lzss_decode(&file[e.offset], e.size, blk);
-        else blk.assign(file.begin() + e.offset, file.begin() + e.offset + e.size);
-        size_t o = blk.size() - 153600;
-        for (int i = 0; i < 320 * 240; i++) {
-            uint16_t old = le16(&blk[o + i * 2]);
-            const unsigned char* q = px + i * 4;
-            uint32_t was = c15_rgba(old);
-            if ((was & 0xFFFFFF) == ((uint32_t)q[0] | ((uint32_t)q[1] << 8) | ((uint32_t)q[2] << 16))) continue;   // как было — байты те же
-            uint16_t v = (uint16_t)((q[0] >> 3) | ((q[1] >> 3) << 5) | ((q[2] >> 3) << 10));
-            v |= old & 0x8000;
-            if (v == 0) v = 0x8000;   // чёрный — непрозрачный (0x0000 у игры — прозрачный)
-            put16(&blk[o + i * 2], v);
-        }
-        stbi_image_free(px);
-        Bytes rebuilt;
-        std::string err;
-        if (!rebuild_container(file, cur, img_entries[k], blk, f.nsec * 2048u, rebuilt, err)) {
-            rep.errors++;
-            rep.lines.push_back(f.name + ": " + err);
-            return false;
-        }
-        file.swap(rebuilt);
-        applied++;
-    }
-    Bytes disc;
-    d.read_file(f, disc);
-    if (!applied || file == disc) {   // только крупные картинки или пиксели те же: файл игры не нужен (игра возьмёт диск)
-        if (!base_mods && fs::exists(out)) drop_output(out, old_marker);
-        if (applied) rep.unchanged++;
-        else rep.built++;
-        return true;
-    }
-    if (!write_file(out, file.data(), file.size())) { rep.errors++; rep.lines.push_back(f.name + ": cannot write " + path_u8(out)); return false; }
-    json mk = {{"source", f.name}, {"base", base_mods ? "mods file" : "disc"}, {"applied", applied}, {"output_sha1", sha1_hex(file.data(), file.size())}};
-    write_marker(out, mk, old_marker);
-    rep.built++;
-    rep.lines.push_back(strfmt("%s: %d picture(s) -> %u bytes of %u", f.name.c_str(), applied, (unsigned)file.size(), f.nsec * 2048u));
-    return true;
-}
 
 // персонажи (CORE, P/H) и переходы: движения из glTF каталога
 static bool convert_motions_file(Disc& d, const DiscFile& f, const fs::path& out, ConvertReport& rep, const std::vector<MotionJob>* jobs) {
@@ -931,12 +1199,13 @@ static bool convert_motions_file(Disc& d, const DiscFile& f, const fs::path& out
         blocks++;
     }
     if (!blocks) {
-        if (!base_mods && fs::exists(out)) drop_output(out, fs::path());
+        drop_unchanged(out, fs::path(), base_mods);
         rep.unchanged++;
         return true;
     }
     std::error_code ec;
     fs::create_directories(out.parent_path(), ec);
+    if (!keep_player_file(f, out, fs::path(), rep)) return false;
     if (!write_file(out, file.data(), file.size())) { rep.errors++; rep.lines.push_back(f.name + ": cannot write " + path_u8(out)); return false; }
     json mk = {{"source", f.name}, {"base", base_mods ? "mods file" : "disc"}, {"output_sha1", sha1_hex(file.data(), file.size())}};
     write_marker(out, mk, fs::path());
@@ -989,10 +1258,11 @@ bool convert_items(Disc& d, const DiscFile& f, const fs::path& pd, const fs::pat
     Bytes disc;
     d.read_file(f, disc);
     if (file == disc || !applied) {
-        if (!base_mods && fs::exists(out)) drop_output(out, old_marker);
+        drop_unchanged(out, old_marker, base_mods);
         rep.unchanged++;
         return true;
     }
+    if (!keep_player_file(f, out, old_marker, rep)) return false;
     if (!write_file(out, file.data(), file.size())) { rep.errors++; rep.lines.push_back(f.name + ": cannot write " + path_u8(out)); return false; }
     json mk = {{"source", f.name}, {"base", base_mods ? "mods file" : "disc"}, {"output_sha1", sha1_hex(file.data(), file.size())}};
     write_marker(out, mk, old_marker);
@@ -1008,6 +1278,10 @@ bool convert_other(Disc& d, const DiscFile& f, const fs::path& pd, const fs::pat
     std::vector<std::string> parts = is_exe ? std::vector<std::string>{"door_scenes", "items", "texts"} : std::vector<std::string>{"roster"};
     bool any = false;
     for (auto& p : parts) any |= fs::exists(pd / (p + ".json"));
+    // 08.11.2026 (review 4.4): the codes of keypads and safes - one file for every stage (a code is in two or three overlays)
+    const fs::path codes_json = pd.parent_path() / "codes.json";
+    const bool codes = !is_exe && f.stem.size() == 3 && f.stem[2] >= '1' && f.stem[2] <= '9' && fs::exists(codes_json);
+    any |= codes;
     const fs::path old_marker = pd / ".dcme_built.json";
     if (!any) {
         if (marker_ours(out, old_marker)) drop_output(out, old_marker);
@@ -1028,11 +1302,19 @@ bool convert_other(Disc& d, const DiscFile& f, const fs::path& pd, const fs::pat
         if (ok) ok = is_exe ? apply_exe(j, p.c_str(), file, err) : apply_roster(j, file, f.stem[2] - '0', err);
         if (!ok) { rep.errors++; rep.lines.push_back(f.name + ": " + p + ".json: " + err); return false; }
     }
+    if (codes) {
+        json j;
+        std::string err;
+        bool ok = load_json(codes_json, j, err);
+        if (ok) ok = apply_codes(j, file, f.stem[2] - '0', err);
+        if (!ok) { rep.errors++; rep.lines.push_back(f.name + ": codes.json: " + err); return false; }
+    }
     if (file == disc) {
-        if (!base_mods && fs::exists(out)) drop_output(out, old_marker);
+        drop_unchanged(out, old_marker, base_mods);
         rep.unchanged++;
         return true;
     }
+    if (!keep_player_file(f, out, old_marker, rep)) return false;
     if (!write_file(out, file.data(), file.size())) { rep.errors++; rep.lines.push_back(f.name + ": cannot write " + path_u8(out)); return false; }
     json mk = {{"source", f.name}, {"base", base_mods ? "mods file" : "disc"}, {"output_sha1", sha1_hex(file.data(), file.size())}};
     write_marker(out, mk, old_marker);
@@ -1041,177 +1323,6 @@ bool convert_other(Disc& d, const DiscFile& f, const fs::path& pd, const fs::pat
     rep.built++;
     rep.lines.push_back(strfmt("%s: %u bytes changed", f.name.c_str(), (unsigned)diff));
     return true;
-}
-
-// ---------------------------------------------------------------- текстуры PNG → mods\textures\index.txt
-// Картинку любого размера игра берёт вместо текстуры сама (gpu_vk_raster.cpp, TEXREP): по странице, палитре и окну UV, если
-// содержимое видеопамяти в окне то же, что у игры. Картинки лежат рядом с моделями (mods\characters\regina\tp….png,
-// mods\rooms\ST100\tp….png; прежнее место — mods\textures\<ФАЙЛ>\): по имени и папке находится вырезка, ИЗМЕНЁННАЯ (пиксели
-// не те) — во все места игры с теми же пикселями, в любом файле. Строка: страница (hex) x палитры, y палитры, u0 v0 u1 v1,
-// ключ (hex), путь картинки от mods\textures.
-
-// ключ содержимого, как у игры (trep_key_vram): FNV-1a 64 индексов текселей окна и всех цветов палитры; 15 бит — пикселей;
-// цвета без бита 15
-static uint64_t tex_key(const Vram& v, uint16_t tpage, int cx, int cy, int u0, int v0, int u1, int v1) {
-    uint64_t h = 0xCBF29CE484222325ull;
-    auto put = [&](uint8_t b) { h ^= b; h *= 0x100000001B3ull; };
-    const int px = (tpage & 15) * 64, py = ((tpage >> 4) & 1) * 256, mode = (tpage >> 7) & 3;
-    for (int y = v0; y <= v1; y++)
-        for (int x = u0; x <= u1; x++) {
-            const size_t row = (size_t)((py + y) & 511) * 1024;
-            if (mode == 0) { uint16_t w = v.px[row + ((px + (x >> 2)) & 1023)]; put((uint8_t)((w >> ((x & 3) * 4)) & 15)); }
-            else if (mode == 1) { uint16_t w = v.px[row + ((px + (x >> 1)) & 1023)]; put((uint8_t)((w >> ((x & 1) * 8)) & 0xFF)); }
-            else { uint16_t w = v.px[row + ((px + x) & 1023)] & 0x7FFF; put((uint8_t)w); put((uint8_t)(w >> 8)); }
-        }
-    // цвета — без бита 15: игра ставит его палитрам после загрузки
-    if (mode < 2) {
-        const int n = mode == 0 ? 16 : 256;
-        for (int i = 0; i < n; i++) {
-            uint16_t c = v.px[(size_t)(cy & 511) * 1024 + ((cx + i) & 1023)] & 0x7FFF;
-            put((uint8_t)c); put((uint8_t)(c >> 8));
-        }
-    }
-    return h;
-}
-
-struct TexPlace { const DiscFile* f; TexCrop c; uint64_t key; };
-
-// все вырезки файла (меши и модели) с ключами; файлы без текстурных мешей — пусто
-static bool file_tex_places(Disc& d, const DiscFile& f, std::vector<TexPlace>& out) {
-    FileContent c;
-    if (!analyze(d, f, c)) return false;
-    auto add = [&](std::vector<TexCrop>&& cr) {
-        for (auto& x : cr) {
-            const uint64_t k = tex_key(c.vram, x.tpage, clut_x(x.clut), clut_y(x.clut), x.u0, x.v0, x.u1, x.v1);
-            out.push_back({&f, std::move(x), k});
-        }
-    };
-    for (auto& m : c.meshes) add(crops_for_mesh(c.vram, m.tris));
-    for (auto& a : c.actors) add(crops_for_model(c.vram, a.model));
-    return true;
-}
-
-static bool texture_owner_file(const DiscFile& f) {
-    return !f.stream && (f.cat == "rooms" || f.cat == "doors" || f.cat == "characters" || f.cat == "items");
-}
-
-// картинка та же, что у игры (поправленной нет): размер и пиксели (у прозрачных — только прозрачность)
-static bool png_same_as_crop(const fs::path& p, const TexCrop& c) {
-    int w = 0, h = 0, n = 0;
-    unsigned char* px = stbi_load(path_u8(p).c_str(), &w, &h, &n, 4);
-    if (!px) return false;
-    bool same = w == c.w() && h == c.h() && c.rgba.size() == (size_t)w * (size_t)h;
-    for (size_t i = 0; same && i < c.rgba.size(); i++) {
-        const uint8_t* q = px + i * 4;
-        const uint32_t a = c.rgba[i];
-        const uint8_t aa = (uint8_t)(a >> 24);
-        if (aa == 0 && q[3] == 0) continue;
-        same = q[0] == (uint8_t)a && q[1] == (uint8_t)(a >> 8) && q[2] == (uint8_t)(a >> 16) && q[3] == aa;
-    }
-    stbi_image_free(px);
-    return same;
-}
-
-static void convert_textures(Disc& d, const Library& lib, const fs::path& mods, ConvertReport& rep, ExportLog* log) {
-    std::error_code ec;
-    const fs::path root = mods / "textures";
-    const fs::path idx = root / "index.txt";
-    struct Pic { fs::path path; std::string rel, shown; const DiscFile* owner = nullptr; unsigned tp = 0; int cx = 0, cy = 0, u0 = 0, u1 = 0, v0 = 0, v1 = 0; };
-    std::vector<Pic> pics;
-    // папка → файл игры, чьи вырезки в ней лежат
-    auto owner_of = [&](const std::string& cat, const std::string& folder) -> const DiscFile* {
-        if (cat == "characters") { if (const LibActor* a = lib.actor(folder)) return a->at.f; }
-        else if (cat == "weapons" || cat == "items" || cat == "doors") { if (const LibMesh* m = lib.mesh(folder)) return m->at.f; }
-        return d.find(upper(folder) + ".DAT");
-    };
-    auto scan = [&](const std::string& cat, const fs::path& dir, const std::string& folder) {
-        for (auto& e : fs::directory_iterator(dir, ec)) {
-            if (!e.is_regular_file()) continue;
-            if (upper(path_u8(e.path().extension())) != ".PNG") continue;
-            const std::string nm = path_u8(e.path().filename());
-            Pic p;
-            char tail = 0;
-            if (sscanf(nm.c_str(), "tp%x_cx%d_cy%d_u%d-%d_v%d-%d.pn%c", &p.tp, &p.cx, &p.cy, &p.u0, &p.u1, &p.v0, &p.v1, &tail) != 8) continue;
-            p.path = e.path();
-            p.rel = rel_to(e.path(), root);   // от mods\textures: «../characters/regina/tp….png»
-            p.shown = cat + "\\" + folder + "\\" + nm;
-            p.owner = owner_of(cat, folder);
-            pics.push_back(p);
-        }
-    };
-    for (const char* cat : {"textures", "characters", "weapons", "items", "doors", "rooms"}) {
-        const fs::path cd = mods / cat;
-        if (!fs::is_directory(cd, ec)) continue;
-        for (auto& e : fs::directory_iterator(cd, ec))
-            if (e.is_directory() && path_u8(e.path().filename())[0] != '.') scan(cat, e.path(), path_u8(e.path().filename()));
-    }
-    // пиксели каждой картинки — по вырезке файла, в папке которого она лежит
-    std::map<std::string, std::vector<TexPlace>> places;   // имя файла диска → его вырезки
-    auto places_of = [&](const DiscFile& f) -> std::vector<TexPlace>& {
-        auto it = places.find(f.name);
-        if (it != places.end()) return it->second;
-        auto& v = places[f.name];
-        file_tex_places(d, f, v);
-        return v;
-    };
-    std::map<std::string, std::string> want;   // хеш пикселей игры → путь картинки
-    int same = 0;
-    for (auto& p : pics) {
-        if (!p.owner || !texture_owner_file(*p.owner)) {
-            rep.lines.push_back(p.shown + ": no game file with models for this folder, skipped");
-            continue;
-        }
-        const TexCrop* hit = nullptr;
-        for (auto& tp : places_of(*p.owner)) {
-            const TexCrop& c = tp.c;
-            if (c.tpage == p.tp && clut_x(c.clut) == p.cx && clut_y(c.clut) == p.cy && c.u0 == p.u0 && c.u1 == p.u1 &&
-                c.v0 == p.v0 && c.v1 == p.v1) { hit = &c; break; }
-        }
-        if (!hit) {
-            rep.lines.push_back(p.shown + ": no such texture in " + p.owner->name + ", skipped");
-            continue;
-        }
-        if (png_same_as_crop(p.path, *hit)) { same++; continue; }   // не правили — подмена не нужна
-        int w = 0, h = 0, n = 0;
-        if (!stbi_info(path_u8(p.path).c_str(), &w, &h, &n)) {
-            rep.lines.push_back(p.shown + ": not a readable PNG, skipped");
-            rep.errors++;
-            continue;
-        }
-        if (!want.count(hit->hash)) want[hit->hash] = p.rel;
-        else if (want[hit->hash] != p.rel) rep.lines.push_back(p.shown + ": the same texture is already taken from " + want[hit->hash]);
-    }
-    if (want.empty()) {
-        if (fs::exists(idx, ec)) { fs::remove(idx, ec); rep.lines.push_back("textures: no changed pictures, index.txt removed"); }
-        return;
-    }
-    // все места тех же пикселей во всей игре
-    std::vector<const DiscFile*> all;
-    for (auto& f : d.files) if (texture_owner_file(f)) all.push_back(&f);
-    if (log) { std::lock_guard<std::mutex> lk(log->mu); log->current = "textures"; }
-    std::set<std::string> seen;
-    std::string out = "# Dino Crisis ME Studio: textures from PNG (page, palette x y, window u0 v0 u1 v1, content key, picture)\n";
-    int lines = 0;
-    std::set<std::string> used;
-    for (const DiscFile* f : all) {
-        if (log && log->cancel) return;
-        for (auto& tp : places_of(*f)) {
-            auto w = want.find(tp.c.hash);
-            if (w == want.end()) continue;
-            const unsigned tpm = tp.c.tpage & 0x19F;
-            std::string ln = strfmt("%03x %d %d %d %d %d %d %016llx ", tpm, clut_x(tp.c.clut), clut_y(tp.c.clut), tp.c.u0, tp.c.v0,
-                                    tp.c.u1, tp.c.v1, (unsigned long long)tp.key);
-            if (!seen.insert(ln).second) continue;
-            out += ln + w->second + "\n";
-            used.insert(w->second);
-            lines++;
-        }
-        places.erase(f->name);   // память: вырезки с пикселями больше не нужны
-    }
-    fs::create_directories(root, ec);
-    if (!write_text(idx, out)) { rep.lines.push_back("textures: cannot write " + path_u8(idx)); rep.errors++; return; }
-    rep.lines.push_back(strfmt("textures: %d changed pictures, %d places in the game (%d pictures unchanged)", (int)used.size(), lines, same));
-    rep.built++;
 }
 
 // ---------------------------------------------------------------- меши из glTF → mods\<папка>\index.txt
@@ -1522,6 +1633,14 @@ void convert_all(Disc& d, const fs::path& mods, ConvertReport& rep, ExportLog* l
             todo[f] = {f, e.path()};
         }
     }
+    // 08.11.2026 (review 4.4): mods\other\codes.json goes into every stage file that holds a code; a stage file built before is
+    // built again (or dropped when the codes went back to the game's)
+    for (int n = 1; n <= 9; n++) {
+        const DiscFile* f = d.find(strfmt("ST%d.BIN", n));
+        if (!f || f->cat != "other" || todo.count(f)) continue;
+        const fs::path out = mods / "other" / u8path(f->name);
+        if (fs::exists(mods / "other" / "codes.json", ec) || fs::exists(built_marker(out), ec)) todo[f] = {f, mods / "other" / u8path(strfmt("ST%d", n))};
+    }
     for (auto& kv : cat.jobs)
         if (!todo.count(kv.first)) todo[kv.first] = {kv.first, fs::path()};
     if (log) { log->total = (int)todo.size() + 2; log->done = 0; }
@@ -1533,11 +1652,14 @@ void convert_all(Disc& d, const fs::path& mods, ConvertReport& rep, ExportLog* l
         const fs::path out = mods / u8path(t.f->cat) / u8path(t.f->name);
         auto jt = cat.jobs.find(t.f);
         const std::vector<MotionJob>* jobs = jt == cat.jobs.end() ? nullptr : &jt->second;
+        const int e0 = rep.errors;   // (S64) a file not built: its lines go to rep.failed (the report shows them first)
+        const size_t l0 = rep.lines.size();
         if (t.f->cat == "screens") convert_screen(d, *t.f, t.dir, out, rep);
         else if (t.f->cat == "rooms") convert_room(d, *t.f, t.dir, out, rep, jobs, &pctx);
         else if (t.f->cat == "other") convert_other(d, *t.f, t.dir, out, rep);
         else if (t.f->cat == "items") convert_items(d, *t.f, t.dir, out, rep);
         else convert_motions_file(d, *t.f, out, rep, jobs);
+        if (rep.errors > e0 && rep.lines.size() > l0) rep.failed.push_back({l0, rep.lines.size()});
         if (log) log->done++;
     }
     // наш прежний вывод файлов, у которых правок больше нет (движения убрали из glTF) — убрать
@@ -1560,17 +1682,67 @@ void convert_all(Disc& d, const fs::path& mods, ConvertReport& rep, ExportLog* l
     // ---- списки для игры
     for (const char* c : {"characters", "weapons", "items", "doors", "rooms"}) write_mesh_index(mods, c, cat.index[c], rep);
     convert_textures(d, *lib, mods, rep, log);
+    convert_ui_textures(d, mods, rep, log);   // 21.11.2026: the section Interface's pictures, after the list above (iface_map.cpp)
     if (log) log->done++;
-    {   // экраны PNG крупнее 320x240 — список для игры
-        const fs::path si = mods / "screens" / "index.txt";
-        if (!rep.screen_index.empty()) {
-            std::string t = "# Dino Crisis ME Studio: screens from PNG (width height key picture)\n";
-            for (auto& l : rep.screen_index) t += l + "\n";
-            if (!write_text(si, t)) { rep.errors++; rep.lines.push_back("screens: cannot write " + path_u8(si)); }
-        } else if (fs::exists(si, ec)) fs::remove(si, ec);
-    }
+    write_screen_index(mods, rep);   // экраны PNG крупнее 320x240 - список для игры (convert_tex.cpp)
     if (log) log->done++;
     if (rep.built == 0 && rep.errors == 0) rep.lines.push_back("nothing to convert");
+}
+
+// 08.11.2026 (review item 24): the animations of a mods root for the merge of packages (pack_merge.cpp) - convert_catalog
+// writes nothing itself (Convert all writes its index lines after it)
+MotionJobs catalog_motion_jobs(Disc& d, const Library& lib, const fs::path& root, ConvertReport& rep) {
+    CatalogOut cat;
+    convert_catalog(d, lib, root, cat, rep, nullptr);
+    return std::move(cat.jobs);
+}
+
+bool built_from_disc(const fs::path& out) {
+    std::error_code ec;
+    if (!fs::is_regular_file(out, ec)) return false;
+    json mk;
+    std::string e;
+    const fs::path m = built_marker(out);
+    if (!fs::exists(m, ec) || !load_json(m, mk, e) || mk.value("base", "") != "disc") return false;
+    Bytes cur;
+    if (!read_file(out, cur)) return false;
+    return mk.value("output_sha1", "") == sha1_hex(cur.data(), cur.size());
+}
+
+// 05.12.2026 (S104, review): see convert.h
+static bool copy_at(const Bytes& b, uint32_t base, uint32_t o, const PieceCopyPut& pc) {
+    const uint64_t len = 12ull + pc.nt * 40ull + pc.nq * 52ull;
+    if ((uint64_t)o + len > b.size()) return false;
+    const uint32_t a = base + o;
+    return le32(&b[o]) == a + 12 && le32(&b[o + 4]) == a + 12 + pc.nt * 40u && le16(&b[o + 8]) == pc.nt && le16(&b[o + 10]) == pc.nq &&
+           bake_sig(b, o + 12, pc.nt, o + 12 + pc.nt * 40u, pc.nq) == pc.sig;
+}
+
+int copies_in_block(const Bytes& blk, uint32_t base, std::map<std::string, PieceCopyPut>& put) {
+    std::set<uint32_t> taken;
+    std::vector<PieceCopyPut*> rest;
+    for (auto& kv : put) {
+        PieceCopyPut& pc = kv.second;
+        pc.unbuilt = false;
+        if (pc.in_room && pc.addr >= base && copy_at(blk, base, pc.addr - base, pc)) taken.insert(pc.addr);
+        else rest.push_back(&pc);
+    }
+    int moved = 0;
+    for (PieceCopyPut* pc : rest) {
+        uint32_t at = 0;
+        for (uint32_t o = 0; (size_t)o + 12 <= blk.size() && !at; o += 4)
+            if (le32(&blk[o]) == base + o + 12 && !taken.count(base + o) && copy_at(blk, base, o, *pc)) at = base + o;
+        if (at) {
+            pc->addr = at;
+            pc->in_room = true;
+            taken.insert(at);
+            moved++;
+        } else if (pc->in_room) {
+            pc->in_room = false;
+            pc->unbuilt = true;
+        }
+    }
+    return moved;
 }
 
 }  // namespace dc

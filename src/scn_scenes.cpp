@@ -15,17 +15,41 @@ const char* scn_scene_name(int kind) {
     return kind == SCENE_LEAP_IN ? "Raptor leaps in (window scene)" : "Raptor comes in (door scene)";
 }
 
-bool scn_scene_defaults(const std::vector<ScriptAtom>& atoms, int kind, ScnScene& s, std::string& err) {
+// 10.12.2026 (S121): the bits of flag bank 3 the room's lines use (scn_scenes.h); a line too short for its field is skipped
+std::set<int> room_signals_used(const std::vector<ScriptAtom>& atoms) {
+    std::set<int> used;
+    for (const ScriptAtom& a : atoms) {
+        if (a.kind != ScriptAtom::OP || a.b.size() < 4) continue;
+        const uint8_t op = a.b[0];
+        if ((op == 0x25 || op == 0x26 || op == 0x14 || op == 0x18) && a.b[1] == 3) used.insert(a.b[2]);
+        else if (op == 0x3A) used.insert(a.b[3]);   // a move's done flag (+3)
+        else if (op == 0x5A) used.insert(a.b[2]);   // a route's done flag (+2)
+        else if (op == 0x28 && (a.b[2] == 2 || a.b[2] == 11) && a.b.size() >= 30 && a.b[28] == 3) used.insert(a.b[29]);
+        else if (op == 0x28 && a.b[2] == 7 && a.b.size() >= 46 && a.b[44] == 3) used.insert(a.b[45]);
+    }
+    return used;
+}
+
+// a lasting signal of the room none of its lines uses, 63 .. 32 (scn_scenes.h); -1 none
+int room_signal_free(const std::vector<ScriptAtom>& atoms) {
+    const std::set<int> used = room_signals_used(atoms);
+    for (int k = 63; k >= 32; k--)
+        if (!used.count(k)) return k;
+    return -1;
+}
+
+bool scn_scene_defaults(const std::vector<ScriptAtom>& atoms, int kind, ScnScene& s, std::string& err, const float* near) {
     s = ScnScene();
     s.kind = kind;
     // a raptor of this room to copy: its model, motions and looks (0x20 also gives hp and ai)
     int src_rank = -1;
-    std::set<int> slots, sig;
+    std::set<int> slots;
     std::map<int, int> floors;
     long cx = 0, cz = 0, nq = 0;
     float bx0 = 1e9f, bx1 = -1e9f, bz0 = 1e9f, bz1 = -1e9f;   // the zones' box: the scene camera stays inside it
     bool door = false;
-    int dx = 0, dz = 0;
+    int dx = 0, dz = 0, dfl = 0;
+    float dbest = 0;
     for (const ScriptAtom& a : atoms) {
         if (a.kind != ScriptAtom::OP || a.b.size() < 4) continue;
         const uint8_t op = a.b[0];
@@ -42,12 +66,7 @@ bool scn_scene_defaults(const std::vector<ScriptAtom>& atoms, int kind, ScnScene
                 s.ai = op == 0x20 ? (uint8_t)(a.b[5] & 0x7F) : 1;   // not "scene only" (0x80)
             }
         }
-        // bits of bank 3 the room already uses
-        if ((op == 0x25 || op == 0x26 || op == 0x14 || op == 0x18) && a.b[1] == 3) sig.insert(a.b[2]);
-        if (op == 0x3A) sig.insert(a.b[3]);
-        if (op == 0x5A) sig.insert(a.b[2]);
         if (op == 0x28 && a.b.size() >= 24) {
-            if (a.b[2] == 2 && a.b.size() >= 30 && a.b[28] == 3) sig.insert(a.b[29]);
             floors[a.b[22]]++;
             long qx = 0, qz = 0;
             for (int k = 0; k < 4; k++) {
@@ -56,21 +75,26 @@ bool scn_scene_defaults(const std::vector<ScriptAtom>& atoms, int kind, ScnScene
                 bx0 = std::min(bx0, x); bx1 = std::max(bx1, x); bz0 = std::min(bz0, z); bz1 = std::max(bz1, z);
             }
             cx += qx; cz += qz; nq += 4;
-            if (a.b[2] == 0 && !door) { door = true; dx = (int)(qx / 4); dz = (int)(qz / 4); }
+            if (a.b[2] == 0) {
+                const float ex = near ? qx / 4.0f - near[0] : 0, ez = near ? qz / 4.0f - near[2] : 0;
+                if (!door || ex * ex + ez * ez < dbest) { door = true; dx = (int)(qx / 4); dz = (int)(qz / 4); dfl = a.b[22]; dbest = ex * ex + ez * ez; }
+            }
         }
     }
     if (src_rank < 0) { s.variant = 4; s.ai = 1; }   // no raptor here: the caller brings one of another room
     if (s.variant > 8) s.variant = 4;   // a scene raptor's 9 / 10 are past the attack table: a normal fighter
     for (int k = 9; k >= 0 && s.slot < 0; k--) if (!slots.count(k)) s.slot = k;
     if (s.slot < 0) { err = "No free actor slot (a room has 10)"; return false; }
-    for (int k = 63; k >= 32 && s.signal < 0; k--) if (!sig.count(k)) s.signal = k;
+    s.signal = room_signal_free(atoms);   // (S121) the bits of bank 3 the room uses: room_signals_used
     if (s.signal < 0) { err = "No free room signal (flag bank 3)"; return false; }
     // places: the room's first door (or the middle of its zones), facing into the room
     const float mx = nq ? (float)cx / nq : 0.0f, mz = nq ? (float)cz / nq : 0.0f;
     int fl = 0, best = -1;
     for (auto& kv : floors) if (kv.second > best) { best = kv.second; fl = kv.first; }
-    const float y = -425.0f * fl;
+    float y = -425.0f * fl;
     float px = door ? (float)dx : mx + 2000.0f, pz = door ? (float)dz : mz;
+    if (near && (kind == SCENE_LEAP_IN || !door)) { px = near[0]; y = near[1]; pz = near[2]; }
+    else if (near) y = -425.0f * dfl;   // the door's own floor
     float ix = mx - px, iz = mz - pz, il = sqrtf(ix * ix + iz * iz);
     if (il < 1) { ix = -1; iz = 0; il = 1; }
     ix /= il; iz /= il;                                    // into the room
@@ -472,6 +496,142 @@ bool scn_scene_add(Scenario& s, std::vector<ScriptAtom>& at, int region, const s
     list->insert(list->begin() + std::min(pos, (int)list->size()), sn);
     s.regions.push_back(std::move(g));
     return true;
+}
+
+// ---------------------------------------------------------------- ready blocks
+// 02.11.2026 (STUDIO_REVIEW_1101 4.2.17): every block is a byte pattern of the game's own scripts (USA rooms, script offsets):
+// - Wait: 02 00 <frames u16> (ST609 @0C84 "02 00 1E 00").
+// - Set / clear flag: 25 <bank> <bit> 01 / 00 (ST100 @04CC "25 01 02 01", @0560 "25 01 02 00").
+// - Message: 21 00 FF FF <text> + 12 00 00 00 - the window with the game paused, the event goes on when it is closed (ST100
+//   @04E4..@04EC); not paused: 21 00 00 00 <text> + 12 00 00 00 - the scene runs on while the line is shown (ST102 @04F8..@0500).
+// - Give / take an item: 25 0B <bit> 01 / 00 - flag bank 11 holds the key items the program's item table marks so (a = 1, the
+//   bit in b; ST304 @0EA0 "25 0B 44 01" the Screwdriver; ST10B @0C34 gives 0x34, @0D80 takes it back; ST600 @1244 takes 0x5A).
+//   No script of the game gives healing, ammo, a weapon, a plug or a DDK disc (counted, a = 0: only item zones and boxes give
+//   them), so the block offers the items held as a flag only.
+// - Camera shot: 30 09 <camera> 00 (the camera of that place in the room's list, its subroutine run; ST604 @07AC, ST610
+//   @0EF8, ST904 @062C) + a wait + 30 00 00 00 (the room cameras again; ST610 @0F3C after its @0EF8). The player waits meanwhile:
+//   25 01 02 01 + 25 01 01 01 before (input off, enemies stand by; ST100 @04CC..@04D0), 25 01 02 00 + 25 01 01 00 after (ST304
+//   @0E94..@0E98). Mode 0 and 9 run the camera's subroutine in task slot 9 - the Add menu keeps the block out of camera events.
+// - With chance N %: 22 01 00 00 + 27 00 00 00 + 2B 04 00 00 64 00 00 00 (a random number mod 100; ST50A @1C58..@1C60) +
+//   29 00 00 00 <N> 00 00 00 + 0E 03 (past the block when it is N or more; ST109 @09F8..@0A00): the block runs N times in 100.
+//   Global 0 is random again every frame (the task runner), so nothing else reads it in between.
+// - Room music (02.11.2026, 4.2 rest, 17f): 6A 00 <room u16> <music u16> 00 00 - the music the room plays from the next time
+//   the player comes in (ST103 @06EC "6A 00 03 01 70 81 00 00" its own room, ST105 @0050 "6A 00 06 01 90 01 00 00" room ST106).
+//   The handler (func_8005AD34) only writes the value into the room's record; the room loader reads it (func_8005E114) and
+//   loads the music (func_8005E034): group = bits 4-11, variant = bits 0-3, the file - the program's table at 0x8009E1DC (a list
+//   of file numbers per group: variant k from another group, k | 8 within the same group, k = 0 there loads nothing), 0x0FFF -
+//   nothing loaded. 0x8000: started on channel 0 as the player comes in (func_8005DE28, a fade in); without it a Music line of
+//   the room's script starts it. 0x4000, 0x2000 and 0x1000 the block does not write.
+const char* scn_block_name(int kind) {
+    static const char* n[BLK_COUNT] = {"Wait", "Set flag", "Clear flag", "Message", "Give item", "Take item", "Camera shot", "With chance N %", "Room music"};
+    return kind >= 0 && kind < BLK_COUNT ? n[kind] : "";
+}
+
+bool scn_block_build(std::vector<ScriptAtom>& at, const ScnBlock& b, std::vector<ScnNode>& out, std::string& err) {
+    out.clear();
+    auto atom = [&](std::initializer_list<uint8_t> bytes) {
+        ScriptAtom a;
+        a.kind = ScriptAtom::OP;
+        a.b.assign(bytes);
+        a.nid = script_next_nid(at);
+        at.push_back(std::move(a));
+        return (int)at.size() - 1;
+    };
+    auto line = [&](std::initializer_list<uint8_t> bytes) {
+        ScnNode n;
+        n.atom = atom(bytes);
+        out.push_back(n);
+        return n.atom;
+    };
+    const int fr = std::clamp(b.frames, 1, 65535);
+    auto wait = [&]() { line({0x02, 0, (uint8_t)(fr & 0xFF), (uint8_t)(fr >> 8)}); };
+    switch (b.kind) {
+    case BLK_WAIT: wait(); break;
+    case BLK_FLAG_SET:
+    case BLK_FLAG_CLEAR: {
+        const int bank = b.flag / 1000, bit = b.flag % 1000;
+        if (b.flag < 0 || bank > 12 || bit > 255) { err = "No such flag"; return false; }
+        line({0x25, (uint8_t)bank, (uint8_t)bit, (uint8_t)(b.kind == BLK_FLAG_SET ? 1 : 0)});
+        break;
+    }
+    case BLK_MESSAGE: {
+        if (b.text.tnew < 0 && b.text.target == 0) { err = "No text picked"; return false; }
+        const uint8_t lock = b.pause ? 0xFF : 0;
+        const int t = line({0x21, 0, lock, lock, 0, 0, 0, 0});
+        ScriptSym sy = b.text;
+        sy.at = 4;
+        sy.type = 2;
+        at[t].syms.push_back(sy);
+        line({0x12, 0, 0, 0});
+        break;
+    }
+    case BLK_ITEM_GIVE:
+    case BLK_ITEM_TAKE:
+        if (b.item < 1 || b.item > 255) { err = "No item picked"; return false; }
+        line({0x25, 0x0B, (uint8_t)b.item, (uint8_t)(b.kind == BLK_ITEM_GIVE ? 1 : 0)});
+        break;
+    case BLK_CAMERA:
+        if (b.camera < 0 || b.camera > 255) { err = "No such camera"; return false; }
+        if (b.hands_off) { line({0x25, 1, 2, 1}); line({0x25, 1, 1, 1}); }
+        line({0x30, 9, (uint8_t)b.camera, 0});
+        wait();
+        line({0x30, 0, (uint8_t)(b.glide ? 1 : 0), 0});
+        if (b.hands_off) { line({0x25, 1, 2, 0}); line({0x25, 1, 1, 0}); }
+        break;
+    case BLK_CHANCE: {
+        const int pc = std::clamp(b.chance, 1, 99);
+        line({0x22, 1, 0, 0});
+        line({0x27, 0, 0, 0});
+        line({0x2B, 4, 0, 0, 100, 0, 0, 0});
+        ScnNode n;
+        n.k = ScnNode::IF;
+        n.cond.push_back(atom({0x29, 0, 0, 0, (uint8_t)pc, 0, 0, 0}));
+        n.atom = atom({0x0E, 3, 0, 0});
+        ScriptSym sy;
+        sy.at = 2;
+        sy.type = 0;
+        at[n.atom].syms.push_back(sy);   // pointed at what follows the block when the tree is flattened
+        out.push_back(n);
+        break;
+    }
+    case BLK_MUSIC: {
+        if (b.room < 0 || b.room > 0xFFFF) { err = "No room picked"; return false; }
+        const int v = (b.music & 0x0FFF) == 0x0FFF ? 0x0FFF : (b.music & 0x0FFF) | (b.on_entry ? 0x8000 : 0);   // none: 0FFF as the game has it
+        line({0x6A, 0, (uint8_t)(b.room & 0xFF), (uint8_t)(b.room >> 8), (uint8_t)(v & 0xFF), (uint8_t)(v >> 8), 0, 0});
+        break;
+    }
+    default: err = "No such block"; return false;
+    }
+    return true;
+}
+
+int scn_chance_at(const std::vector<ScriptAtom>& at, const std::vector<ScnNode>& ns, int i) {
+    if (i < 3 || i >= (int)ns.size()) return -1;
+    const ScnNode& n = ns[i];
+    if (n.k != ScnNode::IF || n.cond.size() != 1 || n.atom2 >= 0 || at[n.atom].b.size() < 4 || at[n.atom].b[1] != 3) return -1;
+    auto is = [&](const ScnNode& x, std::initializer_list<uint8_t> bytes) {
+        if (x.k != ScnNode::CMD || x.atom < 0 || at[x.atom].kind != ScriptAtom::OP) return false;
+        const Bytes& b = at[x.atom].b;
+        return b.size() == bytes.size() && std::equal(bytes.begin(), bytes.end(), b.begin());
+    };
+    const Bytes& c = at[n.cond[0]].b;
+    if (c.size() != 8 || c[0] != 0x29 || c[1] || c[2] || c[3] || c[4] < 1 || c[4] > 99 || c[5] || c[6] || c[7]) return -1;
+    if (!is(ns[i - 3], {0x22, 1, 0, 0}) || !is(ns[i - 2], {0x27, 0, 0, 0}) || !is(ns[i - 1], {0x2B, 4, 0, 0, 100, 0, 0, 0})) return -1;
+    return c[4];
+}
+
+std::vector<int> scn_chance_lines(const std::vector<ScriptAtom>& at, const std::vector<ScnNode>& ns, int i, std::pair<int, int> before) {
+    std::vector<int> v;
+    if (scn_chance_at(at, ns, i) < 0) return v;
+    v = {i - 3, i - 2, i - 1};
+    // the builder's line after the If: 22 <category> <number> 00 with the object picked before the block (none when that is
+    // global 0 - the block's own pick)
+    if (i + 1 < (int)ns.size() && before != std::make_pair(1, 0)) {
+        const ScnNode& x = ns[i + 1];
+        const Bytes* b = x.k == ScnNode::CMD && x.atom >= 0 && at[x.atom].kind == ScriptAtom::OP ? &at[x.atom].b : nullptr;
+        if (b && b->size() == 4 && (*b)[0] == 0x22 && (*b)[1] == before.first && (*b)[2] == before.second && (*b)[3] == 0) v.push_back(i + 1);
+    }
+    return v;
 }
 
 }  // namespace dc

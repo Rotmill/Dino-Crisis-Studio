@@ -189,13 +189,19 @@ static void dos_time(const fs::path& p, uint16_t& t, uint16_t& d) {
 static void add16(Bytes& b, uint16_t v) { b.push_back((uint8_t)v); b.push_back((uint8_t)(v >> 8)); }
 static void add32(Bytes& b, uint32_t v) { for (int i = 0; i < 4; i++) b.push_back((uint8_t)(v >> (8 * i))); }
 
-bool zip_write_dir(const fs::path& dir, const fs::path& zip, const std::string& prefix, std::string& err, int* nfiles) {
+bool zip_write_dir(const fs::path& dir, const fs::path& zip, const std::string& prefix, std::string& err, int* nfiles,
+                   const std::set<std::string>* skip) {
     std::error_code ec;
     std::vector<std::pair<std::string, fs::path>> files;   // name in the zip, the file
     for (auto it = fs::recursive_directory_iterator(dir, ec); !ec && it != fs::recursive_directory_iterator(); it.increment(ec)) {
         if (!it->is_regular_file(ec)) continue;
-        std::string rel = path_u8(fs::relative(it->path(), dir, ec));
+        std::string rel = path_u8(it->path().lexically_relative(dir));   // as the mod check names them (modcheck.cpp)
         std::replace(rel.begin(), rel.end(), '\\', '/');
+        if (skip && !skip->empty()) {
+            bool out = skip->count(rel) != 0;
+            for (size_t s = rel.find('/'); !out && s != std::string::npos; s = rel.find('/', s + 1)) out = skip->count(rel.substr(0, s + 1)) != 0;
+            if (out) continue;
+        }
         files.push_back({prefix.empty() ? rel : prefix + "/" + rel, it->path()});
     }
     if (ec) { err = "cannot read " + path_u8(dir) + ": " + ec.message(); return false; }

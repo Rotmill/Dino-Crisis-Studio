@@ -1,6 +1,8 @@
 #include "script_edit.h"
 
 #include <algorithm>
+#include <cctype>
+#include <cstdlib>
 #include <cstring>
 #include <map>
 #include <set>
@@ -327,8 +329,8 @@ int script_next_nid(const std::vector<ScriptAtom>& atoms) {
     return m + 1;
 }
 
-std::string script_text_quote(const std::vector<ScriptAtom>& atoms, const ScriptSym& sy, size_t max_len) {
-    std::vector<uint16_t> codes;
+// the code words of a text up to its end mark 0xA000, across atoms; false - no such text or no end
+static bool text_codes(const std::vector<ScriptAtom>& atoms, const ScriptSym& sy, std::vector<uint16_t>& codes) {
     auto take = [&](const ScriptAtom& a, size_t from) {
         for (size_t k = from; k + 2 <= a.b.size(); k += 2) {
             const uint16_t w = le16(&a.b[k]);
@@ -345,7 +347,7 @@ std::string script_text_quote(const std::vector<ScriptAtom>& atoms, const Script
                          : a.old >= 0 && sy.target >= (uint32_t)a.old && sy.target < (uint32_t)a.old + a.old_len)
             i = k;
     }
-    if (i < 0) return "(text)";
+    if (i < 0) return false;
     const size_t from = sy.tnew >= 0 ? 0 : sy.target - (uint32_t)atoms[i].old;
     bool ended = take(atoms[i], from);
     // a text of the game that starts in data goes on in the atoms right after it (in the game's order)
@@ -354,8 +356,45 @@ std::string script_text_quote(const std::vector<ScriptAtom>& atoms, const Script
         if ((a.kind != ScriptAtom::DATA && a.kind != ScriptAtom::STRING) || a.old != atoms[k - 1].old + (int64_t)atoms[k - 1].old_len) break;
         ended = take(a, 0);
     }
-    if (!ended) return "(text)";
+    return ended;
+}
+
+int script_text_answers(const std::vector<ScriptAtom>& atoms, const ScriptSym& sy) {
+    std::vector<uint16_t> codes;
+    if (!text_codes(atoms, sy, codes)) return 0;
+    for (uint16_t w : codes)
+        if ((w & 0xFF00) == 0x0800 && (w & 0xFF) <= 3) return (w & 0xFF) + 2;
+    return 0;
+}
+
+// 10.12.2026 (S120): script_edit.h - a code wait W reads the next code W + 1 ticks later (the update counts +25 down and reads
+// when it passes 0), a wait 0 goes on in the same tick; the window closes in the tick the end is read, its waiter goes on the next
+int script_text_ticks(const std::vector<ScriptAtom>& atoms, const ScriptSym& sy) {
+    std::vector<uint16_t> codes;
+    if (!text_codes(atoms, sy, codes)) return -1;
+    int at = 1, speed = 0;   // at: the tick (from the TEXT's) the next code is read
+    for (uint16_t w : codes) {
+        if ((w & 0x8000) && (w & 0x2800)) return at + 1;   // the end (0xA000; func_8001E558: a code of 0x8000 with 0x2800)
+        if (w & 0x8000) {   // a letter 0x8000 | glyph * 2 (a space - glyph 0), a new line 0xC000
+            if ((w & 0xFF) && speed) at += speed + 1;
+            continue;
+        }
+        if (w & 0x2000) continue;   // a colour
+        if (w & 0x1000) {           // the typing speed NN, and a wait of NN now
+            speed = w & 0xFF;
+            if (speed) at += speed + 1;
+            continue;
+        }
+        return -1;   // a page or a question: the player
+    }
+    return -1;
+}
+
+std::string script_text_quote(const std::vector<ScriptAtom>& atoms, const ScriptSym& sy, size_t max_len, bool signs) {
+    std::vector<uint16_t> codes;
+    if (!text_codes(atoms, sy, codes)) return "(text)";
     std::string s = decode_text(codes.data(), codes.size()), t;
+    if (signs) s = font_signs(s);   // 02.11.2026 (b2b_wording): "{#86}" - "α"
     for (size_t k = 0; k < s.size(); k++) {
         if (s[k] == '{') {   // control codes and glyphs by number: left out of a quote
             const size_t e = s.find('}', k);
@@ -370,7 +409,11 @@ std::string script_text_quote(const std::vector<ScriptAtom>& atoms, const Script
         t += ch;
     }
     while (!t.empty() && t.back() == ' ') t.pop_back();
-    if (t.size() > max_len) t = t.substr(0, max_len) + "...";
+    if (t.size() > max_len) {
+        size_t cut = max_len;   // 02.11.2026 (b2b_wording): not inside a sign of several bytes (UTF-8)
+        while (cut > 0 && ((unsigned char)t[cut] & 0xC0) == 0x80) cut--;
+        t = t.substr(0, cut) + "...";
+    }
     return "\"" + t + "\"";
 }
 
@@ -412,7 +455,8 @@ static std::string string_atom_text(const ScriptAtom& a) {
 
 std::string script_atoms_text(const ScriptImage& orig, const std::vector<ScriptAtom>& atoms, const std::string& room) {
     std::ostringstream o;
-    o << "; Dino Crisis ME Studio: script of room " << room << "\n"
+    o << "; format: dc-script-text-" << kScriptTextFormat << "\n"   // 01.11.2026: script_text_format
+      << "; Dino Crisis ME Studio: script of room " << room << "\n"
       << "; One line = one command in hex. @XXXX at the start = where it is in the game: keep it (jumps are fixed by it).\n"
       << "; A new command = a line without @. Delete a line = remove the command. ->@XXXX = jump to that place,\n"
       << "; $@XXXX = reference to a text or table at that place. Texts are edited in Texts. ';' starts a comment.\n\n";
@@ -504,13 +548,28 @@ static bool parse_hex_line(const std::string& s, size_t from, Bytes& b, std::vec
     return true;
 }
 
+int script_text_format(const std::string& text) {
+    std::istringstream in(text.compare(0, 3, "\xEF\xBB\xBF") == 0 ? text.substr(3) : text);
+    std::string line;
+    static const std::string kTag = "format: dc-script-text-";
+    while (std::getline(in, line)) {
+        while (!line.empty() && (line.back() == '\r' || line.back() == ' ' || line.back() == '\t')) line.pop_back();
+        const size_t p = line.find_first_not_of(" \t");
+        if (p == std::string::npos) continue;
+        if (line[p] != ';') return 0;                    // the commands begin: no format line
+        const size_t t = line.find_first_not_of(" \t", p + 1);
+        if (t != std::string::npos && line.compare(t, kTag.size(), kTag) == 0) return atoi(line.c_str() + t + kTag.size());
+    }
+    return 0;
+}
+
 bool script_from_text(const ScriptImage& orig, const std::string& text, std::vector<ScriptAtom>& out, std::string& err) {
     out.clear();
     for (const ScriptAtom& a : orig.atoms)
         if (a.kind == ScriptAtom::DIR) out.push_back(a);
     if (out.empty()) { err = "the script has no directory"; return false; }
     const size_t ndir0 = out[0].b.size() / 4;
-    std::istringstream in(text);
+    std::istringstream in(text.compare(0, 3, "\xEF\xBB\xBF") == 0 ? text.substr(3) : text);   // 01.11.2026: a byte order mark (Notepad)
     std::string line;
     int ln = 0;
     std::vector<char> used(orig.atoms.size(), 0);
@@ -615,10 +674,18 @@ bool script_from_text(const ScriptImage& orig, const std::string& text, std::vec
             continue;
         }
         if (line.rfind("from ", 0) == 0) {   // 14.10.2026: whose fighter's motions the enemy of the line above takes
-            if (out.empty() || out.back().kind != ScriptAtom::OP || out.back().b.empty() || out.back().b[0] != 0x20)
-                return fail("from: only right after an enemy line (20)");
+            // 08.11.2026 (STUDIO_REVIEW_1101 item 25): after a CREATE (23) - the room and the mesh group of a piece of another room
+            const uint8_t op = !out.empty() && out.back().kind == ScriptAtom::OP && !out.back().b.empty() ? out.back().b[0] : 0;
+            if (op != 0x20 && op != 0x23) return fail("from: only right after an enemy line (20) or a piece line (23)");
             char room[16] = {};
             unsigned mo = 0, mt = 0;
+            if (op == 0x23) {   // 11.11.2026 (S38d): and the polygons of a piece of picked ones - its one name (PieceFrom)
+                PieceFrom pf;
+                std::string why;
+                if (!piece_from_parse(line.substr(5), pf, &why)) return fail(why);
+                out.back().from = piece_from_text(pf);
+                continue;
+            }
             if (sscanf(line.c_str() + 5, "%15s %x %x", room, &mo, &mt) != 3) return fail("from: ROOM MODEL MOTIONS");
             out.back().from = strfmt("%s %08X %08X", room, mo, mt);
             continue;
@@ -676,6 +743,73 @@ bool script_from_text(const ScriptImage& orig, const std::string& text, std::vec
         d.syms.push_back(s);
     }
     return true;
+}
+
+// ---------------------------------------------------------------- 11.11.2026 (S38d): the "from" of a piece of picked polygons
+bool piece_from_parse(const std::string& text, PieceFrom& f, std::string* err) {
+    f = PieceFrom();
+    auto fail = [&](const std::string& e) {
+        if (err) *err = e;
+        return false;
+    };
+    std::istringstream in(text.substr(0, text.find(';')));
+    std::string tok;
+    if (!(in >> tok)) return fail("from: ROOM GROUP");
+    f.room = upper(tok);
+    while (in >> tok) {
+        const char c0 = (char)tolower((unsigned char)tok[0]);
+        if ((c0 == 't' || c0 == 'q') && tok.size() > 1 && isdigit((unsigned char)tok[1])) {
+            if (f.groups.empty()) return fail("from: a group before its polygons");
+            char* e = nullptr;
+            const long a = strtol(tok.c_str() + 1, &e, 10);
+            long b = a;
+            if (*e == '-') b = strtol(e + 1, &e, 10);
+            if (*e || b < a || b > 65535) return fail("from: what is " + tok);
+            for (long i = a; i <= b; i++) f.groups.back().second.push_back({c0, (int)i});
+            f.polys = true;
+            continue;
+        }
+        const bool ox = tok.size() > 2 && tok[0] == '0' && (tok[1] == 'x' || tok[1] == 'X');
+        char* e = nullptr;
+        const unsigned long g = strtoul(tok.c_str(), &e, 16);
+        if (*e || tok.size() > (ox ? 10u : 8u) || !isxdigit((unsigned char)tok[ox ? 2 : 0])) return fail("from: what is " + tok);
+        f.groups.push_back({(uint32_t)g, {}});
+    }
+    if (f.groups.empty()) return fail("from: ROOM GROUP");
+    if (f.polys || f.groups.size() > 1)
+        for (const auto& g : f.groups)
+            if (g.second.empty()) return fail(strfmt("from: the polygons of group %08X (T0 Q3-5)", g.first));
+    auto by_poly = [](const std::pair<char, int>& a, const std::pair<char, int>& b) {
+        return a.first != b.first ? a.first == 't' : a.second < b.second;
+    };
+    for (auto& g : f.groups) {   // in order, once
+        std::sort(g.second.begin(), g.second.end(), by_poly);
+        g.second.erase(std::unique(g.second.begin(), g.second.end()), g.second.end());
+    }
+    std::sort(f.groups.begin(), f.groups.end(), [](const auto& a, const auto& b) { return (a.first & 0x1FFFFFu) < (b.first & 0x1FFFFFu); });
+    for (size_t i = 1; i < f.groups.size(); i++)
+        if ((f.groups[i].first & 0x1FFFFFu) == (f.groups[i - 1].first & 0x1FFFFFu)) return fail(strfmt("from: the group %08X twice", f.groups[i].first));
+    return true;
+}
+
+std::string piece_from_text(const PieceFrom& f) {
+    std::string s = f.room;
+    for (const auto& g : f.groups) {
+        s += strfmt(" %08X", g.first);
+        for (size_t i = 0; i < g.second.size();) {
+            size_t j = i;
+            while (j + 1 < g.second.size() && g.second[j + 1].first == g.second[i].first && g.second[j + 1].second == g.second[j].second + 1) j++;
+            const char c = (char)toupper((unsigned char)g.second[i].first);
+            s += j == i ? strfmt(" %c%d", c, g.second[i].second) : strfmt(" %c%d-%d", c, g.second[i].second, g.second[j].second);
+            i = j + 1;
+        }
+    }
+    return s;
+}
+
+std::string piece_from_norm(const std::string& text) {
+    PieceFrom f;
+    return piece_from_parse(text, f) ? piece_from_text(f) : upper(text);
 }
 
 }  // namespace dc

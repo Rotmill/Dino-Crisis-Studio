@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 
 namespace dc {
 
@@ -208,6 +209,60 @@ bool read_mp4_info(const fs::path& path, int& w, int& h, double& seconds, int& f
     }
     release(rd);
     return w > 0;
+}
+
+bool read_mp4_audio(const fs::path& path, std::vector<int16_t>& pcm, int& channels, int& rate, std::string& err) {
+    pcm.clear();
+    channels = rate = 0;
+    MfScope scope;
+    if (!scope.mf) { err = "Media Foundation is not available"; return false; }
+    IMFSourceReader* rd = nullptr;
+    HRESULT hr = MFCreateSourceReaderFromURL(path.wstring().c_str(), nullptr, &rd);
+    if (FAILED(hr)) { err = hr_text("MFCreateSourceReaderFromURL", hr); return false; }
+    rd->SetStreamSelection((DWORD)MF_SOURCE_READER_ALL_STREAMS, FALSE);
+    if (FAILED(rd->SetStreamSelection((DWORD)MF_SOURCE_READER_FIRST_AUDIO_STREAM, TRUE))) { release(rd); err = "no sound track"; return false; }
+    IMFMediaType* t = nullptr;
+    hr = MFCreateMediaType(&t);
+    if (SUCCEEDED(hr)) {
+        t->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Audio);
+        t->SetGUID(MF_MT_SUBTYPE, MFAudioFormat_PCM);
+        t->SetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, 16);
+        hr = rd->SetCurrentMediaType((DWORD)MF_SOURCE_READER_FIRST_AUDIO_STREAM, nullptr, t);
+    }
+    release(t);
+    if (FAILED(hr)) { release(rd); err = hr_text("SetCurrentMediaType (PCM)", hr); return false; }
+    IMFMediaType* cur = nullptr;
+    UINT32 ch = 0, sr = 0;
+    if (SUCCEEDED(rd->GetCurrentMediaType((DWORD)MF_SOURCE_READER_FIRST_AUDIO_STREAM, &cur))) {
+        cur->GetUINT32(MF_MT_AUDIO_NUM_CHANNELS, &ch);
+        cur->GetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, &sr);
+    }
+    release(cur);
+    for (;;) {
+        DWORD flags = 0;
+        IMFSample* s = nullptr;
+        hr = rd->ReadSample((DWORD)MF_SOURCE_READER_FIRST_AUDIO_STREAM, 0, nullptr, &flags, nullptr, &s);
+        if (FAILED(hr) || (flags & MF_SOURCE_READERF_ENDOFSTREAM)) { release(s); break; }
+        if (!s) continue;
+        IMFMediaBuffer* b = nullptr;
+        if (SUCCEEDED(s->ConvertToContiguousBuffer(&b))) {
+            BYTE* p = nullptr;
+            DWORD n = 0;
+            if (SUCCEEDED(b->Lock(&p, nullptr, &n))) {
+                const size_t o = pcm.size();
+                pcm.resize(o + n / 2);
+                if (n >= 2) memcpy(&pcm[o], p, (size_t)(n / 2) * 2);
+                b->Unlock();
+            }
+            release(b);
+        }
+        release(s);
+    }
+    release(rd);
+    channels = (int)ch;
+    rate = (int)sr;
+    if (pcm.empty() || ch < 1 || sr < 1) { pcm.clear(); err = "no sound track"; return false; }
+    return true;
 }
 
 }  // namespace dc

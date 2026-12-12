@@ -89,4 +89,16 @@ std::vector<TexCrop> crops_for_mesh(const Vram& v, const std::vector<MTri>& tris
 std::vector<TexCrop> crops_for_model(const Vram& v, const Model& m);
 std::string material_key(uint16_t tpage, uint16_t clut);
 
+// 02.11.2026 (4.2 rest, F15): the sound of Regina's step on a material (the entry, its bank and sample); why - "" when it plays
+// a sample of the room's file. 08.11.2026 (S16, D6): here from ui_coll.cpp - the CLI's stepsounds and the materials' names use it
+struct StepSound {
+    int id = 0, slot = -1, prog = -1, tone = -1, bank = -1, sample = -1;
+    uint8_t e[4] = {0, 0, 0, 0};
+    std::string why;   // "" - it plays the bank's sample
+};
+StepSound step_sound(const FileContent& c, int m, int foot);
+// 08.11.2026 (S16, D6: "the material's number -> its name"): what the steps of material m sound like here, by the sample
+// each foot plays ("Metal grate"; feet unlike - "Metal grate / Hard floor"); "" - no known step sound
+std::string step_material_name(const FileContent& c, int m);
+
 }  // namespace dc

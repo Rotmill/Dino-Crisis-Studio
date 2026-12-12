@@ -2,6 +2,8 @@
 // mods. Deflate and inflate are the ones the studio already carries (stb_image_write / stb_image, public domain); no ZIP64
 // (a mod is far below 4 GB), file names in UTF-8 (flag 11).
 #pragma once
+#include <set>
+
 #include "core.h"
 
 namespace dc {
@@ -12,8 +14,10 @@ struct ZipEntry {
     uint16_t method = 0;   // 0 stored, 8 deflate
 };
 
-// files of dir (recursively) into zip, each under prefix/ (prefix: the package folder name, empty - none)
-bool zip_write_dir(const fs::path& dir, const fs::path& zip, const std::string& prefix, std::string& err, int* nfiles = nullptr);
+// files of dir (recursively) into zip, each under prefix/ (prefix: the package folder name, empty - none). 31.10.2026: skip -
+// paths from dir with '/' to leave out (a folder ends with '/'; the mod check: the game's own files, junk)
+bool zip_write_dir(const fs::path& dir, const fs::path& zip, const std::string& prefix, std::string& err, int* nfiles = nullptr,
+                   const std::set<std::string>* skip = nullptr);
 
 // the list of a zip (false - not a zip this reader takes)
 bool zip_list(const Bytes& z, std::vector<ZipEntry>& out, std::string& err);
