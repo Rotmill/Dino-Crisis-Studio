@@ -72,7 +72,7 @@ void App::mymod_tick() {
         mm_done_.reset();
         mm_check_out_.reset();
     }
-    const bool want = show_mymod_ || (!mm_probe_.empty() && mm_probe_step_ < 100);
+    const bool want = show_packs_ || (!mm_probe_.empty() && mm_probe_step_ < 100);
     if (!want || mm_job_ || job_ || !disc_.is_open() || set_.mods.empty() || !lib_.ready.load()) return;
     if (mm_ && mm_->root != work_root()) mm_want_ = true;   // another mod picked: at once
     const double t = ImGui::GetTime();
@@ -113,6 +113,16 @@ void App::mymod_after_job() {
 
 // ---------------------------------------------------------------- Show: the thing picked in the studio
 void App::mm_show(const MmRow& r) {
+    if (r.kind == MMK_UI) {   // 15.12.2026 (S140): the element on the Interface's page (Library)
+        room_tab_ = false;
+        pick_folder(iface_page_of(r.id));   // (S150) an icon: the icons' page
+        return;
+    }
+    if (r.kind == MMK_UI_COLORS) {   // (S187d) the page with the list of the colors
+        room_tab_ = false;
+        pick_folder(kPageIfaceMap);
+        return;
+    }
     if (!r.f) return;
     const DiscFile* f = r.f;
     auto in_room = [&](Kind k, int a) {
@@ -141,11 +151,12 @@ void App::mm_show(const MmRow& r) {
         if (L)
             for (size_t i = 0; i < L->c.meshes.size() && mi < 0; i++)
                 if (L->c.meshes[i].kind == "room") mi = (int)i;
-        if (mi >= 0) in_room(K_MESH, mi);
+        if (mi >= 0) in_room(K_PTEX, 10000 + mi);   // 15.12.2026 (S141): the room's model is its Textures' page (Room body went)
         else room_open(f);
         break;
     }
     case MMK_MODEL: in_library(Sel{f, r.b == 0 ? K_MODEL : K_MESH, r.a, -1}); break;
+    case MMK_FACE: faces_show(r.id, r.b); break;   // (S191) the contours of a face; (S192) their page
     case MMK_TEX: {   // its window in its part (a room: the body first, then the other meshes and the models)
         Loaded* L = load(f);
         Sel s = first_content(*f);
@@ -183,7 +194,7 @@ void App::mm_show(const MmRow& r) {
         if (L)
             for (size_t i = 0; i < L->c.images.size() && ii < 0; i++)
                 if (lower_s(L->c.images[i].name) == lower_s(r.id)) ii = (int)i;
-        in_library(ii >= 0 ? Sel{f, K_IMAGE, ii, -1} : first_content(*f));
+        texlib_show(f, ii >= 0 ? ii : 0);   // 15.12.2026 (S147): the items' and the screens' pictures are in All textures only
         break;
     }
     case MMK_SAMPLE: in_library(Sel{f, K_SAMPLE, r.a, r.b}); break;
@@ -203,7 +214,11 @@ void App::mm_show(const MmRow& r) {
         in_library(Sel{f, k, -1, -1});
         break;
     }
-    case MMK_EXE_TEXTS: in_library(Sel{f, K_EXE_TEXTS, -1, -1}); break;
+    case MMK_EXE_TEXTS:   // 16.12.2026 (S149): no page Program texts - All texts, the changed ones (the program's among them)
+        room_tab_ = false;
+        texts_find("");
+        tx_changed_only_ = true;
+        break;
     default:   // a whole file, your own file under the build: the file
         if (f->cat != "rooms") room_tab_ = false;
         room_open(f);
@@ -245,45 +260,30 @@ bool App::mm_revert(const MmRow& r, std::string& msg) {
         }
     }
     if (r.kind == MMK_TABLE) tab_reverted(r.id, away > 0);
-    if ((r.kind == MMK_EXE_TEXTS || (r.kind == MMK_PART && r.a == 0)) && tx_loaded_ && !texts_dirty()) texts_reload();
-    const bool build = r.build && away > 0;
-    rep_after(build);
+    if (r.kind == MMK_EXE_TEXTS || (r.kind == MMK_PART && r.a == 0)) texts_fresh();
+    // 15.12.2026 (S146, the audit's O2): a texture, an Interface picture - out of textures\index.txt by the studio itself, no Rebuild
+    const bool tex = (r.kind == MMK_TEX || r.kind == MMK_UI || r.kind == MMK_FACE) && away > 0;
+    const bool build = r.build && away > 0 && !tex;
+    rep_after(build, tex);
     mm_want_ = true;
     msg = err.empty() ? strfmt("Reverted: %d file(s) into the Recycle Bin, the game's own %s again", away, lower_s(r.label).c_str())
                       : "Revert: " + err;
-    if (build) {
-        status_ = msg + ". The mod is being built";
+    if (build || tex) {
+        status_ = msg + (tex ? ". Taking it out of textures\\index.txt" : ". The mod is being built");
         rep_note_ = msg;
     } else status_ = msg;
     if (!mm_probe_.empty()) mm_log_ += "  " + msg + "\n";
     return err.empty();
 }
 
-// ---------------------------------------------------------------- the window
-void App::win_mymod() {
-    if (!show_mymod_) return;
+// ---------------------------------------------------------------- the rows (22.12.2026, S187: the right half of the window Mods,
+// ui_packs.cpp win_mods, under the package's card; it was a window of its own, My mod)
+void App::mm_changes() {
     const ImGuiStyle& st = ImGui::GetStyle();
-    win_keep("mymod", ImVec2(620, 560));   // 30.11.2026 (S94): the size the player dragged it to (was until the studio closed)
-    if (!ImGui::Begin("My mod###mymod", &show_mymod_, ImGuiWindowFlags_NoCollapse)) {
-        ImGui::End();
-        return;
-    }
-    win_kept("mymod");
-    if (set_.mods.empty()) {
-        ImGui::TextDisabled("%s", "The game's mods folder is not chosen yet");
-        if (ImGui::Button("Choose it...")) choose_mods();
-        ImGui::End();
-        return;
-    }
     const fs::path root = work_root();
-    // ---- the mod and what is not saved yet. 15.11.2026 (S66, the audit's B9): Save, Test in game and Build .zip... of this
-    // window went - Save is the header's, Test in game the top bar's, Build .zip... is in the Mod menu and in Mod packages
-    ImGui::TextUnformatted(work_label().c_str());
-    if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", path_u8(root).c_str());
+    // ---- what is not saved yet
     std::string names;
-    int n = unsaved_rooms(&names);
-    if (texts_dirty()) { names += (names.empty() ? "" : ", ") + std::string("All texts"); n++; }
-    n += tables_unsaved(&names);
+    const int n = unsaved_all(&names);
     if (n) ImGui::TextColored(ImVec4(1.0f, 0.72f, 0.3f, 1), "%s", fit("Not saved yet: " + names, ImGui::GetContentRegionAvail().x).c_str());
     if (!mm_msg_.empty()) ImGui::TextDisabled("%s", fit(mm_msg_, ImGui::GetContentRegionAvail().x).c_str());
     const bool here = mm_ && mm_->root == root;
@@ -292,13 +292,13 @@ void App::win_mymod() {
         ImGui::TextDisabled("%s", "Looking at the mod: which pictures and files are not the game's own...");
     else if (!here) ImGui::TextDisabled("%s", "Looking at the mod...");
     else if (job_) ImGui::TextDisabled("%s", "After the build: looked at again");
-    ImGui::Separator();
+    else ImGui::TextDisabled("What it changes: %d", (int)mm_->rows.size());
     // ---- the rows by group; in a group by its lines (a room, a texture's owner, a file of the game)
     ImGui::BeginChild("##mmrows", ImVec2(0, 0), ImGuiChildFlags_None);
     if (here && mm_->rows.empty()) ImGui::TextDisabled("%s", "Nothing changed yet: what you save goes here");
     if (here) {
         const std::vector<MmRow>& rows = mm_->rows;
-        const float bw = ImGui::CalcTextSize("Show").x + ImGui::CalcTextSize("Revert...").x + st.FramePadding.x * 4 + st.ItemSpacing.x * 2;
+        const float bw = ImGui::CalcTextSize("Open").x + ImGui::CalcTextSize("Remove...").x + st.FramePadding.x * 4 + st.ItemSpacing.x * 2;
         for (int g = 0; g < MMG_COUNT; g++) {
             int cnt = 0;
             for (auto& r : rows) cnt += r.group == g;
@@ -356,29 +356,29 @@ void App::win_mymod() {
                     }
                 }
                 ImGui::SameLine(std::max(ImGui::GetCursorPosX(), right + st.ItemSpacing.x));
-                if (ImGui::SmallButton("Show")) mm_show(r);
+                if (ImGui::SmallButton("Open###mmshow")) mm_show(r);
                 if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", "Pick it in the studio");
                 ImGui::SameLine();
                 ImGui::BeginDisabled(job_ != nullptr);
-                if (ImGui::SmallButton("Revert...")) {
+                if (ImGui::SmallButton("Remove...")) {   // (S187) was Revert...: Revert is the header's, back to the saved
                     mm_ask_row_ = r;
                     mm_ask_open_ = true;
                 }
                 ImGui::EndDisabled();
                 if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
-                    ImGui::SetTooltip("%s", job_ ? "After the job that runs now" : "The game's own again: its files into the Recycle Bin");
+                    ImGui::SetTooltip("%s", job_ ? "After the job that runs now" : "Out of the mod: its files into the Recycle Bin, the game's own again");
                 ImGui::PopID();
             }
             pop_to(0);
         }
     }
     ImGui::EndChild();
-    // ---- Revert...: what goes, then it goes
+    // ---- Remove...: what goes, then it goes
     if (mm_ask_open_) {
-        ImGui::OpenPopup("Revert to game?###mmrevert");
+        ImGui::OpenPopup("Remove from the mod?###mmrevert");
         mm_ask_open_ = false;
     }
-    if (ImGui::BeginPopupModal("Revert to game?###mmrevert", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+    if (ImGui::BeginPopupModal("Remove from the mod?###mmrevert", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
         const MmRow& r = mm_ask_row_;
         std::string what = r.label;
         if (!r.path.empty()) what = (r.group == MMG_ROOMS ? room_label(r.path[0]) : r.path[0]) + ": " + what;
@@ -420,9 +420,10 @@ void App::win_mymod() {
                                    : part == 8 ? E->dirty_lights : part == 9 ? E->dirty_polys : E->dirty_ccam);
             if (dirty) ImGui::TextColored(ImVec4(1.0f, 0.72f, 0.3f, 1), "%s", "Its changes not saved yet go too");
         }
-        if (r.build) ImGui::TextDisabled("%s", "Then the mod is built");
+        if (r.kind == MMK_TEX || r.kind == MMK_UI || r.kind == MMK_FACE) ImGui::TextDisabled("%s", "Then the studio takes it out of textures\\index.txt (no Rebuild)");
+        else if (r.build) ImGui::TextDisabled("%s", "Then the mod is built");
         ImGui::Spacing();
-        if (primary_button("Revert###mmrv", job_ == nullptr)) {
+        if (primary_button("Remove###mmrv", job_ == nullptr)) {
             mm_revert(r, mm_msg_);
             ImGui::CloseCurrentPopup();
         }
@@ -431,7 +432,6 @@ void App::win_mymod() {
         keep_on_screen();   // 30.11.2026 (S94): its list of files dragged taller - the window still on the screen
         ImGui::EndPopup();
     }
-    ImGui::End();
 }
 
 // ---------------------------------------------------------------- --mymod-probe <dir> (checks)
@@ -461,6 +461,7 @@ void App::mymod_probe() {
         return nullptr;
     };
     auto looked = [&] { return mm_looks_ > mm_probe_looks_ && !mm_job_ && !job_; };
+    static bool mp_ui = false;   // (S140) the Interface picture written
     switch (mm_probe_step_) {
     case 0: {   // the changes, by hand
         if (!lib_.ready.load() || job_ || set_.mods.empty()) return;
@@ -540,6 +541,13 @@ void App::mymod_probe() {
                 log("screen picture: screens\\" + tf->stem + "\\" + im.name + ".png");
             }
         }
+        {   // 15.12.2026 (S140, the audit 15.12 Sh4): a picture of the Interface's map screen (Tab MAP), of its own pixels and size
+            std::vector<uint32_t> px(64 * 32, 0xFF2080E0u);
+            const fs::path ud = root / "textures" / "ui" / "map";
+            fs::create_directories(ud, ec);
+            mp_ui = write_png(ud / "frame_tab_map.png", 64, 32, px.data());
+            log("interface picture: textures\\ui\\map\\frame_tab_map.png");
+        }
         // whole files: one the same as the disc's, one with a byte changed
         {
             Bytes b;
@@ -564,7 +572,7 @@ void App::mymod_probe() {
                 log("camera collision: collision\\" + cf.names.back());
             } else log("camera collision: the room has no name in the room library (not checked)");
         }
-        show_mymod_ = true;
+        show_packs_ = true;
         mm_want_ = true;
         mm_probe_looks_ = mm_looks_;
         mm_probe_step_ = 1;
@@ -589,6 +597,11 @@ void App::mymod_probe() {
         check(find_row(MMK_FILE, mp_same_->name, mp_same_) == nullptr, "the copy of the disc's file is not");
         if (mp_ccoll_) check(find_row(MMK_CCOLL, "Camera collision", mp_room_) != nullptr, "the camera collision is a row");
         if (mp_pic_f_) check(find_row(MMK_PIC, mp_pic_, mp_pic_f_) != nullptr, "the changed screen picture is a row");
+        if (mp_ui) {   // (S140)
+            const MmRow* u = find_row(MMK_UI, "Tab MAP", nullptr);
+            check(u && u->group == MMG_TEXTURES && u->id == "frame_tab_map" && u->build,
+                  "the Interface picture is a row (Textures, Interface: map screen)" + (u ? ": " + u->label + " [" + u->hint + "]" : std::string()));
+        }
         const MmRow* t = find_row(MMK_TEX, mp_tex_changed_, mp_room_);
         check(t && t->group == MMG_ROOMS && t->path.size() == 2 && t->path[1] == "Textures", "the room's texture is under the room, in Textures");
         snap_path = path_u8(dir / "1_mymod.png");
@@ -603,7 +616,7 @@ void App::mymod_probe() {
                                 {MMK_FILE, mp_other_->name, mp_other_, K_NONE}};
         if (!mp_actor_.empty()) ws.push_back({MMK_MODEL, mp_actor_, nullptr, K_MODEL});
         if (mp_ccoll_) ws.push_back({MMK_CCOLL, "Camera collision", mp_room_, K_CCOLL});
-        if (mp_pic_f_) ws.push_back({MMK_PIC, mp_pic_, mp_pic_f_, K_IMAGE});
+        // (S147) the changed picture's Show: after this loop (All textures with it picked, not its file's page)
         for (auto& w : ws) {
             const MmRow* r = find_row(w.kind, w.has, w.f);
             if (!r) continue;
@@ -621,6 +634,19 @@ void App::mymod_probe() {
             check(ok, strfmt("Show %s: picked %s kind %d a %d b %d, the Room tab %d", row.label.c_str(), sel_.f ? sel_.f->name.c_str() : "-", (int)sel_.k,
                              sel_.a, sel_.b, room_tab_ ? 1 : 0));
         }
+        if (mp_pic_f_)
+            if (const MmRow* r = find_row(MMK_PIC, mp_pic_, mp_pic_f_)) {   // (S147) Show: All textures, that picture asked for
+                const MmRow row = *r;
+                mm_show(row);
+                check(!sel_.f && sel_folder_ == kPageTexLib && tl_want_f_ == row.f && tl_want_part_ == 0,
+                      "Show " + row.label + ": All textures with it picked (the page " + sel_folder_ + ")");
+            }
+        if (mp_ui)
+            if (const MmRow* r = find_row(MMK_UI, "Tab MAP", nullptr)) {   // (S140) Show: its element on the Interface's page
+                const MmRow row = *r;
+                mm_show(row);
+                check(!sel_.f && iface_pic_picked() == "frame_tab_map", "Show " + row.label + ": the page " + sel_folder_);
+            }
         mm_probe_step_ = 3;
         mm_probe_wait_ = 2;
         return;

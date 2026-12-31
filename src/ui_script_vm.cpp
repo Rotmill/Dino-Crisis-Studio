@@ -19,6 +19,7 @@
 
 #include "export.h"
 #include "pieces.h"
+#include "placement.h"
 #include "ui.h"
 
 namespace dc {
@@ -211,12 +212,24 @@ int start_rec_of(const std::vector<CameraRec>& cams, const std::vector<GameCam>&
 // (S101) the census's sig: of the room, the waits, the start camera, the flags, then its script (with_script false: all but the
 // script - Page through takes a routine's story moment from the census of this room, camera and state, the one of the script
 // just before it too while the census of an edit counts: the run again once it is done)
-std::string cen_sig(const DiscFile* f, const std::string& script, const VmOptions& o, bool with_script = true) {
-    std::string sig = strfmt("%s|%d|%d|", f ? f->name.c_str() : "", o.ext_wait, o.start_rec);
+std::string cen_sig(const DiscFile* f, const std::string& script, const VmOptions& o, bool with_script = true,
+                    const std::string& entry = std::string()) {
+    std::string sig = strfmt("%s|%d|%d|f%p|", f ? f->name.c_str() : "", o.ext_wait, o.start_rec, (const void*)o.figs.get());   // (S188) the figures
     for (auto& kv : o.flags) sig += strfmt("%d=%d,", kv.first, (int)kv.second);
+    sig += entry;   // (S143) where Regina comes in (entry_sig)
     if (with_script) sig += strfmt("#%zu", std::hash<std::string>{}(script));
     return sig;
 }
+// 15.12.2026 (S143): the runs' part of a sig for where Regina comes in - the doors into the room, the one picked (-2 the studio's,
+// -1 none), the stage's roster read
+std::string entry_sig(const std::vector<VmDoorIn>& doors, int pick, bool roster) {
+    std::string s = strfmt("|e%d%s:", pick, roster ? "r" : "");
+    for (const VmDoorIn& d : doors) s += strfmt("%X@%d,%d,%d,%d%s;", d.from, d.x, d.y, d.z, d.rot, d.locked ? "L" : "");
+    return s;
+}
+// (S143) a door's key in Comes in from (App::scr_from_)
+std::string door_key(const VmDoorIn& d) { return strfmt("%s@%d,%d", d.stem.c_str(), d.x, d.z); }
+int stage_of(const DiscFile* f) { return f && f->stem.size() == 5 && f->stem[2] >= '1' && f->stem[2] <= '9' ? f->stem[2] - '0' : 0; }
 constexpr int kMomentRuns = 400;   // (S101) the census's story-moment runs, all routines together (each a few milliseconds)
 
 }  // namespace
@@ -276,6 +289,103 @@ void App::scr_shots_of(const RoomTimeline& tl, std::vector<ScrRun::Shot>& out, i
     }
 }
 
+// 23.12.2026 (S188, the player in ST404: "Regina stands not there at all, climbs not so"): what the runs pose the actors by, as the
+// game does - the room's models, motions and motion lists, CORE's with Regina (room_vm.h vm_figs): made once a room; the room read
+// again (other bytes) - made again
+std::shared_ptr<const VmFigs> App::scr_figs(Loaded& L) {
+    const FileContent* core = side_content("CORE.DAT");
+    uint64_t h = 1469598103934665603ull;
+    auto mix = [&](uint64_t v) { h = (h ^ v) * 1099511628211ull; };
+    for (size_t n = 0; n < L.c.blocks.size(); n++) {
+        const RamBlock& b = L.c.blocks[n];
+        const bool room = (int)n == (int)L.c.room_block;   // the script's bytes aside: a Save of its lines leaves the figures as they are
+        const size_t s0 = room ? L.c.room.script_off : 0, s1 = room ? s0 + L.c.room.script_size : 0;
+        mix(b.dest);
+        mix(b.data.size());
+        for (size_t i = 0, step = std::max<size_t>(1, b.data.size() / 64); i < b.data.size(); i += step)
+            if (i < s0 || i >= s1) mix(b.data[i]);
+    }
+    const std::string k = strfmt("%s|%016llx|%p", L.c.file ? L.c.file->name.c_str() : "", (unsigned long long)h, (const void*)core);
+    if (k != scr_figs_k_) {
+        scr_figs_ = vm_figs(L.c, core);
+        scr_figs_k_ = k;
+    }
+    return scr_figs_;
+}
+
+// (S188) the piece a routine is in the list's counting of the room as it is now (or as it was just before an edit of the script,
+// while the counting of the edit runs); none - its run is its own
+const App::ScrCensus::Part* App::scr_part(Loaded& L, int s) {
+    if (s <= 0 || !scr_cen_ || !scr_cen_->err.empty() || !L.c.file) return nullptr;
+    if (scr_cen_->sig.compare(0, L.c.file->name.size() + 1, L.c.file->name + "|")) return nullptr;
+    return scr_cen_->part_of(s);
+}
+
+// 23.12.2026 (S188): the game plays a cutscene with the bake's entry of any command that takes it, the first met (the camera, the
+// letterbox, Regina: pt_renderer.c g4_match_id), so an edit made on a piece of it - when that was an item of the list by itself -
+// acts there. The piece is no item now: its entry becomes the cutscene's own, its ticks from the cutscene's first (in what is saved
+// and in the history's states too: nothing to save nor a step by that alone; the file takes it with the next Save). Not one whose
+// id is an item, nor when the cutscene has an entry of its own (the game takes that one)
+void App::scr_edits_home(Loaded& L) {
+    RoomEdit& E = L.ed;
+    if (!E.disp_on || !scr_cen_ || !scr_cen_->err.empty() || !L.c.file || scr_cen_->part.empty()) return;
+    if (scr_cen_->sig.compare(0, L.c.file->name.size() + 1, L.c.file->name + "|")) return;
+    if (!E.disp.is_object() || !E.disp.contains("scenes") || !E.disp["scenes"].is_array() || E.disp["scenes"].empty()) return;
+    std::set<std::string> items;
+    for (const ScrCensus::Scene& x : scr_cen_->scenes) {
+        items.insert(x.id);
+        for (const auto& t : x.twins) items.insert(t.first);
+    }
+    auto has = [](const json& e, const char* k) { return e.contains(k) && e[k].is_array() && !e[k].empty(); };
+    auto plays = [&](const json& e) { return has(e, "groups") || has(e, "shots") || has(e, "pieces") || has(e, "marks"); };
+    auto home = [&](json& D, const ScrCensus::Scene& x) {
+        if (!D.is_object() || !D.contains("scenes") || !D["scenes"].is_array()) return false;
+        json& S = D["scenes"];
+        int own = -1, from = -1, base = 0;
+        for (int i = 0; i < (int)S.size() && own < 0; i++)
+            if (jstr(S[(size_t)i], "id") == x.id) own = i;
+        if (own >= 0 && plays(S[(size_t)own])) return false;
+        for (const auto& t : x.takes) {
+            if (items.count(t.first)) continue;
+            for (int i = 0; i < (int)S.size() && from < 0; i++)
+                if (jstr(S[(size_t)i], "id") == t.first && plays(S[(size_t)i])) from = i;
+            if (from >= 0) {
+                base = t.second;
+                break;
+            }
+        }
+        if (from < 0) return false;
+        json e = S[(size_t)from];
+        if (base) {
+            for (const char* k : {"from", "to"})
+                if (e.contains(k) && e[k].is_number()) e[k] = jint(e, k, 0) + base;
+            if (has(e, "groups"))
+                for (json& g : e["groups"])
+                    if (g.is_object() && has(g, "keys"))
+                        for (json& k : g["keys"])
+                            if (k.is_object() && k.contains("tick")) k["tick"] = jint(k, "tick", 0) + base;
+        }
+        e["id"] = x.id;
+        if (own >= 0) {   // the cutscene's entry for the texture sides alone: with them
+            for (auto it = S[(size_t)own].begin(); it != S[(size_t)own].end(); ++it)
+                if (!e.contains(it.key())) e[it.key()] = it.value();
+        }
+        S[(size_t)from] = e;
+        if (own >= 0) S.erase(S.begin() + own);
+        return true;
+    };
+    for (const ScrCensus::Scene& x : scr_cen_->scenes) {
+        if (x.parts.empty() || x.other || !x.door.empty() || !home(E.disp, x)) continue;
+        home(E.disp_saved, x);
+        home(E.hist_now.disp, x);
+        home(E.saved.disp, x);
+        for (EditSnap& s : E.undo) home(s.disp, x);
+        for (EditSnap& s : E.redo) home(s.disp, x);
+        fprintf(stderr, "scene edits: %s - an edit kept under a piece of cutscene %s is that cutscene's now, as the game plays it\n",
+                L.c.file->stem.c_str(), x.id.c_str());
+    }
+}
+
 // 07.11.2026: the census of the script (ScrCensus) - every start once, in a thread of its own (a run of 3600 ticks takes some
 // milliseconds, the room's routines some tens of them): the same flags, waits and camera as Page through
 bool App::scr_census(Loaded& L) {
@@ -292,15 +402,31 @@ bool App::scr_census(Loaded& L) {
         for (const auto& fl : E.states.list[E.state_view].flags) o.flags[fl.first] = fl.second;
     o.start_rec = start_rec_of(L.c.room.cameras, game_cams(L.c));   // (S101) not the camera the view looks through
     o.keyframe_every = 1 << 20;   // nothing paged through: no keyframes
-    const std::string sig = cen_sig(L.c.file, E.script, o);
-    if (scr_cen_ && scr_cen_->sig == sig) return true;
+    // 15.12.2026 (S143): each run with Regina in through its door (the one picked in Comes in from, else the studio's for its
+    // routine), the stage's roster and the room block (ROSTER_DINO as the game)
+    const std::vector<VmDoorIn> doors = scr_doors(L);
+    const int pick = scr_from_pick(L, doors), stage = stage_of(L.c.file), phase = cams_phase(L);
+    o.roster = scr_roster(stage);
+    o.figs = scr_figs(L);   // 23.12.2026 (S188): its actors in the game's poses, as Page through
+    const std::string sig = cen_sig(L.c.file, E.script, o, true, entry_sig(doors, pick, o.roster != nullptr));
+    if (scr_cen_ && scr_cen_->sig == sig) {
+        scr_edits_home(L);   // (S188)
+        return true;
+    }
     if (scr_cen_job_.valid()) return false;   // one at a time: the one asked now - when it is done
-    scr_cen_job_ = std::async(std::launch::async, [room = L.c.room, im = E.scn_im, text = E.script, o, sig]() -> std::shared_ptr<const ScrCensus> {
+    o.block = std::make_shared<const Bytes>(L.c.blocks[L.c.room_block].data);
+    scr_cen_job_ = std::async(std::launch::async, [room = L.c.room, im = E.scn_im, text = E.script, o, sig, doors, pick, stage,
+                                                   phase]() -> std::shared_ptr<const ScrCensus> {
         auto c = std::make_shared<ScrCensus>();
         c->sig = sig;
         const auto t0 = std::chrono::steady_clock::now();
         std::vector<ScriptAtom> atoms;
         if (!script_from_text(im, text, atoms, c->err)) return c;
+        // (S143) a run's door: the one picked, else the studio's for its routine (a door scene: the room its dinosaur follows from)
+        auto enter = [&](VmOptions& q, int s, const std::string& door) {
+            const int di = pick >= 0 ? pick : pick == -1 ? -1 : vm_entry_pick(atoms, s, door, stage, doors);
+            if (di >= 0 && di < (int)doors.size()) vm_enter(q, doors[di], room.cameras, phase);
+        };
         {   // 09.12.2026 (S115): the routines only a CALL runs, the routines that call them (ScrCensus::callers)
             std::set<int> other = {0};   // started otherwise: the room start, a camera's own, a run zone's, a FORK's, a RESTART's
             for (const auto& cr : room.cameras) other.insert(cr.raw[2]);
@@ -326,7 +452,6 @@ bool App::scr_census(Loaded& L) {
         const int n = (int)script_dir_atoms(im, atoms).size();
         std::set<std::string> seen;
         std::map<std::string, int> item;   // (S31) a cutscene's id -> its item in the list (one that looks as another: that one's)
-        std::vector<ScrRun::Shot> shots;
         std::set<int> cam_subs;            // (S31) the cameras' own routines: task 9 runs each with its camera (room_vm.cpp cam_mode)
         for (const auto& cr : room.cameras)
             if (cr.raw[0] != 0) cam_subs.insert(cr.raw[2]);
@@ -348,15 +473,50 @@ bool App::scr_census(Loaded& L) {
             }
             return h;
         };
-        std::vector<VmLook> base;                                  // (S31) the room start's looks
-        std::vector<std::pair<int, std::vector<VmLook>>> kept;     // (S31) the routines kept, their looks
+        // 23.12.2026 (S188, the player in ST404: "there is one main cutscene there, when a part of the location collapses and Regina
+        // falls and clings to the edge, and then climbs out. Or falls for good... all of it is split into several separate pieces. This
+        // cutscene plays quite wrongly"): every start's run first. A routine others only go on as (RESTART; ST404's 5, 6, 7) never
+        // starts by itself in the game: its run is the one that comes to it (room_sub_part) - with the flags that lead there, with
+        // no button pressed when only the other end of the scene has it
+        struct Start {
+            int sub_tick = -1, sub_task = -1;
+            int by = -1;                               // the routine its run starts with; -1 - itself
+            bool mash = true;
+            std::map<int, bool> flags;                 // its run's
+            std::string visit, story;                  // the flags' words: its actors' visit; its own cutscene's moment
+            std::vector<VmScene> scenes;
+            std::vector<VmLook> looks;
+            std::vector<ScrRun::Shot> shots;
+            std::map<int, VmRan> ran;
+        };
+        const VmWays ways = getenv("DCME_LISTS_PLAIN") ? VmWays() : room_ways(room, im, atoms);   // (checks: every routine by itself)
+        std::vector<Start> starts((size_t)std::max(1, n));
+        auto keep = [](Start& r, VmOptions& q, RoomTimeline& tl) {   // what the list needs of a run
+            int ns = 0;
+            scr_shots_of(tl, r.shots, ns);
+            r.sub_tick = tl.sub_tick;
+            r.sub_task = tl.sub_task;
+            r.flags = std::move(q.flags);
+            r.scenes = std::move(tl.scenes);
+            r.looks = std::move(tl.looks);
+            r.ran = std::move(tl.ran);
+        };
         int start_runs = 0, never_runs = 0;   // (S114) the story-moment runs: of the routines that start here, of those that do not
-        for (int s = 0; s < std::max(1, n); s++) {
+        for (int s = 0; s < (int)starts.size(); s++) {
+            Start& r = starts[(size_t)s];
             VmOptions q = o;
             q.start_sub = s;
+            enter(q, s, std::string());   // (S143)
+            VmPart pt;
+            if (s > 0 && ways.goes_on(s) && room_sub_part(room, im, atoms, q, pt)) {   // (S188)
+                r.by = q.by = pt.by;
+                r.mash = q.mash = pt.mash;
+                for (const auto& kv : pt.flags) q.flags[kv.first] = kv.second;
+                r.story = pt.story;
+            }
             // 11.11.2026 (S38f, the player in ST106: "there are no cutscenes with Gail"): with its actors, as the game plays it
             // (one of another visit with no cutscene of its own: its view is not the room start's - kept, Other routines)
-            if (s > 0) room_sub_flags(im, atoms, s, o.flags, q.flags);
+            if (s > 0 && r.by < 0) room_sub_flags(im, atoms, s, o.flags, q.flags, &r.visit);
             RoomTimeline tl = room_timeline(room, im, atoms, q);
             // 03.12.2026 (S101, the player in ST10D: "several cutscenes are missing... some are there, some are not"): a routine
             // the room start or a run zone starts, its own cutscene not played here - run in the story moment that plays it (the
@@ -366,14 +526,13 @@ bool App::scr_census(Loaded& L) {
             // rooms, no lists"): a routine that never starts here is looked for in a story moment too - its run zone is set only
             // in another one (ST405: routines 15 and 20, zone 6 set by the room start with 0/129, 0/135 and 0/146 set). Their own
             // runs, at most kMomentRuns: the routines that start take theirs as before
-            std::string story;
-            if (s > 0) {
+            if (s > 0 && r.by < 0) {
                 int& used = tl.sub_tick >= 0 ? start_runs : never_runs;
                 const int tries = std::min(48, kMomentRuns - used);
                 std::map<int, bool> mf;
                 int runs = 0;
                 bool stopped = false;
-                const bool got = room_sub_moment(room, im, atoms, q, mf, &story, &tl, tries, &runs, &stopped);
+                const bool got = room_sub_moment(room, im, atoms, q, mf, &r.story, &tl, tries, &runs, &stopped);
                 used += runs;
                 c->moment_runs += runs;
                 if (stopped && tries < 48) c->moment_cap = true;   // the room's runs ran out, flags still to try
@@ -383,23 +542,135 @@ bool App::scr_census(Loaded& L) {
                         const auto f = q.flags.find(kv.first);
                         if (kv.second && (f == q.flags.end() || !f->second)) set.push_back(kv.first);
                     }
-                    c->moment[s] = {set, story};
+                    c->moment[s] = {set, r.story};
                     q.flags = mf;
                     tl = room_timeline(room, im, atoms, q);
                 } else
-                    story.clear();
+                    r.story.clear();
             }
             if (s > 0 && tl.sub_tick < 0) {   // it never starts (in a story moment neither, S114)
                 c->never++;
                 continue;
             }
             if (s > 0) c->runs.push_back(s);
-            int ns = 0;
-            scr_shots_of(tl, shots, ns);
+            keep(r, q, tl);
+        }
+        // (S188) the pieces: a routine only others go on as or start, in the middle of a cutscene of a start - a piece of it, no item
+        // of the list; picked (the Script page's event), it is that whole run at its own tick. The game's own starts first: a piece of
+        // one is no start of another
+        auto began = [&](int s) { return s == 0 || starts[(size_t)s].sub_tick >= 0; };
+        auto own_of = [&](int s, const VmScene& x) {   // a start's cutscenes: the room start's - all, another's - its task's from it on
+            return s == 0 || (x.task == starts[(size_t)s].sub_task && x.from >= starts[(size_t)s].sub_tick);
+        };
+        struct Piece { int top; std::string id; };
+        std::map<int, Piece> piece;
+        auto find_pieces = [&]() {
+            piece.clear();
+            for (int pass = 0; pass < 2; pass++)
+                for (int s = 0; s < (int)starts.size(); s++) {
+                    if (!began(s) || (pass == 0) == ways.inner(s) || piece.count(s)) continue;
+                    const Start& r = starts[(size_t)s];
+                    for (int i = 0; i < (int)r.scenes.size(); i++)
+                        if (own_of(s, r.scenes[i]))
+                            for (const auto& kv : r.ran)
+                                if (kv.second.scene == i && kv.first != s && ways.inner(kv.first)) piece.emplace(kv.first, Piece{s, r.scenes[i].id});
+                }
+            for (int s = 1; s < (int)starts.size(); s++) {   // one its caller's run comes to in a cutscene listed: its other end (ST404's 7)
+                const Start& r = starts[(size_t)s];
+                const auto at = r.ran.find(s);
+                if (r.by < 0 || !began(s) || piece.count(s) || at == r.ran.end() || at->second.scene < 0) continue;
+                const VmScene& x = r.scenes[(size_t)at->second.scene];
+                if (own_of(s, x)) continue;
+                int top = -1;
+                for (int u = 0; u < (int)starts.size() && top < 0; u++) {
+                    if (u == s || !began(u) || piece.count(u)) continue;
+                    for (const VmScene& y : starts[(size_t)u].scenes)
+                        if (y.id == x.id && own_of(u, y)) top = u;
+                }
+                if (top >= 0) piece.emplace(s, Piece{top, x.id});
+            }
+            for (auto& kv : piece)   // a piece of a piece: of what that one is a piece of
+                for (int h = 0; h < 64 && piece.count(kv.second.top); h++) kv.second = piece.at(kv.second.top);
+        };
+        find_pieces();
+        {   // one only a FORK of others starts, with a cutscene of its own, in no listed one's run: its callers' run too (ST608's 7: the
+            // cutscene with what routine 6 does; ST113's 16: a piece of S06D4 in the moment with 11/59 set)
+            bool more = false;
+            for (int s = 1; s < (int)starts.size(); s++) {
+                Start& r = starts[(size_t)s];
+                if (!began(s) || r.by >= 0 || piece.count(s) || !ways.inner(s) || ways.goes_on(s)) continue;
+                bool mine = false;
+                for (const VmScene& x : r.scenes) mine = mine || own_of(s, x);
+                if (!mine) continue;
+                VmOptions q = o;
+                q.start_sub = s;
+                enter(q, s, std::string());
+                VmPart pt;
+                if (!room_sub_part(room, im, atoms, q, pt)) continue;
+                q.by = pt.by;
+                q.mash = pt.mash;
+                for (const auto& kv : pt.flags) q.flags[kv.first] = kv.second;
+                RoomTimeline tl = room_timeline(room, im, atoms, q);
+                if (tl.sub_tick < 0) continue;
+                Start v;
+                v.by = pt.by;
+                v.mash = pt.mash;
+                v.story = pt.story;
+                keep(v, q, tl);
+                bool plays = false;   // its cutscene there, or it is in another's
+                for (const VmScene& x : v.scenes) plays = plays || (x.task == v.sub_task && x.from >= v.sub_tick);
+                const auto at = v.ran.find(s);
+                if (!plays && (at == v.ran.end() || at->second.scene < 0)) continue;
+                r = std::move(v);
+                c->moment.erase(s);
+                more = true;
+            }
+            if (more) find_pieces();
+        }
+        auto over = [&](const std::map<int, bool>& f) {   // the flags a run sets over the state's
+            std::map<int, bool> m;
+            for (const auto& kv : f) {
+                const auto it = o.flags.find(kv.first);
+                if (it == o.flags.end() || it->second != kv.second) m[kv.first] = kv.second;
+            }
+            return m;
+        };
+        auto run_of = [&](int s) -> const Start& {   // the run a routine is seen in: a piece - its cutscene's, when that comes to it
+            const auto it = piece.find(s);
+            return it != piece.end() && starts[(size_t)it->second.top].ran.count(s) ? starts[(size_t)it->second.top] : starts[(size_t)s];
+        };
+        for (int s = 1; s < (int)starts.size(); s++) {
+            if (!began(s) || (!piece.count(s) && starts[(size_t)s].by < 0)) continue;
+            const Start& r = run_of(s);
+            const int top = &r == &starts[(size_t)s] ? s : piece.at(s).top;
+            if (top == s && r.by < 0) continue;   // (its cutscene's run does not come to it, nor has it another: by itself, as before)
+            ScrCensus::Part p;
+            p.by = r.by >= 0 ? r.by : top;
+            p.at = top;
+            p.flags = over(r.flags);
+            p.mash = r.mash;
+            p.story = r.visit + (r.visit.empty() || r.story.empty() ? "" : ", ") + r.story;
+            c->part[s] = p;
+        }
+        std::vector<VmLook> base;                                  // (S31) the room start's looks
+        std::vector<std::pair<int, std::vector<VmLook>>> kept;     // (S31) the routines kept, their looks
+        for (int s = 0; s < (int)starts.size(); s++) {
+            if (!began(s)) continue;
+            const Start& tl = run_of(s);
+            const bool pc = piece.count(s) > 0;
+            const auto ra = tl.ran.find(s);
+            const int sub_tick = pc && ra != tl.ran.end() ? ra->second.tick : tl.sub_tick, sub_task = pc && ra != tl.ran.end() ? ra->second.task : tl.sub_task;
+            const std::string& story = tl.story;
+            const std::vector<ScrRun::Shot>& shots = tl.shots;
             bool mine = false, fresh = false, twinned = false;
             int again = -1;   // (S31) the item of its first cutscene the list has already
-            for (const VmScene& x : tl.scenes) {
-                if (s > 0 && !(x.task == tl.sub_task && x.from >= tl.sub_tick)) continue;   // the room start's, as it ran here
+            for (int xi = 0; xi < (int)tl.scenes.size(); xi++) {
+                const VmScene& x = tl.scenes[(size_t)xi];
+                if (s > 0 && !(x.task == sub_task && x.from >= sub_tick)) {
+                    // (S188) one its caller's run comes to in a cutscene no start has: that cutscene is its item
+                    if (pc || tl.by < 0 || ra == tl.ran.end() || ra->second.scene != xi) continue;   // the room start's, as it ran here
+                }
+                if (pc && &tl != &starts[(size_t)s] && own_of(piece.at(s).top, x)) continue;   // (S188) an item of the start it is a piece of
                 mine = true;
                 // (S101) another routine's run of a cutscene the list has (its id), this run or that one in a story moment, more
                 // than a second longer or shorter: an item of its own (ST10D's S09E8: the room start's 0-982 goes on in routine 11,
@@ -453,6 +724,8 @@ bool App::scr_census(Loaded& L) {
                 e.look = lh;
                 e.story = story;   // (S101)
                 e.other = other;
+                for (const VmScene::Take& t : x.takes)   // (S188)
+                    e.takes.push_back({t.at >= 0 ? strfmt("S%04X", (unsigned)t.at) : strfmt("N%d", t.nid), t.tick - x.from});
                 for (const ScrRun::Shot& h : shots)   // as its timeline shows them
                     if (h.to >= x.from && h.from <= x.to) {
                         e.shots++;
@@ -465,6 +738,11 @@ bool App::scr_census(Loaded& L) {
             }
             if (s == 0) {
                 base = trim(tl.looks);
+                continue;
+            }
+            if (pc) {   // (S188) a piece: named in the item's tip
+                if (fresh) c->own.insert(s);
+                c->pieces++;
                 continue;
             }
             if (fresh) {
@@ -515,6 +793,7 @@ bool App::scr_census(Loaded& L) {
                 q.start_sub = cur;
                 if (cur > 0) room_sub_flags(im, atoms, cur, o.flags, q.flags);
                 q.door_scene = a.old >= 0 ? strfmt("S%04X", (unsigned)a.old) : strfmt("N%d", a.nid);
+                enter(q, cur, q.door_scene);   // (S143) Regina in from the room its dinosaur follows from
                 RoomTimeline tl = room_timeline(room, im, atoms, q);
                 auto plays = [&](const RoomTimeline& t) {
                     for (const VmScene& x : t.scenes)
@@ -564,6 +843,19 @@ bool App::scr_census(Loaded& L) {
                     break;
                 }
             }
+        }
+        for (const auto& kv : piece) {   // (S188) the items' pieces: the start's item of that cutscene, else the id's first (a copy)
+            int at = -1;
+            for (int i = 0; i < (int)c->scenes.size() && at < 0; i++)
+                if (c->scenes[i].sub == kv.second.top && c->scenes[i].id == kv.second.id && c->scenes[i].door.empty()) at = i;
+            if (at < 0) {
+                const auto it = item.find(kv.second.id);
+                if (it != item.end()) at = it->second;
+            }
+            if (at < 0) continue;
+            c->scenes[at].parts.push_back(kv.first);
+            const auto p = c->part.find(kv.first);
+            if (p != c->part.end()) p->second.item = at;
         }
         // 09.12.2026 (S115): an item of a routine only a CALL runs - under the item its calls go up to (ScrCensus::under): the
         // callers nearest first, the lower first; one that is no such piece and has an item - its first item
@@ -676,6 +968,7 @@ bool App::scr_fresh(Loaded& L) {
     if (!E.scn_im_ok && script_decompose(L.c.blocks[L.c.room_block].data, L.c.room, E.scn_im, err)) E.scn_im_ok = true;
     states_fresh(L);
     run_sync(L);   // 08.11.2026 (S22b2): another room - from its start; what runs and the Script page's event in step
+    scr_census(L);   // 23.12.2026 (S188): on the Script page too (an event that is a piece of a cutscene: that whole cutscene)
     VmOptions o;
     o.start_sub = std::max(0, scr_start_);
     o.room_start = true;
@@ -701,12 +994,24 @@ bool App::scr_fresh(Loaded& L) {
     if (E.state_view >= 0 && E.state_view < (int)E.states.list.size())
         for (const auto& fl : E.states.list[E.state_view].flags) o.flags[fl.first] = fl.second;
     o.start_rec = start_rec_of(L.c.room.cameras, game_cams(L.c));   // (S101) as the census: not the camera the view looks through
+    // 15.12.2026 (S143): Regina in through her door (Comes in from: the one picked, else the studio's for the routine), the stage's
+    // roster (ROSTER_DINO as the game); the census's sig has the same part
+    const std::vector<VmDoorIn> doors = scr_doors(L);
+    o.roster = scr_roster(stage_of(L.c.file));
+    o.figs = scr_figs(L);   // 23.12.2026 (S188): the actors in the game's poses
+    const std::string esig = entry_sig(doors, scr_from_pick(L, doors), o.roster != nullptr);
     // 03.12.2026 (S101): a routine the census found a story moment for - run with its flags (its own cutscene, as the list has it)
     std::vector<int> moment;
     std::string moment_why;
+    const ScrCensus::Part* part = nullptr;   // (S188) a piece of a cutscene: the run it is a piece of
     if ((o.start_sub > 0 || !o.door_scene.empty()) && scr_cen_) {
-        const std::string cs = cen_sig(L.c.file, E.script, o, false);
-        if (scr_cen_->sig.size() > cs.size() && scr_cen_->sig.compare(0, cs.size(), cs) == 0 && scr_cen_->sig[cs.size()] == '#') {
+        const std::string cs = cen_sig(L.c.file, E.script, o, false, esig);
+        const bool now = scr_cen_->sig.size() > cs.size() && scr_cen_->sig.compare(0, cs.size(), cs) == 0 && scr_cen_->sig[cs.size()] == '#';
+        // 23.12.2026 (S188): the room's list is being counted anew (a Save read the room again, another door picked): as the list
+        // before it had the routine, until that is done - a piece ran by itself meanwhile and the playhead went from its place
+        const bool was = !now && scr_cen_job_.valid() && scr_cen_->sig.compare(0, L.c.file->name.size() + 1, L.c.file->name + "|") == 0;
+        if (now || was) {
+            if (o.door_scene.empty()) part = scr_cen_->part_of(o.start_sub);
             const auto it = scr_cen_->moment.find(o.start_sub);
             const auto dr = scr_cen_->door_flags.find(o.door_scene);   // (S122) a door scene: the flags its census run set, not the routine's
             if (!o.door_scene.empty()) {
@@ -714,12 +1019,30 @@ bool App::scr_fresh(Loaded& L) {
                     moment = dr->second.first;
                     moment_why = dr->second.second;
                 }
-            } else if (it != scr_cen_->moment.end()) {
+            } else if (it != scr_cen_->moment.end() && !part) {
                 moment = it->second.first;
                 moment_why = it->second.second;
             }
         }
     }
+    {   // (S143) after the census's sig: her door gives the start camera
+        const int di = scr_entry(L, doors, part ? part->at : o.start_sub, o.door_scene);
+        if (di >= 0) vm_enter(o, doors[di], L.c.room.cameras, cams_phase(L));
+    }
+    // 23.12.2026 (S188): a piece of a cutscene - its cutscene's run, the playhead's start where it comes to the piece; the end of a
+    // scene that counts button presses - the one picked (Ending), kept from piece to piece of one cutscene
+    auto scene_of = [&](int s) {   // the start of the cutscene it is a piece of
+        const ScrCensus::Part* p = scr_part(L, s);
+        return p && p->item >= 0 && p->item < (int)scr_cen_->scenes.size() ? scr_cen_->scenes[(size_t)p->item].sub : s;
+    };
+    if (scr_mash_f_ != L.c.file || (scr_mash_sub_ != o.start_sub && scene_of(scr_mash_sub_) != scene_of(o.start_sub))) scr_mash_ = -1;
+    scr_mash_f_ = L.c.file;
+    scr_mash_sub_ = o.start_sub;
+    if (part) {
+        o.by = part->by;
+        o.mash = part->mash;
+    }
+    if (scr_mash_ >= 0) o.mash = scr_mash_ != 0;
     // 13.11.2026 (S54, Go on): the flags the player let the game set - of this room, start and state only
     if (scr_raise_f_ != L.c.file || scr_raise_sub_ != o.start_sub || scr_raise_state_ != E.state_view) {
         scr_raise_.clear();
@@ -735,6 +1058,10 @@ bool App::scr_fresh(Loaded& L) {
     for (int k : o.model_roots) sig += strfmt("c%d,", k);   // (S102)
     for (uint32_t g : o.model_groups) sig += strfmt("g%X,", g);   // (S102, the fifth round) his Always, Force and Never
     sig += "d" + o.door_scene + ",";   // (S122)
+    sig += strfmt("b%d,h%d,f%p,", o.by, (int)o.mash, (const void*)o.figs.get());   // (S188)
+    if (part)
+        for (const auto& kv : part->flags) sig += strfmt("p%d=%d,", kv.first, (int)kv.second);
+    sig += strfmt("e%X@%d,%d,%d,%d%s,", o.from_room, (int)o.regina[0], (int)o.regina[1], (int)o.regina[2], o.regina_yaw, o.roster ? "r" : "");   // (S143)
     if (scr_.f == L.c.file && scr_.sig == sig) return scr_.tl != nullptr;
     std::string scene_id = scr_.tl && scr_scene_ >= 0 && scr_scene_ < (int)scr_.tl->scenes.size() ? scr_.tl->scenes[scr_scene_].id : std::string();
     if (!scr_want_scene_.empty()) {   // the cutscene the list picked
@@ -750,11 +1077,18 @@ bool App::scr_fresh(Loaded& L) {
         const auto t0 = std::chrono::steady_clock::now();
         // 11.11.2026 (S38f, the player in ST106: "there are no cutscenes with Gail"): a routine the room start of another visit
         // starts with actors this state's start removes - the flags of that visit too (the sig: of the script, start and state)
-        if (o.start_sub > 0) room_sub_flags(E.scn_im, r.atoms, o.start_sub, o.flags, o.flags, &r.story);
+        if (part) {   // (S188) as the census ran the cutscene it is a piece of
+            for (const auto& kv : part->flags) o.flags[kv.first] = kv.second;
+            r.story = part->story;
+        } else if (o.start_sub > 0)
+            room_sub_flags(E.scn_im, r.atoms, o.start_sub, o.flags, o.flags, &r.story);
         for (int k : moment) o.flags[k] = true;   // (S101) its story moment, over them (as the census ran it)
         if (!moment_why.empty()) r.story += (r.story.empty() ? "" : ", ") + moment_why;
+        o.block = std::make_shared<const Bytes>(L.c.blocks[L.c.room_block].data);   // (S143) the place lists of ROSTER_DINO
+        o.big = ride_big_groups(L.c);   // 25.12.2026 (S193): the walls that go (Lamps: the lights ride with them)
         r.tl = std::make_shared<const RoomTimeline>(room_timeline(L.c.room, E.scn_im, r.atoms, o));
         r.scene_subs = room_scene_subs(E.scn_im, r.atoms);
+        r.cams = ride_cam_sorts(L.c.room, r.atoms);   // (S195)
         scr_shots_of(*r.tl, r.shots, r.n_scripted);
         // the events worth it: the visible ones but what the script does to one thing over and over (a fan turning, a light
         // blinking, the camera shaking); a piece made over another or taken away, a cut of the camera - always
@@ -774,6 +1108,16 @@ bool App::scr_fresh(Loaded& L) {
         }
         r.big.assign(ticks.begin(), ticks.end());
         r.ms = ms_since(t0);
+    }
+    // (S188) the end picked has not this piece (she did not fall: no routine 7): the cutscene it is a piece of, with that end
+    if (part && scr_mash_ >= 0 && r.tl && r.tl->sub_tick < 0 && part->item >= 0 && part->item < (int)scr_cen_->scenes.size() &&
+        scr_cen_->scenes[(size_t)part->item].sub != o.start_sub) {
+        const ScrCensus::Scene& x = scr_cen_->scenes[(size_t)part->item];
+        scr_start_ = scr_mash_sub_ = x.sub;
+        scr_want_scene_ = x.id;
+        scr_scene_ = -1;
+        scr_grp_ = -1;
+        return scr_fresh(L);
     }
     r.titles = sub_titles(L, true);
     scr_ = std::move(r);
@@ -795,6 +1139,20 @@ const VmState* App::scr_state(int tick) {
         scr_.tick = tick;
     }
     return &scr_.st;
+}
+
+// 25.12.2026 (S195): of two versions of a wall at one place the later one of the console's order is seen (rides.h ride_painted, the
+// game's DC_ROOM_PAINTED) - what the run has painted over at a tick. gone - what the room's marks leave out (in order)
+const RidePainted* App::scr_painted(Loaded& L, int tick, const std::vector<uint64_t>& gone) {
+    const VmState* s = scr_state(tick);
+    if (!s) return nullptr;
+    size_t h = gone.size() + 1;
+    for (uint64_t q : gone) h = h * 1099511628211ull ^ (size_t)q;
+    if (scr_.paint_h != h || scr_.paint.size() > 600) scr_.paint.clear();
+    scr_.paint_h = h;
+    auto it = scr_.paint.find(s->tick);
+    if (it == scr_.paint.end()) it = scr_.paint.emplace(s->tick, ride_painted(L.c, *s, &scr_.cams, &gone)).first;
+    return &it->second;
 }
 
 // 08.11.2026 (S22b2, D8 "one timeline"): Play of Display's Script and of the Script page's Timeline - one playhead, moved on in
@@ -1014,6 +1372,9 @@ void App::scr_panel(Loaded& L) {
     if (!scr_probe_.empty() && scr_probe_n_ >= 0) scr_probe(L);
     if (!list_probe_.empty() && list_probe_n_ >= 0) list_probe(L);   // 09.11.2026 (S31)
     if (!L.c.is_room || !L.c.room.script_size) return;
+    // 13.12.2026 (S125b, the player: "you removed from Edit Mesh the editing of the geometry in cutscenes and in events while they
+    // run - I need it; join Script and Edit Mesh, but do not just delete what is needed"): the section back for all (S125 kept it
+    // for the checks only); one run and one playhead with the Script page - going between the two pages of a room keeps the tick
     // Play: scr_advance in frame() (08.11.2026, S22b2: one playhead with the Script page's Timeline, on any page)
     if (scr_on_) scr_fresh(L);
     std::string head = "Script###dscript";
@@ -1023,6 +1384,10 @@ void App::scr_panel(Loaded& L) {
     }
     if (!scr_probe_.empty() || !shot_probe_.empty() || !one_probe_.empty() || !list_probe_.empty() || !play_probe_.empty() || list_open_)
         ImGui::SetNextItemOpen(true, ImGuiCond_Always);   // checks: the section on the shot (S92: --panel-probe's list open too)
+    if (scr_open_once_) {   // (S125b) from the Script page's Page through: open, its Timeline at the bottom, the shot's panel
+        scr_open_once_ = false;
+        if (!pop_[kPopCat + kCatScript].on) ImGui::SetNextItemOpen(true, ImGuiCond_Always);
+    }
     if (!cat_begin(kCatScript, head, 0)) return;   // 07.11.2026: Pop out at its right; out - its body in a window of its own
     scr_body(L);
     cat_end(kCatScript);
@@ -1051,6 +1416,10 @@ const VmScene* App::scr_tl_scene() const {
     if (scr_scene_ >= 0 && scr_scene_ < (int)S.size()) return &S[scr_scene_];
     for (const VmScene& s : S)
         if (scr_tick_ >= s.from && scr_tick_ <= s.to) return &s;
+    if (scr_.tl->opt.by >= 0) {   // (S188) a piece: the cutscene it starts in
+        const auto it = scr_.tl->ran.find(scr_start_);
+        if (it != scr_.tl->ran.end() && it->second.scene >= 0 && it->second.scene < (int)S.size()) return &S[(size_t)it->second.scene];
+    }
     if (scr_start_ > 0) {   // the scene of what runs: its subroutine's, else the first after it began
         for (const VmScene& s : S)
             if (s.sub == scr_start_ || (scr_.tl->sub_task >= 0 && s.task == scr_.tl->sub_task)) return &s;
@@ -1255,12 +1624,63 @@ int App::scr_group_for_sel(json& D, bool make) {
     return (int)G->size() - 1;
 }
 
+// 22.12.2026 (S186): the picked polygons in the cutscene's shot at the playhead - what eight buttons did (Hide, Show, One-sided On, Off - in the
+// shot or from the tick): Where: This shot of Edit Mesh's Marks and the Script page's row of the shot
+int App::scr_shot_now(const VmScene** psc) const {
+    const VmScene* sc = scr_on_ && scr_.tl ? scr_tl_scene() : nullptr;
+    if (psc) *psc = sc;
+    if (!sc || scr_tick_ < sc->from || scr_tick_ > sc->to) return -1;
+    const int s = scr_shot_of(scr_tick_);
+    return s >= 0 && s < (int)scr_.shots.size() ? s : -1;
+}
+void App::scr_shot_has(json& D, bool& hid, bool& one, int& others) {
+    hid = one = false;
+    others = 0;
+    const VmScene* sc = nullptr;
+    if (scr_shot_now(&sc) < 0 || disp_sel_.empty()) return;
+    const int g = scr_group_for_sel(D, false);
+    const json* G = scr_groups(D, false);
+    if (g >= 0 && G) {
+        hid = scr_group_state(*sc, (*G)[(size_t)g], scr_tick_, 0);
+        one = scr_group_state(*sc, (*G)[(size_t)g], scr_tick_, 1);
+    }
+    if (!hid) {
+        std::set<PolyKey> h;
+        scr_hidden_now(D, h);
+        for (const PolyKey& k : disp_sel_) others += h.count(k) ? 1 : 0;
+    }
+}
+void App::scr_shot_act(RoomEdit& E, int what, int on, bool tick) {
+    json& D = E.disp;
+    const VmScene* sc = nullptr;
+    const int s = scr_shot_now(&sc);
+    if (s < 0 || disp_sel_.empty()) return;
+    const int from = tick ? scr_tick_ : scr_.shots[(size_t)s].from, to = tick ? -1 : scr_.shots[(size_t)s].to;
+    const int g = scr_group_for_sel(D, what != 2);
+    if (g < 0) return;
+    scr_grp_ = g;
+    if (what != 2) {
+        const bool has = scr_group_state(*sc, (*scr_groups(D, false))[(size_t)g], scr_tick_, what);
+        scr_group_set(E, D, g, from, to, on < 0 ? !has : on > 0, what);
+        return;
+    }
+    scr_group_set(E, D, g, from, to, false, 0);
+    scr_group_set(E, D, g, from, to, false, 1);
+    E.hist_next = strfmt("Edit Mesh: clear the marks of %d polygons in this shot", (int)disp_sel_.size());
+    json* G = scr_groups(D, false);
+    if (G && jarr((*G)[(size_t)g], "keys").empty()) {   // nothing of it left: its row of the timeline goes
+        G->erase(G->begin() + g);
+        scr_grp_ = -1;
+    }
+}
+
 int tl_lane_of(const VmEvent& e);                                                             // ui_scn_timeline.cpp (S37v)
 std::string tl_actor_name(int slot, int kind);                                                // ui_scn_timeline.cpp (S37v)
 int tl_bar_end(const RoomTimeline& tl, int k, int t1, const std::vector<ScriptAtom>& atoms);  // ui_scn_timeline.cpp (S37v)
 int tl_actor_part(const VmEvent& e);                                                          // ui_scn_timeline.cpp (S38g)
 int tl_wait_frames(const std::vector<ScriptAtom>& at, int i);                                 // ui_scn_timeline.cpp (S54)
 std::string tl_key_of(const ScriptAtom& a);                                                   // ui_scn_timeline.cpp (S54)
+bool tl_shown_ev(int from, int to, const std::set<int>& mine, const VmEvent& e);              // ui_scn_timeline.cpp (S125)
 
 static float g_tl[6] = {-1, -1, 0, 0, 0, 1};   // --shot-probe: the strip's left, the top of the row over the first group's, its width, a row's height, the first tick shown, the ticks shown
 static std::string g_tl_rows;                  // --shot-probe: the names of its rows
@@ -1305,7 +1725,9 @@ void App::tl_transport(const char* id, int t0, int t1, int run_end, const std::v
         moved = true;
     }
     if (ImGui::IsItemHovered())
-        ImGui::SetTooltip("%s", shots ? "To the first tick of this shot, else of the one before" : "To the first tick of the event");
+        ImGui::SetTooltip("%s", shots ? "To the first tick of this shot, else of the one before"
+                                : stops.empty() ? "To the first tick of the event"
+                                                : "To the first tick of this shot, else of the one before (the event's first at most)");
     ImGui::SameLine();
     ImGui::PushItemFlag(ImGuiItemFlags_ButtonRepeat, true);
     if (ImGui::Button("<###prev")) {
@@ -1328,7 +1750,9 @@ void App::tl_transport(const char* id, int t0, int t1, int run_end, const std::v
         t = at;
         moved = true;
     }
-    if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", shots ? "To the first tick of the next shot" : "To the last tick of the event");
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("%s", shots ? "To the first tick of the next shot"
+                                : stops.empty() ? "To the last tick of the event" : "To the first tick of the next shot, else the event's last");
     ImGui::PopID();
     if (moved) {
         t = std::clamp(t, lo, std::max(lo, hi));
@@ -1352,15 +1776,33 @@ void App::scr_timeline(Loaded& L, json& D) {
             tl_wait_frames(E.scn_atoms, a) == tl_wait_frames(scr_.atoms, a) && stl_wait_set(L, a, n))
             scr_fresh(L);
     }
+    // 13.12.2026 (S125, the player: "this window with the events... is it the same as in Edit Mesh's Script, Page through? If it is
+    // the same, lay it all out the same"): the Script page's Timeline is this one - the event picked there (stl_: its ticks from the
+    // room start, its keys lit, the others grey; a key or an actor's bar - its line there), the shots and the groups of its cutscene
+    const bool page = sel_.k == K_SCRIPT;
+    if (page && (!scn_tl_fresh(L) || !scr_.tl)) {
+        ImGui::TextDisabled("%s", "Pick an event of the script");
+        stl_row_x1_ = ImGui::GetItemRectMax().x;
+        done();
+        return;
+    }
+    if (page && !stl_.began) {
+        ImGui::TextDisabled("%s", "Not in this run: the room start (with the flags of the state picked) never starts it");
+        stl_row_x1_ = ImGui::GetItemRectMax().x;
+        done();
+        return;
+    }
     if (!scr_.tl) {
         ImGui::TextDisabled("%s", scr_.err.empty() ? "The script did not run" : scr_.err.c_str());
         stl_row_x1_ = ImGui::GetItemRectMax().x;
         done();
         return;
     }
-    const RoomTimeline& tl = *scr_.tl;
+    const std::shared_ptr<const RoomTimeline> tl_keep = scr_.tl;   // (S125) this frame's run, whatever a pick asks for
+    const RoomTimeline& tl = *tl_keep;
     const VmScene* sc = scr_tl_scene();
-    const int t0 = sc ? sc->from : 0, t1 = sc ? sc->to : tl.end, nt = std::max(1, t1 - t0 + 1);
+    if (page && sc && (sc->to < stl_.from || sc->from > stl_.to)) sc = nullptr;   // (S125) a cutscene out of the event's ticks
+    const int t0 = page ? stl_.from : sc ? sc->from : 0, t1 = page ? stl_.to : sc ? sc->to : tl.end, nt = std::max(1, t1 - t0 + 1);
     json* G = sc ? scr_groups(D, false) : nullptr;
     const int ng = G ? (int)G->size() : 0;
     if (scr_grp_ >= ng) scr_grp_ = -1;
@@ -1369,15 +1811,22 @@ void App::scr_timeline(Loaded& L, json& D) {
     // ---- the first row: the transport (S69: tl_transport, the same as the Script page's Timeline), the time, Models
     {
         std::vector<int> stops;   // |< and >| go by the shots' first ticks
-        for (const auto& s : scr_.shots) stops.push_back(s.from);
-        tl_transport("ds", t0, t1, tl.end, stops, -1, true);   // -1: to the end of the cutscene
+        for (const auto& s : scr_.shots)
+            if (!page || (s.from > t0 && s.from <= t1)) stops.push_back(s.from);
+        if (page) tl_transport("stl", t0, t1, tl.end, stops, t1, false);   // (S125) the event's ticks; Play to its end
+        else tl_transport("ds", t0, t1, tl.end, stops, -1, true);   // -1: to the end of the cutscene
     }
     ImGui::SameLine();
     const bool out = scr_tick_ < t0 || scr_tick_ > t1;   // the playhead out of the cutscene shown: dim, at its edge
-    if (out) ImGui::TextDisabled("tick %d, %s the cutscene", scr_tick_, scr_tick_ < t0 ? "before" : "after");
+    if (out) ImGui::TextDisabled("tick %d, %s %s", scr_tick_, scr_tick_ < t0 ? "before" : "after", page ? "this event" : "the cutscene");
     else ImGui::Text("%.1f / %.1f s", (scr_tick_ - t0) / 30.0, (t1 - t0) / 30.0);
     if (ImGui::IsItemHovered()) {
-        if (sc) ImGui::SetTooltip("Tick %d of the run's %d (30 a second): the cutscene %s - ticks %d-%d", scr_tick_, tl.end, sc->id.c_str(), t0, t1);
+        if (page) {   // (S125)
+            ImGui::BeginTooltip();
+            ImGui::Text("Tick %d of the run (30 a second): the room start from tick 0, this event from tick %d", scr_tick_, t0);
+            if (sc) ImGui::TextDisabled("Its cutscene %s: ticks %d-%d (the shots, the groups of polygons)", sc->id.c_str(), sc->from, sc->to);
+            ImGui::EndTooltip();
+        } else if (sc) ImGui::SetTooltip("Tick %d of the run's %d (30 a second): the cutscene %s - ticks %d-%d", scr_tick_, tl.end, sc->id.c_str(), t0, t1);
         else ImGui::SetTooltip("Tick %d of the run's %d (30 a second)", scr_tick_, tl.end);
     }
     const VmState* st = scr_state(scr_tick_);
@@ -1398,6 +1847,8 @@ void App::scr_timeline(Loaded& L, json& D) {
     if (checkbox("Models###dsmodels", &mdl)) fig_models_put(mdl);
     if (ImGui::IsItemHovered())
         ImGui::SetTooltip("The actors' models at the tick in both views, in the motions the script plays\n(off: markers in the free view - a post, a ring)");
+    ImGui::SameLine();
+    scene_lamps_box("###dslamps");   // 25.12.2026 (S193)
     stl_row_x1_ = ImGui::GetItemRectMax().x;   // the right end of the first row: the dock's name and Pop out right of it
     // ---- the rows: Shots, the lanes of the run in the cutscene (the actors - Regina first, Wait, Text, Other), a group each
     struct Row {
@@ -1411,7 +1862,7 @@ void App::scr_timeline(Loaded& L, json& D) {
     bool has[5] = {};
     for (int i = 0; i < (int)tl.events.size(); i++) {
         const VmEvent& e = tl.events[i];
-        if (e.tick < t0 || e.tick > t1) continue;
+        if (page ? !tl_shown_ev(t0, t1, stl_.mine, e) : (e.tick < t0 || e.tick > t1)) continue;   // (S125) the event's keys, as before
         const int ln = tl_lane_of(e);
         evs.push_back(i);
         has[ln] = true;
@@ -1599,7 +2050,7 @@ void App::scr_timeline(Loaded& L, json& D) {
         const ScrRun::Shot& x = scr_.shots[s];
         ShapeRef r;
         if (x.scripted) {
-            if (!sc) return false;
+            if (!sc || x.to < sc->from || x.from > sc->to) return false;   // (S125) a shot of its cutscene
             r.kind = 2;
             r.scene = sc->id;
             r.cut = scr_shot_key(*sc, s);
@@ -1740,11 +2191,16 @@ void App::scr_timeline(Loaded& L, json& D) {
                 }
             }
         }
+    int sel_atom = -1;   // (S125) the line picked on the Script page: its keys outlined white
+    if (page && !E.scn_sel.empty() && E.scn_atoms.size() == scr_.atoms.size())
+        for (int i = 0; i < (int)E.scn_atoms.size() && sel_atom < 0; i++)
+            if (tl_key_of(E.scn_atoms[i]) == E.scn_sel) sel_atom = i;
     for (int k : evs) {
         const VmEvent& e = tl.events[k];
         const int r = row_of(e), ln = tl_lane_of(e);
         const float y = top + rh * r, yc = y + rh * 0.5f, x = x_of(e.tick + 0.5);
-        const ImU32 c = ln == 1 && e.slot == 10 ? IM_COL32(150, 225, 120, 255) : lane_c[ln];
+        const bool own_key = !page || stl_.mine.count(e.atom) > 0;   // (S125) on the Script page another event's key is grey
+        const ImU32 c = !own_key ? IM_COL32(120, 120, 125, 220) : ln == 1 && e.slot == 10 ? IM_COL32(150, 225, 120, 255) : lane_c[ln];
         const bool wn = e.kind == VmEvent::WAIT && e.op == 0x02 && tl_wait_frames(scr_.atoms, e.atom) > 0;   // (S54) Wait n: its end drags n
         const int be = wn && scr_wdrag_ == e.atom ? e.tick + scr_wdrag_v_ : tl_bar_end(tl, k, t1, scr_.atoms);
         if (be > e.tick) {
@@ -1770,6 +2226,11 @@ void App::scr_timeline(Loaded& L, json& D) {
         const ImVec2 q2[4] = {ImVec2(x, yc - s2), ImVec2(x + s2, yc), ImVec2(x, yc + s2), ImVec2(x - s2, yc)};
         if (e.estimated) dl->AddPolyline(q2, 4, c, ImDrawFlags_Closed, 1.5f);   // after a wait the game's code ends: a guess
         else dl->AddConvexPolyFilled(q2, 4, c);
+        if (page && sel_atom >= 0 && e.atom == sel_atom) {   // (S125) the line picked: its key outlined
+            const float s4 = s + 1.5f;
+            const ImVec2 q4[4] = {ImVec2(x, yc - s4), ImVec2(x + s4, yc), ImVec2(x, yc + s4), ImVec2(x - s4, yc)};
+            dl->AddPolyline(q4, 4, IM_COL32(255, 255, 255, 255), ImDrawFlags_Closed, 1.5f);
+        }
         tl_dbg_rows_[1][r][3]++;
         if (rows[r].part >= 0) {   // (S38g) an open actor's key: a small dim one on its own row too
             const int hr = head_of(e.slot);
@@ -1783,13 +2244,23 @@ void App::scr_timeline(Loaded& L, json& D) {
             hov_ev = k;
         }
     }
+    int span_ev = -1;   // (S125, as the Script page's Timeline had it) a bar of an open actor, no key there: the command that began it
+    if (page && hs && hov_ev < 0 && hov_wend < 0) {
+        const Row& rw = rows[hov_span_r];
+        for (int k : evs) {
+            const VmEvent& e = tl.events[k];
+            if (tl_lane_of(e) == 1 && e.slot == rw.slot && e.tick == hs->mtick &&
+                (rw.part == 1 && hs->play == 1 ? e.op == 0x24 : e.op == 0x3A || e.op == 0x5A))
+                span_ev = k;
+        }
+    }
     // the groups: hidden - red, (S76) one-sided - an amber line along the row's bottom; their keys: Hide red, Show green, a key
     // of One-sided only - amber (on) or grey (off), a key of both - outlined amber
     for (int g = 0; g < ng; g++) {
         const json& gr = (*G)[g];
         const int r = g_row + g;
         const float y = top + rh * r, cy = y + rh * 0.5f, d = std::floor(rh0 * 0.3f);
-        const KeyCh K = keys_split(gr, [&](const json& k) { return scr_key_tick(*sc, k); }, t0, t1);
+        const KeyCh K = keys_split(gr, [&](const json& k) { return scr_key_tick(*sc, k); }, sc->from, sc->to);   // (S125) its cutscene's
         for (int ch = 0; ch < 2; ch++) {
             auto span = [&](int a, int b) {
                 if (b <= a) return;
@@ -1797,13 +2268,13 @@ void App::scr_timeline(Loaded& L, json& D) {
                 else dl->AddRectFilled(ImVec2(x_of(a), y + rh0 - 6 + mid), ImVec2(x_of(b), y + rh0 - 3 + mid), IM_COL32(255, 180, 60, 230));
             };
             bool on = false;
-            int from = t0;
+            int from = sc->from;
             for (const auto& q : K.c[ch]) {
                 if (on) span(from, q.first);
                 on = q.second;
                 from = q.first;
             }
-            if (on) span(from, t1 + 1);
+            if (on) span(from, sc->to + 1);
         }
         for (const auto& kv : K.src) {
             const int t = kv.first;
@@ -1869,8 +2340,13 @@ void App::scr_timeline(Loaded& L, json& D) {
             scr_wdrag_v0_ = scr_wdrag_v_ = std::max(1, tl_wait_frames(scr_.atoms, scr_wdrag_));
             scr_wdrag_x0_ = tk_of(m.x);
         } else if (hov_ev >= 0) {
-            scr_tick_ = tl.events[hov_ev].tick;
-            scr_play_ = false;
+            if (page) stl_pick(L, hov_ev);   // (S125) as the Script page's Timeline did: its line there, the playhead to it
+            else {
+                scr_tick_ = tl.events[hov_ev].tick;
+                scr_play_ = false;
+            }
+        } else if (page && span_ev >= 0) {   // (S125) a bar of an open actor: the line that began it
+            stl_pick(L, span_ev);
         } else if (hs) {   // (S38g) a bar of an open actor: the playhead to its start
             scr_tick_ = std::clamp(hs->from, t0, t1);
             scr_play_ = false;
@@ -1919,7 +2395,7 @@ void App::scr_timeline(Loaded& L, json& D) {
             // (S76) what the key changed (Hide or Show, One-sided on or off) to that tick, from the keys as they were when it was
             // taken: the other changes of its states stay where they are
             json& g = (*G)[scr_drag_g_];
-            const int t = t_of(m.x);
+            const int t = std::clamp(t_of(m.x), sc->from, sc->to);   // (S125) within its cutscene
             if (t != scr_drag_t_) {
                 const VmScene& s = *sc;
                 json g0 = g;
@@ -2005,14 +2481,16 @@ void App::scr_timeline(Loaded& L, json& D) {
         if (on_bar) {
             const int pt = bar_part(m.x);
             if (pt || scr_vn_ > 0) ImGui::SetMouseCursor(pt ? ImGuiMouseCursor_ResizeEW : ImGuiMouseCursor_Hand);
-            ImGui::SetTooltip("The part of the cutscene shown: drag it along, its ends - the zoom; double click - the whole cutscene\n"
-                              "The wheel over the rows zooms at the mouse (Ctrl: finer); Shift+wheel or a right drag - along");
+            ImGui::SetTooltip("The part of the %s shown: drag it along, its ends - the zoom; double click - the whole %s\n"
+                              "The wheel over the rows zooms at the mouse (Ctrl: finer); Shift+wheel or a right drag - along",
+                              page ? "event" : "cutscene", page ? "event" : "cutscene");
         } else if (in_rows && in_names) {
             const Row& rw = rows[mrow];
             if (rw.lane == -1)
-                ImGui::SetTooltip("The shots of the cutscene: blue - the script's camera, grey - the room's;\n"
+                ImGui::SetTooltip("The shots of the %s: blue - the script's camera, grey - the room's;\n"
                                   "light blue below - where its camera flies, orange above - its cut shape is on;\n"
-                                  "keys - the camera's commands. Right click - the menu of the shot at the playhead");
+                                  "keys - the camera's commands. Right click - the menu of the shot at the playhead",
+                                  page ? "event's ticks" : "cutscene");
             else if (rw.lane == -2) {
                 const json& gr = (*G)[rw.grp];
                 ImGui::SetTooltip("%s: %d polygon%s.\nClick - pick them; right click - its menu", rw.name.c_str(), (int)jarr(gr, "polys").size(),
@@ -2034,7 +2512,7 @@ void App::scr_timeline(Loaded& L, json& D) {
             const json& gr = (*G)[rows[mrow].grp];
             const json& K = jarr(gr, "keys")[hov_key];
             const int t = scr_key_tick(*sc, K), s = scr_shot_of(t);
-            const KeyCh KC = keys_split(gr, [&](const json& k) { return scr_key_tick(*sc, k); }, t0, t1);   // (S76) what it changes
+            const KeyCh KC = keys_split(gr, [&](const json& k) { return scr_key_tick(*sc, k); }, sc->from, sc->to);   // (S76) what it changes
             std::string what;
             if (ch_has(KC.c[0], t)) what = ch_at(KC.c[0], t) ? "Hide" : "Show";
             if (ch_has(KC.c[1], t)) what += std::string(what.empty() ? "" : ", ") + (ch_at(KC.c[1], t) ? "One-sided" : "One-sided off");
@@ -2049,8 +2527,13 @@ void App::scr_timeline(Loaded& L, json& D) {
             const VmEvent& e = tl.events[hov_ev];
             std::string tip = strfmt("%.1f s (tick %d): %s", (e.tick - t0) / 30.0, e.tick, e.text.c_str());
             if (e.estimated) tip += "\n~ after a wait the game's code ends: the time is a guess";
-            tip += e.atom >= 0 && e.atom < (int)scr_.atoms.size() ? "\nClick - the playhead to it; double click - its line on the Script page"
-                                                                  : "\nClick - the playhead to it";
+            if (page && stl_.mine.count(e.atom)) tip += "\nClick - its line and the playhead to it";   // (S125)
+            else if (page)
+                tip += e.atom >= 0 && e.atom < (int)scr_.atoms.size() ? "\nClick - the playhead to it; double click - its line (another event's)"
+                                                                      : "\nClick - the playhead to it";
+            else
+                tip += e.atom >= 0 && e.atom < (int)scr_.atoms.size() ? "\nClick - the playhead to it; double click - its line on the Script page"
+                                                                      : "\nClick - the playhead to it";
             ImGui::SetTooltip("%s", tip.c_str());
         } else if (hs) {   // (S38g) a bar of an open actor
             const Row& rw = rows[hov_span_r];
@@ -2058,7 +2541,7 @@ void App::scr_timeline(Loaded& L, json& D) {
                                      hs->from, hs->to);
             if (rw.part == 1) tip += hov_span_i < (int)SP->tip[rw.slot].size() ? SP->tip[rw.slot][hov_span_i] : std::string();
             else tip += "the script moves it to a point";
-            tip += "\nClick - the playhead to its start";
+            tip += page && span_ev >= 0 ? "\nClick - the line that began it" : "\nClick - the playhead to its start";
             ImGui::SetTooltip("%s", tip.c_str());
         } else if (hov_shot >= 0) {
             const ScrRun::Shot& x = scr_.shots[hov_shot];
@@ -2089,22 +2572,27 @@ void App::scr_timeline(Loaded& L, json& D) {
         const int g = scr_menu_g_, s = scr_menu_shot_;
         const ScrRun::Shot* x = s >= 0 && s < (int)scr_.shots.size() ? &scr_.shots[s] : nullptr;
         const std::string sl = x ? scr_shot_label(L, s) : std::string();
+        // (S125) the Script page's ticks go past its cutscene: a shot of it (its part in it), a tick in it
+        const bool xin = x && (!page || (sc && x->to >= sc->from && x->from <= sc->to));
+        const int xf = x && page && sc ? std::max(x->from, sc->from) : x ? x->from : 0;
+        const int xt = x && page && sc ? std::min(x->to, sc->to) : x ? x->to : 0;
+        const int mt = page && sc ? std::clamp(scr_menu_t_, sc->from, sc->to) : scr_menu_t_;
         if (g >= 0 && g < ng && sc) {
             json& gr = (*G)[g];
             ImGui::TextColored(kGold, "%s", jstr(gr, "name").c_str());
-            if (x) {
-                if (ImGui::MenuItem(("Hide in " + sl).c_str())) scr_group_set(E, D, g, x->from, x->to, true);
-                if (ImGui::MenuItem(("Show in " + sl).c_str())) scr_group_set(E, D, g, x->from, x->to, false);
+            if (xin) {
+                if (ImGui::MenuItem(("Hide in " + sl).c_str())) scr_group_set(E, D, g, xf, xt, true);
+                if (ImGui::MenuItem(("Show in " + sl).c_str())) scr_group_set(E, D, g, xf, xt, false);
             }
-            if (ImGui::MenuItem(strfmt("Hide from tick %d", scr_menu_t_).c_str())) scr_group_set(E, D, g, scr_menu_t_, -1, true);
-            if (ImGui::MenuItem(strfmt("Show from tick %d", scr_menu_t_).c_str())) scr_group_set(E, D, g, scr_menu_t_, -1, false);
+            if (ImGui::MenuItem(strfmt("Hide from tick %d", mt).c_str())) scr_group_set(E, D, g, mt, -1, true);
+            if (ImGui::MenuItem(strfmt("Show from tick %d", mt).c_str())) scr_group_set(E, D, g, mt, -1, false);
             ImGui::Separator();   // (S76) only its front drawn, whatever makes it two-sided
-            if (x) {
-                if (ImGui::MenuItem(("One-sided in " + sl).c_str())) scr_group_set(E, D, g, x->from, x->to, true, 1);
-                if (ImGui::MenuItem(("One-sided off in " + sl).c_str())) scr_group_set(E, D, g, x->from, x->to, false, 1);
+            if (xin) {
+                if (ImGui::MenuItem(("One-sided in " + sl).c_str())) scr_group_set(E, D, g, xf, xt, true, 1);
+                if (ImGui::MenuItem(("One-sided off in " + sl).c_str())) scr_group_set(E, D, g, xf, xt, false, 1);
             }
-            if (ImGui::MenuItem(strfmt("One-sided from tick %d", scr_menu_t_).c_str())) scr_group_set(E, D, g, scr_menu_t_, -1, true, 1);
-            if (ImGui::MenuItem(strfmt("One-sided off from tick %d", scr_menu_t_).c_str())) scr_group_set(E, D, g, scr_menu_t_, -1, false, 1);
+            if (ImGui::MenuItem(strfmt("One-sided from tick %d", mt).c_str())) scr_group_set(E, D, g, mt, -1, true, 1);
+            if (ImGui::MenuItem(strfmt("One-sided off from tick %d", mt).c_str())) scr_group_set(E, D, g, mt, -1, false, 1);
             ImGui::Separator();
             if (ImGui::MenuItem(strfmt("Pick its polygons (%d)", (int)jarr(gr, "polys").size()).c_str())) {
                 scr_grp_ = g;
@@ -2134,17 +2622,16 @@ void App::scr_timeline(Loaded& L, json& D) {
                 scr_tick_ = x->from;
                 scr_play_ = false;
             }
-            if (sc && !disp_sel_.empty()) {
-                const int ss = s;
+            if (sc && xin && !disp_sel_.empty()) {
                 if (ImGui::MenuItem(strfmt("Hide the picked (%d) in it", (int)disp_sel_.size()).c_str())) {
                     const int ng2 = scr_group_for_sel(D, true);
                     scr_grp_ = ng2;
-                    scr_group_set(E, D, ng2, scr_.shots[ss].from, scr_.shots[ss].to, true);
+                    scr_group_set(E, D, ng2, xf, xt, true);
                 }
                 if (ImGui::MenuItem(strfmt("The picked (%d) one-sided in it", (int)disp_sel_.size()).c_str())) {   // (S76)
                     const int ng2 = scr_group_for_sel(D, true);
                     scr_grp_ = ng2;
-                    scr_group_set(E, D, ng2, scr_.shots[ss].from, scr_.shots[ss].to, true, 1);
+                    scr_group_set(E, D, ng2, xf, xt, true, 1);
                 }
             }
         }
@@ -2170,8 +2657,6 @@ void App::scr_overlay(Loaded& L, float img_x, float img_y, const ImVec2& r0, con
 // of its shots and groups, the transport, the shot at the tick and its cut shape, the picked polygons hidden or shown in it; the
 // rest in Script details
 void App::scr_body(Loaded& L) {
-    RoomEdit& E = L.ed;
-    json& D = E.disp;
     scr_fresh(L);
     // 07.11.2026 (player: "half of them are the same... show the real number of scenes, routines and shots of the camera"): the
     // list - each cutscene of the script once (the census), then the routines with no cutscene of their own, closed
@@ -2200,9 +2685,10 @@ void App::scr_body(Loaded& L) {
     if (ImGui::IsItemHovered())
         ImGui::SetTooltip("The view shows the room at a tick of its script, as the game runs it.\n"
                           "The timeline: the cutscene's shots and the flights of its camera; a row - a group of polygons\n"
-                          "you hide or show in them (pick polygons, then Hide or Show).\n"
+                          "you hide in them (pick polygons, Where: This shot or This cutscene, then Hide).\n"
                           "The game's set of a save and its calculation are off then. In Original the cut in front of the camera\n"
-                          "is the room's camera's of the shot at the tick (a moving one after Regina, where the run has her)");
+                          "is the room's camera's of the shot at the tick (a moving one after Regina, where the run has her).\n"
+                          "One run with the Script page's Timeline: going between the two pages of the room keeps the tick");
     const VmScene* now = scr_.tl ? scr_tl_scene() : nullptr;
     // 09.12.2026 (S115): what runs - its routine's name (sub_titles), then its cutscene's id and the routine
     auto tag = [](const std::string& id, int s) { return s == 0 ? id : id.empty() ? std::to_string(s) : id + " \xC2\xB7 " + std::to_string(s); };
@@ -2270,6 +2756,8 @@ void App::scr_body(Loaded& L) {
                 ImGui::GetWindowDrawList()->AddText(ImVec2(x, a.y + (b.y - a.y - ImGui::GetTextLineHeight()) * 0.5f), dim_u, tg.c_str());
         };
         const int ns = C ? (int)C->scenes.size() : 0;
+        const ScrCensus::Part* here = C ? C->part_of(scr_start_) : nullptr;   // (S188) a piece runs: its cutscene's item lit
+        const int run_sub = here && here->item >= 0 && here->item < ns ? C->scenes[(size_t)here->item].sub : scr_start_;
         auto under_of = [&](int i) {
             const int u = C && i < (int)C->under.size() ? C->under[i] : -1;
             return u >= 0 && u < ns && u != i ? u : -1;
@@ -2285,7 +2773,7 @@ void App::scr_body(Loaded& L) {
             start0 = start0 || x.sub == 0;
             drawn++;
             const std::string lab = x.door.empty() ? title(x.sub) : x.door;   // (S122) a door scene by its words
-            const bool sel = scr_on_ && scr_start_ == x.sub && now && now->id == x.id;
+            const bool sel = scr_on_ && run_sub == x.sub && now && now->id == x.id;
             ImGuiTreeNodeFlags fl = ImGuiTreeNodeFlags_SpanAvailWidth | (sel ? ImGuiTreeNodeFlags_Selected : 0);
             fl |= kids[i].empty() ? ImGuiTreeNodeFlags_Leaf | ImGuiTreeNodeFlags_NoTreePushOnOpen : ImGuiTreeNodeFlags_OpenOnArrow;
             if (!kids[i].empty() && list_open_) ImGui::SetNextItemOpen(true, ImGuiCond_Always);
@@ -2310,6 +2798,21 @@ void App::scr_body(Loaded& L) {
                 }
                 if (!kids[i].empty())
                     more += strfmt("\nIts piece%s (only its CALLs run them) under it: the arrow opens them", pl((int)kids[i].size()));
+                if (!x.parts.empty()) {   // (S188)
+                    std::string in, end;
+                    for (size_t a = 0; a < x.parts.size();) {   // "6, 8-10, 12-21"
+                        size_t b = a;
+                        while (b + 1 < x.parts.size() && x.parts[b + 1] == x.parts[b] + 1) b++;
+                        in += (in.empty() ? "" : ", ") + (b > a ? strfmt("%d-%d", x.parts[a], x.parts[b]) : std::to_string(x.parts[a]));
+                        a = b + 1;
+                    }
+                    for (int s : x.parts)
+                        if (const ScrCensus::Part* p = C->part_of(s))
+                            if (!p->mash) end += (end.empty() ? "" : ", ") + std::to_string(s);
+                    more += strfmt("\nIts pieces: routine%s %s - they go on or start in the middle of it. The Script page's event of one is this\n"
+                                   "whole cutscene at that piece%s", pl((int)x.parts.size()), in.c_str(),
+                                   end.empty() ? "" : strfmt("; %s - its other end (Ending: She fails)", end.c_str()).c_str());
+                }
                 ImGui::SetTooltip("%s - %s\nA cutscene: %.1f s (ticks %d-%d), %d shot%s, %d of the script's camera; it takes the %s%s%s\nA click plays it",
                                   lab.c_str(), tag(x.id, x.sub).c_str(), (x.to - x.from + 1) / 30.0, x.from, x.to, x.shots, pl(x.shots), x.scripted,
                                   x.why.c_str(), left_out(same, &x.twins).c_str(), more.c_str());
@@ -2385,10 +2888,11 @@ void App::scr_body(Loaded& L) {
         if (ImGui::IsItemHovered())
             ImGui::SetTooltip("The script's own, each once: every start run (the room start, then each routine after it).\n"
                               "Shots - as the cutscenes' timelines show them, %d of them of the script's camera.\n"
-                              "Routines - those the list has. Left out: %d showing the same as an item (named in its tip),\n"
-                              "%d cameras' own (each runs with its camera's shot)%s.\n"
-                              "Each run starts in the room's first fixed camera, whatever camera the view looks through.%s",
-                              C->scripted, C->dup, C->cam, C->never ? strfmt(", %d never start", C->never).c_str() : "",
+                              "Routines - those the list has. Left out: %d showing the same as an item, %d pieces of a cutscene (named in\n"
+                              "its tip), %d cameras' own (each runs with its camera's shot)%s.\n"
+                              "Each run starts where Regina comes in (Comes in from) and in the room's camera that holds her there\n"
+                              "(no door into the room: in its first fixed camera), whatever camera the view looks through.%s",
+                              C->scripted, C->dup, C->pieces, C->cam, C->never ? strfmt(", %d never start", C->never).c_str() : "",
                               !C->moment.empty() || C->moment_cap
                                   ? strfmt("\nStory moments: %d routine%s run with the flags that play their own cutscene (%d runs)%s",
                                            (int)C->moment.size(), pl((int)C->moment.size()), C->moment_runs,
@@ -2413,6 +2917,201 @@ void App::scr_body(Loaded& L) {
     const RoomTimeline& tl = *scr_.tl;
     if (!scr_on_) return;
     const float row_r = ImGui::GetCursorScreenPos().x + ImGui::GetContentRegionAvail().x;
+    // 02.12.2026 (S98, the player: "why do you breed duplicates of systems, buttons... I would like to pick the camera, and on the
+    // left the view from the camera, and on the right the studio's view"): no Regina row here (Game cameras, Follow her, Studio
+    // view, S54) - the view on the right is the studio's own; the camera is the left view's (the run's at the tick), Original's list
+    // and her walk are out of Page through
+    // ---- the cutscenes of the run (more than one): which the timeline shows
+    if (tl.scenes.size() > 1) {
+        const VmScene* now = scr_tl_scene();
+        for (int i = 0; i < (int)tl.scenes.size(); i++) {
+            const VmScene& x = tl.scenes[i];
+            const float bw = ImGui::CalcTextSize(x.id.c_str()).x + sty.FramePadding.x * 2;
+            if (i && ImGui::GetItemRectMax().x + sty.ItemSpacing.x + bw <= row_r) ImGui::SameLine();
+            const bool here = now == &x;
+            if (here) push_on_color();
+            if (ImGui::SmallButton(strfmt("%s###dsc%d", x.id.c_str(), i).c_str())) {
+                scr_scene_ = i;
+                scr_tick_ = x.from;
+                scr_play_ = false;
+                scr_grp_ = -1;
+            }
+            if (here) ImGui::PopStyleColor();
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("A cutscene: ticks %d-%d, %s takes the %s", x.from, x.to, title(x.sub).c_str(), x.why.c_str());
+        }
+    }
+    // 11.11.2026 (S37v, the player: "this timeline of the script in Display - bring it to the look and functions of the Script
+    // mode"): the timeline and its transport at the bottom of the studio as the Script page's Timeline (Pop out - a window of its
+    // own): asked for here, drawn after the view (ui_view.cpp tl_dock -> scr_timeline)
+    stl_dock_want_ = true;
+    stl_dock_f_ = L.c.file;
+    stl_dock_disp_ = true;
+    scr_dock_title_ = cur;
+    scr_shot_ui(L, false);
+}
+
+// 15.12.2026 (S143): the doors that lead into the room (door_ins_, read with Test in game's: the game's rooms, his mods' first).
+// 23.12.2026 (S188): while they are read again (a Save, the packages) - the ones read before: for a second or two after each Save the
+// runs went without Regina's door, other places and other flags in the view
+std::vector<VmDoorIn> App::scr_doors(Loaded& L) {
+    std::vector<VmDoorIn> v;
+    if (!L.c.file) return v;   // door_ins_ is empty until they are read once, and for another image
+    std::lock_guard<std::mutex> lk(door_in_mu_);
+    const auto it = door_ins_.find(L.c.file->stem);
+    if (it == door_ins_.end()) return v;
+    for (const DoorIn& d : it->second) {
+        VmDoorIn e;
+        e.stem = d.from;
+        e.from = vm_room_code(d.from);
+        e.x = d.x;
+        e.y = d.y;
+        e.z = d.z;
+        e.rot = d.rot;
+        e.locked = d.locked;
+        v.push_back(e);
+    }
+    return v;
+}
+
+int App::scr_from_pick(Loaded& L, const std::vector<VmDoorIn>& doors) {
+    if (scr_from_f_ != L.c.file) {   // another room: the studio's door again
+        scr_from_f_ = L.c.file;
+        scr_from_.clear();
+    }
+    if (scr_from_.empty()) return -2;
+    if (scr_from_ == "-") return -1;
+    for (size_t i = 0; i < doors.size(); i++)
+        if (door_key(doors[i]) == scr_from_) return (int)i;
+    return -2;   // that door is not there now: the studio's
+}
+
+int App::scr_entry(Loaded& L, const std::vector<VmDoorIn>& doors, int sub, const std::string& door) {
+    const int pick = scr_from_pick(L, doors);
+    if (pick != -2) return pick;
+    if (doors.empty()) return -1;
+    const std::string k = strfmt("%p|%zu|%d|%s", (const void*)L.c.file, std::hash<std::string>{}(L.ed.script), sub, door.c_str()) +
+                          entry_sig(doors, -2, false);
+    if (k != scr_auto_k_) {   // the script as it is now (its text read again only when it, the routine or the doors changed)
+        scr_auto_k_ = k;
+        std::vector<ScriptAtom> at;
+        std::string err;
+        const bool ok = L.ed.scn_im_ok && script_from_text(L.ed.scn_im, L.ed.script, at, err);
+        scr_auto_ = vm_entry_pick(ok ? at : L.ed.scn_im.atoms, sub, door, stage_of(L.c.file), doors);
+    }
+    return scr_auto_;
+}
+
+// (S143) the stage's roster as the game reads it: the overlay his build put in mods (other\STn.BIN; a package that is on over it,
+// the last wins), else the disc's; its first version (placement.cpp roster_offsets)
+std::shared_ptr<const Bytes> App::scr_roster(int stage) {
+    if (stage < 1 || stage > 9 || !disc_.is_open()) return nullptr;
+    const auto it = scr_roster_.find(stage);
+    if (it != scr_roster_.end()) return it->second;
+    std::shared_ptr<const Bytes> r;
+    const DiscFile* f = nullptr;
+    for (const DiscFile& x : disc_.files)
+        if (x.stem == strfmt("ST%d", stage) && upper(x.name).find(".BIN") != std::string::npos) {
+            f = &x;
+            break;
+        }
+    if (f) {
+        const fs::path mods = mods_root();
+        std::vector<fs::path> layers = {mods};
+        PackSet ps;
+        if (ps.scan(mods))
+            for (auto& p : ps.packs)
+                if (p.on) layers.push_back(mods / u8path(p.dir));
+        fs::path won;
+        std::error_code ec;
+        for (auto& l : layers)
+            if (fs::is_regular_file(l / "other" / u8path(f->name), ec)) won = l / "other" / u8path(f->name);
+        Bytes ovl;
+        if ((won.empty() || !read_file(won, ovl)) && !disc_.read_file(*f, ovl)) ovl.clear();
+        const std::vector<uint32_t> offs = ovl.empty() ? std::vector<uint32_t>() : roster_offsets(ovl, stage);
+        if (!offs.empty()) r = std::make_shared<const Bytes>(ovl.begin() + offs[0], ovl.begin() + offs[0] + 240);
+    }
+    scr_roster_[stage] = r;
+    return r;
+}
+
+// (S143, the player: "in the cutscenes the characters stand not where they should, and the cameras behave not as in the game";
+// "apply these fixes to all the rooms, globally"): where Regina comes in - the runs' start: her place and facing at that door,
+// the room she came from as the scripts see it (some play their cutscene by it), the camera that holds her there. auto: the room
+// the run compares it with, else the first open door; a pick - for this room, the list's runs too
+void App::scr_entry_ui(Loaded& L) {
+    const std::vector<VmDoorIn> doors = scr_doors(L);
+    if (doors.empty()) return;
+    const int pick = scr_from_pick(L, doors);
+    const std::string ds = scr_door_f_ == L.c.file && scr_door_sub_ == scr_start_ ? scr_door_ : std::string();
+    const ScrCensus::Part* pt = ds.empty() ? scr_part(L, scr_start_) : nullptr;   // (S188) a piece: its cutscene's door
+    const int di = scr_entry(L, doors, pt ? pt->at : scr_start_, ds);
+    auto name = [&](int i) {   // "ST103"; a second door of that room "ST101 (2)"
+        int n = 0, k = 0;
+        for (int q = 0; q < (int)doors.size(); q++)
+            if (doors[q].stem == doors[i].stem) {
+                n++;
+                if (q <= i) k++;
+            }
+        return n > 1 ? strfmt("%s (%d)", doors[i].stem.c_str(), k) : doors[i].stem;
+    };
+    ImGui::TextColored(kDim, "Comes in from");
+    ImGui::SameLine();
+    ImGui::SetNextItemWidth(std::max(90.0f, std::min(170.0f, ImGui::GetContentRegionAvail().x)));
+    const std::string prev = di < 0 ? std::string("none") : (pick == -2 ? "auto: " : "") + name(di);
+    if (ImGui::BeginCombo("###dsfrom", prev.c_str())) {
+        if (ImGui::Selectable(strfmt("auto%s###dsfa", pick == -2 && di >= 0 ? (": " + name(di)).c_str() : "").c_str(), pick == -2)) scr_from_.clear();
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("The room the run checks she came from, else the first open door");
+        for (int i = 0; i < (int)doors.size(); i++) {
+            if (ImGui::Selectable(strfmt("%s%s###dsf%d", name(i).c_str(), doors[i].locked ? " (locked)" : "", i).c_str(), pick == i))
+                scr_from_ = door_key(doors[i]);
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip("Its door puts her at %d %d %d, facing %d", doors[i].x, doors[i].y, doors[i].z, doors[i].rot * 360 / 4096);
+        }
+        if (ImGui::Selectable("none###dsfn", pick == -1)) scr_from_ = "-";
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("No door: she stands at the room's zero, the scripts see no room (as before)");
+        ImGui::EndCombo();
+    }
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("Where Regina comes in for the runs of this room: she stands where that door puts her,\n"
+                          "the scripts see the room she came from (some play their cutscene by it),\n"
+                          "and the run starts in the room's camera that holds her there");
+}
+
+// 23.12.2026 (S188, the player in ST404: "Regina falls and clings to the edge, and then climbs out. Or falls for good"): a run that
+// counts the player's button presses (0x47; she hangs over an edge, a dinosaur holds her) has two ends - the one it plays
+void App::scr_mash_ui(Loaded& L) {
+    if (!scr_.tl || !scr_.tl->mash) return;
+    ImGui::TextColored(kDim, "Ending");
+    for (int v : {1, 0}) {
+        ImGui::SameLine();
+        const bool here = scr_.tl->opt.mash == (v == 1);
+        if (here) push_on_color();
+        const bool hit = ImGui::SmallButton(v ? "She makes it###dsend1" : "She fails###dsend0");
+        if (here) ImGui::PopStyleColor();
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("%s\nThe game counts the player's button presses there: the scene has two ends. In this run only",
+                              v ? "The buttons are pressed in time" : "No button is pressed");
+        if (hit && !here) {
+            scr_mash_ = v;
+            scr_mash_f_ = L.c.file;
+            scr_mash_sub_ = scr_start_;
+            scr_play_ = false;
+        }
+    }
+}
+
+// 13.12.2026 (S125): the shot at the playhead - its name, its cut shape, the run's stops on the game (Go on) and its details; the
+// Script page's (page: the event's ticks) - and the polygons picked in the camera's view on the left, hidden or one-sided in the
+// shot (S186: Edit Mesh has them in its Marks, Where: This shot)
+void App::scr_shot_ui(Loaded& L, bool page) {
+    if (!scr_.tl) return;
+    RoomEdit& E = L.ed;
+    json& D = E.disp;
+    const RoomTimeline& tl = *scr_.tl;
+    const ImGuiStyle& sty = ImGui::GetStyle();
+    const float row_r = ImGui::GetCursorScreenPos().x + ImGui::GetContentRegionAvail().x;
+    scr_entry_ui(L);   // (S143) where Regina comes in
+    scr_mash_ui(L);    // (S188) which end of a scene that counts button presses
     // ---- 13.11.2026 (S54, Go on): the run stands where every task waits on the game (a code panel, a choice) - the player lets
     // the game's code set a flag they stand on at the tick after the end: the run goes on from there
     if (!tl.go_flags.empty() && tl.end_why.rfind("every task waits on the game", 0) == 0) {
@@ -2447,38 +3146,9 @@ void App::scr_body(Loaded& L) {
         }
         if (drop >= 0) scr_raise_.erase(drop);
     }
-    // 02.12.2026 (S98, the player: "why do you breed duplicates of systems, buttons... I would like to pick the camera, and on the
-    // left the view from the camera, and on the right the studio's view"): no Regina row here (Game cameras, Follow her, Studio
-    // view, S54) - the view on the right is the studio's own; the camera is the left view's (the run's at the tick), Original's list
-    // and her walk are out of Page through
-    // ---- the cutscenes of the run (more than one): which the timeline shows
-    if (tl.scenes.size() > 1) {
-        const VmScene* now = scr_tl_scene();
-        for (int i = 0; i < (int)tl.scenes.size(); i++) {
-            const VmScene& x = tl.scenes[i];
-            const float bw = ImGui::CalcTextSize(x.id.c_str()).x + sty.FramePadding.x * 2;
-            if (i && ImGui::GetItemRectMax().x + sty.ItemSpacing.x + bw <= row_r) ImGui::SameLine();
-            const bool here = now == &x;
-            if (here) push_on_color();
-            if (ImGui::SmallButton(strfmt("%s###dsc%d", x.id.c_str(), i).c_str())) {
-                scr_scene_ = i;
-                scr_tick_ = x.from;
-                scr_play_ = false;
-                scr_grp_ = -1;
-            }
-            if (here) ImGui::PopStyleColor();
-            if (ImGui::IsItemHovered()) ImGui::SetTooltip("A cutscene: ticks %d-%d, %s takes the %s", x.from, x.to, title(x.sub).c_str(), x.why.c_str());
-        }
-    }
-    // 11.11.2026 (S37v, the player: "this timeline of the script in Display - bring it to the look and functions of the Script
-    // mode"): the timeline and its transport at the bottom of the studio as the Script page's Timeline (Pop out - a window of its
-    // own): asked for here, drawn after the view (ui_view.cpp tl_dock -> scr_timeline)
-    stl_dock_want_ = true;
-    stl_dock_f_ = L.c.file;
-    stl_dock_disp_ = true;
-    scr_dock_title_ = cur;
     const VmScene* sc = scr_tl_scene();
-    if (!sc) ImGui::TextColored(kDim, "No cutscene in this run: the shots of the whole run");
+    if (page && sc && (sc->to < stl_.from || sc->from > stl_.to)) sc = nullptr;
+    if (!sc) ImGui::TextColored(kDim, "%s", page ? "No cutscene in this event: the shots of its ticks" : "No cutscene in this run: the shots of the whole run");
     // ---- the shot at the tick, its cut shape
     const int s = scr_shot_of(scr_tick_);
     if (s >= 0) {
@@ -2506,58 +3176,37 @@ void App::scr_body(Loaded& L) {
     const ShapeRef sr = shape_ref(L);
     if (sr.kind) shape_ui(E, D, sr);
     else if (s >= 0 && !scr_.shots[s].scripted) ImGui::TextColored(kDim, "The cut shape of a room's camera - in Original");
-    // ---- the picked polygons: hidden or shown in this shot, or from this tick (a group - a row of the timeline)
-    const bool in_sc = sc && scr_tick_ >= sc->from && scr_tick_ <= sc->to;
-    if (sc) {
-        if (disp_sel_.empty()) ImGui::TextColored(kDim, "Pick polygons in the view, then Hide or Show them in a shot");
-        else if (!in_sc || s < 0) ImGui::TextColored(kDim, "%d picked: the playhead is out of the cutscene", (int)disp_sel_.size());
+    // ---- the picked polygons in this shot, or from this tick (a group - a row of the timeline)
+    if (page && sc) {
+        if (disp_sel_.empty())
+            ImGui::TextColored(kDim, "%s", "Pick polygons in the camera's view (left): Hide or One-sided in the shot");
+        else if (scr_shot_now() < 0) ImGui::TextColored(kDim, "%d picked: the playhead is out of the cutscene", (int)disp_sel_.size());
         else {
-            const int gi = scr_group_for_sel(D, false);
-            const json* G = scr_groups(D, false);
-            const std::string gname = gi >= 0 && G ? jstr((*G)[gi], "name") : std::string("a new group");
-            auto act = [&](bool whole, bool on, int ch) {
-                const int g = scr_group_for_sel(D, true);
-                if (g < 0) return;
-                scr_grp_ = g;
-                if (whole) scr_group_set(E, D, g, scr_.shots[s].from, scr_.shots[s].to, on, ch);
-                else scr_group_set(E, D, g, scr_tick_, -1, on, ch);
+            bool hid = false, one = false;
+            int others = 0;
+            scr_shot_has(D, hid, one, others);
+            const std::string span = disp_where_tick_ ? strfmt("from tick %d to its next change", scr_tick_) : std::string("while this shot runs");
+            auto lit = [](const char* label, bool on) {
+                if (on) push_on_color();
+                const bool r = ImGui::Button(label);
+                if (on) ImGui::PopStyleColor();
+                return r;
             };
-            ImGui::TextColored(kDim, "%d picked, in this shot", (int)disp_sel_.size());
+            ImGui::AlignTextToFramePadding();
+            ImGui::TextColored(kDim, "%d picked:", (int)disp_sel_.size());
             ImGui::SameLine();
-            if (ImGui::Button("Hide###dgsh")) act(true, true, 0);
-            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Not drawn while this shot runs (%s - a row of the timeline)", gname.c_str());
+            if (lit("Hide###dgsh", hid)) scr_shot_act(E, 0, -1, disp_where_tick_);
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s %s (a row of the timeline)%s", hid ? "Hidden here. Click - drawn" : "Not drawn", span.c_str(), others ? "\nAnother row of the timeline hides some of them here" : "");
             ImGui::SameLine();
-            if (ImGui::Button("Show###dgss")) act(true, false, 0);
-            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Drawn while this shot runs (%s)", gname.c_str());
-            const float need = ImGui::CalcTextSize("from hereHideShow").x + sty.FramePadding.x * 4 + sty.ItemSpacing.x * 3;
-            if (ImGui::GetItemRectMax().x + sty.ItemSpacing.x + need <= row_r) ImGui::SameLine();
-            ImGui::TextColored(kDim, "from here");
-            ImGui::SameLine();
-            if (ImGui::Button("Hide###dgfh")) act(false, true, 0);
-            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Not drawn from tick %d on, to its next Hide or Show (%s)", scr_tick_, gname.c_str());
-            ImGui::SameLine();
-            if (ImGui::Button("Show###dgfs")) act(false, false, 0);
-            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Drawn from tick %d on, to its next Hide or Show (%s)", scr_tick_, gname.c_str());
-            // 19.11.2026 (S76, the player: "to make the texture one-sided on the picked polygons... just during a cutscene"): only
-            // their front drawn in this shot or from this tick, whatever makes them two-sided (a Two-sided mark, the room's
-            // two-sided texture, the game's own rule: see-through, transparent texels); Off - as the room has it
-            ImGui::TextColored(kDim, "One-sided, in this shot");
-            ImGui::SameLine();
-            if (ImGui::Button("On###dgso")) act(true, true, 1);
+            if (lit("One-sided###dgso", one)) scr_shot_act(E, 1, -1, disp_where_tick_);
             if (ImGui::IsItemHovered())
-                ImGui::SetTooltip("Only their front is drawn while this shot runs: no back, though a mark, their texture\nor see-through makes them two-sided (%s)", gname.c_str());
+                ImGui::SetTooltip("%s %s", one ? "One-sided here. Click - as the room has it" : "Only their front is drawn, whatever makes them two-sided (a mark, their texture, see-through),", span.c_str());
             ImGui::SameLine();
-            if (ImGui::Button("Off###dgsx")) act(true, false, 1);
-            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Their back as the room has it while this shot runs (%s)", gname.c_str());
-            const float need2 = ImGui::CalcTextSize("from hereOnOff").x + sty.FramePadding.x * 4 + sty.ItemSpacing.x * 3;
-            if (ImGui::GetItemRectMax().x + sty.ItemSpacing.x + need2 <= row_r) ImGui::SameLine();
-            ImGui::TextColored(kDim, "from here");
+            if (ImGui::Button("Clear###dgsc")) scr_shot_act(E, 2, 0, disp_where_tick_);
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("As the room has them %s", span.c_str());
             ImGui::SameLine();
-            if (ImGui::Button("On###dgfo")) act(false, true, 1);
-            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Only their front from tick %d on, to its next One-sided key (%s)", scr_tick_, gname.c_str());
-            ImGui::SameLine();
-            if (ImGui::Button("Off###dgfx")) act(false, false, 1);
-            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Their back as the room has it from tick %d on, to its next One-sided key (%s)", scr_tick_, gname.c_str());
+            checkbox("from this tick on###dgst", &disp_where_tick_);
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", "On: from the playhead's tick to the next change of it; off: the whole shot");
         }
     }
     // ---- the rest, folded
@@ -2577,35 +3226,6 @@ void App::scr_body(Loaded& L) {
         if (ImGui::IsItemHovered())
             ImGui::SetTooltip("Ticks a wait of the game's own code stands: an enemy's signal, a voice or a message ending,\n"
                               "an actor arriving - the studio cannot run them. What follows such a wait is marked ~");
-        if (sc) {   // the cutscene's own marks and pieces (over the room's while it runs)
-            bool mk = scr_scene_marks_;
-            if (checkbox(strfmt("Marks for %s###dsmk", sc->id.c_str()).c_str(), &mk)) {
-                scr_scene_marks_ = mk;
-                if (mk) scr_scene_ = (int)(sc - tl.scenes.data());
-            }
-            if (ImGui::IsItemHovered())
-                ImGui::SetTooltip("Marks and Pieces edit this cutscene's own: the game uses them while it runs\n"
-                                  "(its ticks From - To, 0 - its first), over the room's");
-            if (scr_scene_marks_ && scr_scene_ >= 0)
-                if (json* e = scr_scene_entry(D, false)) {
-                    const int len = std::max(0, sc->to - sc->from);
-                    int f = jint(*e, "from", 0), to = jint(*e, "to", len);
-                    ImGui::SameLine();
-                    ImGui::SetNextItemWidth(60);
-                    if (ImGui::InputInt("###dsef", &f, 0, 0)) {
-                        E.hist_next = "Edit Mesh: " + sc->id + " from";
-                        (*e)["from"] = std::clamp(f, 0, len);
-                    }
-                    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Its marks from this tick of the cutscene (0 - its first)");
-                    ImGui::SameLine();
-                    ImGui::SetNextItemWidth(60);
-                    if (ImGui::InputInt("###dset", &to, 0, 0)) {
-                        E.hist_next = "Edit Mesh: " + sc->id + " to";
-                        (*e)["to"] = std::clamp(to, 0, len);
-                    }
-                    if (ImGui::IsItemHovered()) ImGui::SetTooltip("To this tick (%d - its last)", len);
-                }
-        }
         if (!tl.problems.empty() &&
             ImGui::TreeNodeEx(strfmt("What the run met (%d)###dsprob", (int)tl.problems.size()).c_str(), ImGuiTreeNodeFlags_SpanAvailWidth)) {
             for (const std::string& p : tl.problems) ImGui::TextColored(kWarn, "%s", p.c_str());
@@ -2619,6 +3239,162 @@ void App::scr_body(Loaded& L) {
         }
         ImGui::TreePop();
     }
+}
+
+// 13.12.2026 (S125, the player: "in the Script mode these two screens do not come on - on the left the view from the camera, on
+// the right the editor's view... for that you added Play in Edit Mesh, and it is not needed"): the Script page's Timeline on - the
+// run pages through there as Edit Mesh's did: the room as the game has it at the tick (disp_refresh), the game's camera on the left
+// (scr_scene_view), the Script's marks over it on the right; the Timeline off, the text, an event the run never starts - the page's
+// own room again
+// 13.12.2026 (S125, checks) --scn-probe-marks 1|2: on the Script page, paging - the playhead at the first cutscene of the event,
+// Marks for it on (as its box does), Edit Mesh of the room; 2 - back to the Script page, then Trigs. <shot>.marks.txt - the steps
+void App::scn_marks_probe(Loaded& L) {
+    static int step = 0, at = 0;
+    static std::string rep;
+    if (step < 0 || !L.c.is_room || shot_path.empty()) return;
+    auto done = [&] {
+        write_text(u8path(shot_path + ".marks.txt"), rep);
+        step = -1;
+    };
+    auto state = [&](const char* what) {
+        const bool ok = scr_.tl && scr_scene_ >= 0 && scr_scene_ < (int)scr_.tl->scenes.size();
+        const bool for_scene = scr_scene_marks_ && scr_on_ && ok;   // as Edit Mesh's Marks has it (ui_rooms.cpp)
+        rep += strfmt("%s: page %s, paging %d, page through %d, marks for %d, scene %s, tick %d, Marks the scene's %d, play %d, "
+                      "views %d, timeline %d\n", what,
+                      sel_.k == K_SCRIPT ? "Script" : sel_.k == K_DISPLAY ? "Edit Mesh" : sel_.k == K_TRIGS ? "Trigs" : "other",
+                      scn_paged_ ? 1 : 0, scr_on_ ? 1 : 0, scr_scene_marks_ ? 1 : 0, ok ? scr_.tl->scenes[scr_scene_].id.c_str() : "-",
+                      scr_tick_, for_scene ? 1 : 0, scr_play_ ? 1 : 0, pane_shown_ ? 1 : 0, stl_dock_last_ ? 1 : 0);
+        const json &D = L.ed.disp, &S = L.ed.disp_saved;   // the bake's own: changed by the steps?
+        std::string dk;
+        if (D.is_object() && S.is_object()) {
+            for (auto it = D.begin(); it != D.end(); ++it)
+                if (!S.contains(it.key()) || S[it.key()] != it.value()) {
+                    dk += " " + it.key();
+                    const json& a = S.contains(it.key()) ? S[it.key()] : json();
+                    const json& b = it.value();
+                    if (a.is_array() && b.is_array() && a.size() == b.size()) {   // which entry, which of its keys
+                        for (size_t i = 0; i < a.size(); i++)
+                            if (a[i] != b[i] && a[i].is_object() && b[i].is_object()) {
+                                dk += strfmt(" [%d]", (int)i);
+                                for (auto k = b[i].begin(); k != b[i].end(); ++k)
+                                    if (!a[i].contains(k.key())) dk += " +" + k.key() + "=" + k.value().dump().substr(0, 60);
+                                    else if (a[i][k.key()] != k.value()) dk += " ~" + k.key();
+                                for (auto k = a[i].begin(); k != a[i].end(); ++k)
+                                    if (!b[i].contains(k.key())) dk += " -" + k.key();
+                            }
+                    } else
+                        dk += " (" + a.dump().substr(0, 160) + " -> " + b.dump().substr(0, 160) + ")";
+                }
+            for (auto it = S.begin(); it != S.end(); ++it)
+                if (!D.contains(it.key())) dk += " -" + it.key();
+        } else if (D != S)
+            dk = " (not objects)";
+        rep += "  the bake " + std::string(D == S ? "as saved" : "changed:") + dk + "\n";
+    };
+    if (step == 0) {
+        if (frame_no < 40 || sel_.k != K_SCRIPT || !scn_paged_ || !scr_on_ || !scr_.tl) {
+            if (frame_no > 600) {
+                rep += "the Script page never paged through: BAD\n";
+                done();
+            }
+            return;
+        }
+        state("start");
+        rep += strfmt("event %d: ticks %d - %d\n", L.ed.scn_ev, stl_.from, stl_.to);
+        int k = -1;
+        for (int i = 0; i < (int)scr_.tl->scenes.size(); i++) {
+            const VmScene& x = scr_.tl->scenes[(size_t)i];
+            rep += strfmt("cutscene %s: ticks %d - %d\n", x.id.c_str(), x.from, x.to);
+            if (k < 0 && x.to >= stl_.from && x.from <= stl_.to) k = i;
+        }
+        if (k < 0) {
+            rep += "no cutscene in the event\n";
+            done();
+            return;
+        }
+        const VmScene& mid = scr_.tl->scenes[(size_t)k];   // (S125b) its middle: Edit Mesh must keep that tick
+        scr_tick_ = std::clamp((mid.from + mid.to) / 2, stl_.from, std::max(stl_.from, stl_.to));
+        scr_play_ = false;
+        step = 1;
+        at = frame_no;
+        return;
+    }
+    if (step == 1 && frame_no >= at + 8) {
+        state("the playhead at it");
+        select(Sel{sel_.f, K_DISPLAY, -1, -1});   // (S125b) Edit Mesh goes on at the tick (Marks for off)
+        step = 2;
+        at = frame_no;
+        return;
+    }
+    if (step == 2 && frame_no >= at + 30) {
+        state("Edit Mesh");
+        scr_scene_marks_ = true;   // as its box does (Marks for <it>, the shot's panel): the scene under the playhead
+        step = 5;
+        at = frame_no;
+        return;
+    }
+    if (step == 5 && frame_no >= at + 10) {
+        state("Edit Mesh, Marks for on");
+        if (scn_probe_marks_ < 2) {
+            done();
+            return;
+        }
+        select(Sel{sel_.f, K_SCRIPT, -1, -1});
+        step = 3;
+        at = frame_no;
+        return;
+    }
+    if (step == 3 && frame_no >= at + 20) {
+        state("back on the Script page");
+        select(Sel{sel_.f, K_TRIGS, -1, -1});
+        step = 4;
+        at = frame_no;
+        return;
+    }
+    if (step == 4 && frame_no >= at + 10) {
+        state("Trigs");
+        done();
+    }
+}
+
+bool App::scn_page_run(Loaded& L) {
+    ensure_edit(L);
+    RoomEdit& E = L.ed;
+    const bool on = stl_on_ && !E.scn_text && scenario_sync(L) && E.scn_err.empty() && scn_tl_fresh(L) && scr_.tl && stl_.began;
+    if (!on) {
+        if (scn_paged_) {
+            scn_paged_ = false;
+            scr_on_ = false;
+            scr_play_ = false;
+            room_mesh(L, true);
+            scenario_refresh(L);
+        }
+        return false;
+    }
+    if (!scn_paged_) {   // in: no camera of Original through the view, no walk of hers - the run has its Regina
+        if (stl_cam_) stl_camera(false);
+        view_cam_ = -1;
+        view_regina_ = false;
+        view_walk_ = false;
+        disp_key_.clear();
+    }
+    scn_paged_ = true;
+    scr_on_ = true;
+    // the cutscene its shots and groups are of: the one at the playhead, else the first in the event's ticks
+    int want = -1;
+    const std::vector<VmScene>& S = scr_.tl->scenes;
+    for (int i = 0; i < (int)S.size() && want < 0; i++)
+        if (scr_tick_ >= S[i].from && scr_tick_ <= S[i].to) want = i;
+    for (int i = 0; i < (int)S.size() && want < 0; i++)
+        if (S[i].to >= stl_.from && S[i].from <= stl_.to) want = i;
+    if (want != scr_scene_) {
+        scr_scene_ = want;
+        scr_grp_ = -1;
+    }
+    disp_open(L);
+    disp_cut_live(L);
+    if (disp_view_key(L) != disp_key_ || pick_gen_ != disp_pick_gen_) disp_refresh(L, true);
+    return true;
 }
 
 float g_scene_img[4] = {-1, -1, 0, 0};   // --scr-probe: where the scene's view's picture is and its size (its mouse); (S98) --camsplit-probe too
@@ -2788,7 +3564,9 @@ bool App::scr_scene_view(Loaded& L, float w, float h) {
         ImGui::EndChild();
         return true;
     }
+    v3d_scene_.game_on = run && scene_light(L, v3d_scene_, 1);   // 25.12.2026 (S195): My light here too
     fig_commit_to(v3d_scene_, figs_scene_set_);   // 11.11.2026 (S38e): the actors' models as in the free view (Models)
+    scene_lamps_lines(run ? &L : nullptr, v3d_scene_);   // 25.12.2026 (S193): the lamps at the tick
     v3d_scene_.render((int)gw, (int)gh);
     ImGui::SetCursorScreenPos(ImVec2(c0.x + std::floor((w - gw) / 2), c0.y + std::floor((h - gh) / 2)));
     ImGui::Image(ImTextureRef((ImTextureID)(intptr_t)v3d_scene_.texture()), ImVec2(gw, gh), ImVec2(0, 1), ImVec2(1, 0));
@@ -2797,6 +3575,7 @@ bool App::scr_scene_view(Loaded& L, float w, float h) {
     g_scene_img[1] = i0.y;
     g_scene_img[2] = gw;
     g_scene_img[3] = gh;
+    if (run) scene_lamps_bulbs(L, v3d_scene_, i0.x, i0.y, gw, gh);   // (S193)
     // 06.11.2026: Pop out / Back at the top right of the picture (drawn last; the view takes no clicks on it); 07.11.2026: under
     // it Game camera while the view is turned away from the game's camera (clear of the label at any width)
     const float pbw = pop_btn_w(kPopScene), pfh = ImGui::GetFrameHeight();
@@ -2813,6 +3592,7 @@ bool App::scr_scene_view(Loaded& L, float w, float h) {
     const bool hov = ImGui::IsItemHovered() && !ImGui::IsMouseHoveringRect(ImVec2(pb0.x - 3, pb0.y - 2), ImVec2(pb0.x + pbw + 3, pb0.y + pfh + 2)) &&
                      !ImGui::IsMouseHoveringRect(ImVec2(cb0.x - 3, cb0.y - 2), ImVec2(cb0.x + cw + 3, cb0.y + pfh + 2)) &&
                      !(scene_free_ && ImGui::IsMouseHoveringRect(ImVec2(gc0.x - 3, gc0.y - 2), ImVec2(gc0.x + gcw + 3, gc0.y + pfh + 2)));
+    if (hov && sel_.k == K_DISPLAY) view_hov_ = true;   // (S187) the keys of the panel over this view too: Del did nothing here
     if (run && st->letterbox && !scene_free_) {   // the game's bars: 30 of 240 lines above and below (07.11.2026: not on the view turned away)
         const float b = std::floor(gh * 30.0f / 240.0f);
         dl->AddRectFilled(i0, ImVec2(i0.x + gw, i0.y + b), IM_COL32(0, 0, 0, 255));
@@ -2839,7 +3619,7 @@ bool App::scr_scene_view(Loaded& L, float w, float h) {
             ImGui::SetTooltip("The room through the game's camera at the tick: camera %d%s, h %d.\n~ - after a wait of the game's own code, or a camera path the studio guesses",
                               rec >= 0 && rec < (int)cams.size() ? cams[rec].raw[2] : -1, st->cam.scripted ? " by the script" : "", hh);
         else
-            ImGui::SetTooltip("The room through the camera Original looks through (h %d): the cut in front of it, In camera N and Hide here are its.\n"
+            ImGui::SetTooltip("The room through the camera Original looks through (h %d): the cut in front of it is its, and Where: Camera N of the Marks.\n"
                               "Pick it in the panel's list. The view on the right is the studio's own: pick the polygons there or here",
                               hh);
     }
@@ -3964,6 +4744,7 @@ void App::list_probe(Loaded& L) {
     };
     if (list_probe_n_ == 0) {   // the room shown, its work done; Page through on from the room start, the census of it
         if (frame_no < 90 || job_ != nullptr) return;   // (busy() holds the end shot for it)
+        if (!door_in_ready_.load() && frame_no < 3000) return;   // (S143) the doors into the rooms read first: the runs start at hers
         if (!scr_on_) {
             scr_pick(0, std::string());
             scr_tick_ = 0;
@@ -3976,6 +4757,43 @@ void App::list_probe(Loaded& L) {
             }
             return;
         }
+    }
+    if (const char* all = getenv("DCME_LISTS")) {   // 23.12.2026 (S188): "i/n" - the list of every n-th room from the i-th, no view
+        int i0 = 0, m = 1, k = 0;
+        sscanf(all, "%d/%d", &i0, &m);
+        auto nums = [](const std::vector<int>& v) {
+            std::string r;
+            for (int s : v) r += strfmt("%s%d", r.empty() ? "" : ",", s);
+            return r.empty() ? std::string("-") : r;
+        };
+        for (const DiscFile& f : disc_.files) {
+            if (f.cat != "rooms" || f.stream || k++ % std::max(1, m) != i0) continue;
+            load(sel_.f);   // (the room on the page stays in the cache)
+            Loaded* R = load(&f);
+            if (!R || !R->c.is_room || !R->c.room.script_size) continue;
+            scr_start_ = 0;
+            if (!scr_fresh(*R)) {
+                line(f.stem + ": no run");
+                continue;
+            }
+            while (!scr_census(*R) || !scr_cen_) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            const ScrCensus& C = *scr_cen_;
+            const VmWays w = room_ways(R->c.room, R->ed.scn_im, scr_.atoms);
+            line(strfmt("%s: %zu cutscenes, %zu other, %d repeats, %d pieces, %d cameras', %zu start, %d never, %.0f ms, the run %.0f ms", f.stem.c_str(),
+                        C.scenes.size(), C.rest.size(), C.dup, C.pieces, C.cam, C.runs.size(), C.never, C.ms, scr_.ms));
+            for (const ScrCensus::Scene& x : C.scenes) {
+                const ScrCensus::Part* p = C.part_of(x.sub);
+                line(strfmt("  %s %d ticks %d-%d shots %d/%d by %s parts %s twins %zu%s%s%s%s", x.id.c_str(), x.sub, x.from, x.to, x.shots, x.scripted,
+                            nums(x.by).c_str(), nums(x.parts).c_str(), x.twins.size(), x.story.empty() ? "" : (" story " + x.story).c_str(),
+                            p ? strfmt(" run of %d", p->by).c_str() : "", !x.door.empty() ? " door" : "",
+                            x.sub > 0 && x.door.empty() && w.inner(x.sub) && !p ? " INNER" : ""));
+            }
+            line("  other " + nums(C.rest));
+            for (const auto& kv : C.part)
+                if (kv.second.item < 0) line(strfmt("  routine %d in the run of %d%s: no item", kv.first, kv.second.by, kv.second.mash ? "" : ", no presses"));
+        }
+        done();
+        return;
     }
     const int n = ++list_probe_n_;
     ImGuiIO& io = ImGui::GetIO();

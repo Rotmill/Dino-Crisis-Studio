@@ -14,10 +14,13 @@
 #include "camcoll.h"
 #include "convert.h"
 #include "export.h"
+#include "faces.h"
 #include "gltf.h"
+#include "iface_map.h"
 #include "library.h"
 #include "modcheck.h"
 #include "mods_view.h"
+#include "packs.h"
 
 namespace dc {
 
@@ -130,7 +133,7 @@ std::shared_ptr<MmLook> mm_look(Disc& d, const Library& lib, const MmIn& in, std
             const int dep = it.depth();
             if (it->is_directory(e2)) {
                 // the top: folders the game does not read, the cheat packs (_cheats), packages in mods (their own rows)
-                if (dep == 0 && (!known_top(lower(nm)) || (!pack && fs::is_regular_file(p / "mod.json", e2)))) it.disable_recursion_pending();
+                if (dep == 0 && (!known_top(lower(nm)) || (!pack && pack_folder(p)))) it.disable_recursion_pending();
                 else if (nm == ".dcme") {}   // the build's marks: your own files under it (.base) are rows
                 else if (!nm.empty() && nm[0] == '.') it.disable_recursion_pending();
                 else if (dep >= 4) it.disable_recursion_pending();
@@ -348,10 +351,68 @@ std::shared_ptr<MmLook> mm_look(Disc& d, const Library& lib, const MmIn& in, std
             continue;
         }
         if (n < 2) continue;
+        // 22.12.2026 (S187d, the player: "in the studio we change the map's colours, and so it can be put in as a mod"): the colors the
+        // game's code paints the map screen with - one row, the names of those changed
+        if (n == 4 && lname == "colors.txt" && top == "textures" && f.low[1] == "ui" && f.low[2] == "map") {
+            UiColors cols;
+            ui_colors_read(f.p, cols);
+            std::string names;
+            for (const UiColor& c : ui_map_colors())
+                if (cols.count(c.id)) names += (names.empty() ? "" : ", ") + std::string(c.name);
+            if (names.empty()) continue;
+            MmRow& r = row("U|" + f.slash, fresh);
+            r.group = MMG_TEXTURES;
+            r.kind = MMK_UI_COLORS;
+            r.files = {f.p};
+            r.label = "Colors";
+            r.hint = names;
+            r.path = {"Interface: map screen"};
+            continue;
+        }
+        // 15.12.2026 (S140, the audit 15.12 Sh4): the Interface's pictures (textures\ui\map\<id>.png, ui_iface.cpp) - a row each; the
+        // game takes them through textures\index.txt after the build (Show: the element on the Interface's page)
+        if (n == 4 && f.ext == ".PNG" && top == "textures" && f.low[1] == "ui" && (f.low[2] == "map" || f.low[2] == "icons")) {
+            const std::string id = name.substr(0, name.size() - 4);
+            const bool icon = f.low[2] == "icons";   // 16.12.2026 (S150): the items' icons (textures\ui\icons\<id>.png)
+            const UiTex* ut = icon ? ui_icon_texture(id) : ui_map_texture(id);
+            if (!ut) continue;
+            MmRow& r = row("U|" + f.slash, fresh);
+            r.group = MMG_TEXTURES;
+            r.kind = MMK_UI;
+            r.id = id;
+            r.build = true;
+            r.files = {f.p};
+            r.label = ut->name;
+            r.hint = icon ? "an item icon" : "a picture of the map screen";
+            r.path = {icon ? "Interface: item icons" : "Interface: map screen"};
+            continue;
+        }
+        // 25.12.2026 (S191): the contours of an animated face, changed (or not to be read: its Revert takes it away)
+        if (n == 3 && top == "characters" && face_of_name(f.p)) {
+            std::vector<FaceChange> ch;
+            std::string err;
+            const LibActor* a = actor_of(f.parts[1]);
+            if (!a || (face_file_changes(f.p, ch, err) && ch.empty())) continue;
+            MmRow& r = row("F|" + f.slash, fresh);
+            r.group = MMG_TEXTURES;
+            r.kind = MMK_FACE;
+            r.f = a->at.f;
+            r.a = a->at.part;
+            r.id = face_of_name(f.p)->id;   // (S192) its page of the section Faces: the face, a costume changed
+            r.b = ch.empty() ? 0 : ch[0].costume;
+            r.build = true;
+            r.files = {f.p};
+            r.label = "Face contours";
+            r.hint = err;
+            for (const FaceChange& c : ch) r.hint += (r.hint.empty() ? "" : "; ") + strfmt("costume %d: ", c.costume) + c.parts;
+            r.path = {f.parts[0] + "\\" + f.parts[1]};
+            continue;
+        }
         // ---- textures: tp*.png with other pixels than the game's (the check: a window of the file of its folder)
         if (n == 3 && f.ext == ".PNG" && lname.rfind("tp", 0) == 0) {
             if (!chk->tex.count(f.slash)) continue;
-            const DiscFile* owner = texture_folder_owner(d, lib, top, f.parts[1]);
+            const LibTex* look = lib.later_look(top, f.parts[1], name);   // (S192) another look of a model: its own file and part
+            const DiscFile* owner = look ? look->f : texture_owner(d, lib, top, f.parts[1], name);
             if (!owner) continue;
             MmRow& r = row("T|" + f.slash, fresh);
             r.kind = MMK_TEX;
@@ -360,7 +421,8 @@ std::shared_ptr<MmLook> mm_look(Disc& d, const Library& lib, const MmIn& in, std
             r.build = true;
             r.files = {f.p};
             r.label = name;
-            if (top == "characters") { if (const LibActor* a = lib.actor(f.parts[1])) r.a = a->at.part; }
+            if (look) r.a = look->part;
+            else if (top == "characters") { if (const LibActor* a = lib.actor(f.parts[1])) r.a = a->at.part; }
             else if (top == "weapons" || top == "items" || top == "doors") { if (const LibMesh* m = lib.mesh(f.parts[1])) r.a = 10000 + m->at.part; }
             if ((top == "rooms" || top == "textures") && owner->cat == "rooms") {
                 r.group = MMG_ROOMS;
@@ -390,6 +452,7 @@ std::shared_ptr<MmLook> mm_look(Disc& d, const Library& lib, const MmIn& in, std
                 int part = -1;
                 for (int k = 0; k < 11; k++)
                     if (lname == part_files[k]) part = k == 7 ? 6 : k == 8 ? 11 : k == 9 ? 12 : k == 10 ? 13 : k;
+                if (lname == "light.dclm" || lname == "shade.dcao") part = 11;   // 16.12.2026 (S159): the room's light map for the game, with its lights; (S199) its contact shadows
                 if (part >= 0) {
                     MmRow& r = row(strfmt("R|%s|%d", upper(rf->stem).c_str(), part), fresh);
                     r.group = MMG_ROOMS;

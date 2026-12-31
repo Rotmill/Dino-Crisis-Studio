@@ -15,6 +15,8 @@
 #include "anim_packs.h"
 #include "i18n.h"
 #include "placement.h"
+#include "faces.h"       // (S191) face_index_tail
+#include "iface_map.h"   // (S191) ui_map_open
 #include "script.h"
 #include "synth.h"
 #include "ui_names.h"
@@ -203,7 +205,7 @@ std::string pick_replace_dialog(SDL_Window* w, int kind, const std::string& star
     DWORD opt = 0;
     dlg->GetOptions(&opt);
     dlg->SetOptions(opt | FOS_FORCEFILESYSTEM | FOS_FILEMUSTEXIST);
-    const bool model = kind == 1, pic = kind >= 2 && kind <= 4, snd = kind >= 5 && kind <= 7;
+    const bool model = kind == 1, pic = (kind >= 2 && kind <= 4) || kind == 9, snd = kind >= 5 && kind <= 7;   // (S140) 9 an Interface picture
     dlg->SetTitle(model ? L"Your model instead of the game's" : pic ? L"Your picture instead of the game's"
                   : snd ? L"Your sound instead of the game's" : L"Your movie instead of the game's");
     COMDLG_FILTERSPEC ms[] = {{L"Models (*.gltf, *.glb, *.fbx, *.obj)", L"*.gltf;*.glb;*.fbx;*.obj"}, {L"*.*", L"*.*"}};
@@ -236,8 +238,10 @@ std::string pick_replace_dialog(SDL_Window* w, int kind, const std::string& star
     return out;
 }
 
-// 08.11.2026 (S23): a file of the mod into the Recycle Bin (Replace and Revert to game: it can be taken back from there)
-bool to_recycle_bin(const fs::path& p) {
+// 08.11.2026 (S23): a file of the mod into the Recycle Bin (Replace and Revert to game: it can be taken back from there).
+// 14.12.2026 (S131, Game modes' Delete): a folder too, whole; nuke_warning - what cannot go there (no Recycle Bin on its drive,
+// too big for it) Windows asks about before deleting it for good, and its No leaves it where it is (false)
+bool to_recycle_bin(const fs::path& p, bool nuke_warning) {
     std::error_code ec;
     if (!fs::exists(p, ec)) return true;
     std::wstring from = fs::absolute(p, ec).wstring();
@@ -247,6 +251,10 @@ bool to_recycle_bin(const fs::path& p) {
     op.wFunc = FO_DELETE;
     op.pFrom = from.c_str();
     op.fFlags = FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI;
+    if (nuke_warning) {
+        op.fFlags = (FILEOP_FLAGS)(op.fFlags | FOF_WANTNUKEWARNING);
+        op.hwnd = GetActiveWindow();   // the question over the studio's window
+    }
     const int r = SHFileOperationW(&op);
     return r == 0 && !op.fAnyOperationsAborted && !fs::exists(p, ec);
 }
@@ -320,6 +328,7 @@ void App::load_settings() {
             set_.model_format = std::max(0, std::min(2, j.value("model_format", 0)));
             set_.anim_pack = j.value("anim_pack", std::string("all"));
             set_.work = j.value("work", std::string());
+            set_.mode = j.value("mode", std::string());   // 13.12.2026 (S124): the game mode worked in
             set_.texts_csv = j.value("texts_csv", std::string());
             set_.bake = j.value("bake", std::string());
             set_.game = j.value("game", std::string());   // 11.11.2026 (S37n): the game Test in game starts
@@ -357,15 +366,87 @@ void* win_owner(void* w) {
     return w ? (void*)GetWindow((HWND)w, GW_OWNER) : nullptr;
 }
 
+// 22.12.2026 (S183): ui.h
+void App::window_note() {
+    const HWND h = hwnd_of(win_);
+    WINDOWPLACEMENT p{};
+    p.length = sizeof p;
+    if (!win_shown_ || !h || !GetWindowPlacement(h, &p)) return;
+    const RECT& r = p.rcNormalPosition;
+    if (r.right - r.left < 300 || r.bottom - r.top < 200) return;
+    const bool mx = p.showCmd == SW_SHOWMAXIMIZED || (p.showCmd == SW_SHOWMINIMIZED && (p.flags & WPF_RESTORETOMAXIMIZED));
+    if (!set_.ui.is_object()) set_.ui = json::object();
+    set_.ui["window"] = {(int)r.left, (int)r.top, (int)r.right, (int)r.bottom, mx ? 1 : 0};
+}
+
+void App::window_show() {
+    const HWND h = hwnd_of(win_);
+    if (h && set_.ui.is_object() && set_.ui.contains("window") && set_.ui["window"].is_array() && set_.ui["window"].size() == 5) {
+        int v[5] = {};
+        bool ok = true;
+        for (int i = 0; i < 5; i++) {
+            ok = ok && set_.ui["window"][i].is_number_integer();
+            if (ok) v[i] = set_.ui["window"][i].get<int>();
+        }
+        const RECT r{v[0], v[1], v[2], v[3]};
+        // its screen is there still, a strip of its title on it (a screen taken off: in the middle of the first one, as new)
+        const RECT top{v[0] + 40, v[1], v[2] - 40, v[1] + 30};
+        if (ok && r.right - r.left >= 300 && r.bottom - r.top >= 200 && MonitorFromRect(&top, MONITOR_DEFAULTTONULL)) {
+            WINDOWPLACEMENT p{};
+            p.length = sizeof p;
+            p.showCmd = v[4] ? SW_SHOWMAXIMIZED : SW_SHOWNORMAL;
+            p.ptMinPosition = p.ptMaxPosition = POINT{-1, -1};
+            p.rcNormalPosition = r;
+            SetWindowPlacement(h, &p);
+            // on a screen of another scale than the first one's SDL keeps the inside of the window as it was made, not its size: 2 x 8
+            // dots less at every start. There now - the size asked again
+            WINDOWPLACEMENT q{};
+            q.length = sizeof q;
+            if (GetWindowPlacement(h, &q) && memcmp(&q.rcNormalPosition, &r, sizeof r)) SetWindowPlacement(h, &p);
+        }
+    }
+    SDL_ShowWindow(win_);
+    win_shown_ = true;
+}
+
+bool App::out_of_sight() const {
+    const HWND h = win_ ? hwnd_of(win_) : nullptr;
+    if (!h || !IsIconic(h)) return false;   // (not by SDL's flag: a window started minimized has none)
+    for (const PopWin& p : pop_)   // the panel's windows are the studio's own: minimized with it
+        if (p.on && !p.owned && p.win)
+            if (SDL_Window* w = SDL_GetWindowFromID(p.win); w && !IsIconic(hwnd_of(w))) return false;
+    return true;
+}
+
+bool App::at_work() { return busy() || lights_maps_busy() || audio_.playing() || vplay_; }
+
 void App::save_settings() {
     if (!shot_path.empty()) return;   // проверочные запуски настройки не трогают
+    window_note();
     json j = {{"image", set_.image}, {"base", set_.base}, {"mods", set_.mods}, {"lang", g_lang}, {"model_format", set_.model_format},
-              {"anim_pack", set_.anim_pack}, {"work", set_.work}, {"texts_csv", set_.texts_csv}, {"bake", set_.bake},
+              {"anim_pack", set_.anim_pack}, {"work", set_.work}, {"mode", set_.mode}, {"texts_csv", set_.texts_csv}, {"bake", set_.bake},
               {"game", set_.game}, {"ui", set_.ui}};
-    write_text(settings_dir_ / "settings.json", j.dump(1));
+    write_text(settings_dir_ / "settings.json", j.dump(1), WF_DISK);
 }
 
 // ---------------------------------------------------------------- старт
+// 22.12.2026 (S183, the player: "old copies of the quicksaves - remove them too, what is it for?"): Ask the game (off since S93) asked from
+// a copy of each quicksave it had met, calc\saves\<8 hex digits>.dcss with its .story, 5-12 MB each: over a gigabyte in the end. Only the
+// names it made itself go, the folder too once it is empty; the player's own quicksaves are the game's, never here
+static void calc_saves_out(const fs::path& dir) {
+    std::error_code ec;
+    std::vector<fs::path> old;
+    for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
+        const std::string n = path_u8(it->path().filename());
+        bool ours = n.size() > 8 && (n.compare(8, std::string::npos, ".dcss") == 0 || n.compare(8, std::string::npos, ".dcss.story") == 0);
+        for (int i = 0; ours && i < 8; i++) ours = (n[i] >= '0' && n[i] <= '9') || (n[i] >= 'A' && n[i] <= 'F');
+        std::error_code e2;
+        if (ours && it->is_regular_file(e2)) old.push_back(it->path());
+    }
+    for (const fs::path& p : old) fs::remove(p, ec);
+    if (!old.empty()) fs::remove(dir, ec);   // empty now (else it stays)
+}
+
 bool App::init(SDL_Window* win, int argc, char** argv) {
     win_ = win;
     load_settings();
@@ -441,6 +522,20 @@ bool App::init(SDL_Window* win, int argc, char** argv) {
             calc_home_ = u8path(sm_probe_) / "calc";       // Ask the game's bakes and answers there, not the player's
             continue;
         }
+        if (a == "--doubles-bake" && i + 1 < argc) {   // 21.12.2026 (S180): --select STxxx --item display --bake-over <a copy> - the doubles
+            dbl_bake_ = argv[++i];                       // into every bake of that RoomBake (--doubles-dry: none written)
+            calc_home_ = u8path(dbl_bake_) / "calc";     // Ask the game's bakes and answers there, not the player's
+            continue;
+        }
+        if (a == "--doubles-dry") {
+            dbl_dry_ = true;
+            continue;
+        }
+        if (a == "--late-body-list" && i + 1 < argc) {   // 21.12.2026 (S181): --select STxxx --item display --bake-over <a copy> - every
+            lbody_list_ = argv[++i];                      // room's body of a later state into <dir>\late_body.txt (nothing written)
+            calc_home_ = u8path(lbody_list_) / "calc";    // Ask the game's bakes and answers there, not the player's
+            continue;
+        }
         if (a == "--bakeview-cam" && i + 1 < argc) {   // 03.12.2026 (S103): the probe's camera by its number (ST100: 1)
             bview_cam_ = atoi(argv[++i]);
             continue;
@@ -480,6 +575,14 @@ bool App::init(SDL_Window* win, int argc, char** argv) {
             scr_probe_still_ = true;
             continue;
         }
+        if (a == "--scn-probe-marks" && i + 1 < argc) {   // 13.12.2026 (S125): Marks for the event's cutscene, Edit Mesh (checks)
+            scn_probe_marks_ = atoi(argv[++i]);
+            continue;
+        }
+        if (a == "--scn-probe-actor" && i + 1 < argc) {   // 13.12.2026 (S125): the drag probe at actor K of the run (checks)
+            scn_probe_actor_ = atoi(argv[++i]);
+            continue;
+        }
         if (a == "--scr-tick" && i + 1 < argc) {   // 13.11.2026 (S54): --scr-probe's look at that tick
             scr_probe_tick_ = atoi(argv[++i]);
             continue;
@@ -513,6 +616,26 @@ bool App::init(SDL_Window* win, int argc, char** argv) {
             cr_probe_ = argv[++i];
             continue;
         }
+        // 13.12.2026 (S124): the game mode to work in ("-" none; checks), the game modes' check (its log; its own RoomBake beside
+        // it) and the public studio's way for it (a mode is a package of mods) - apart from the chain below (the compiler's limit
+        // of nested blocks)
+        if (a == "--mode" && i + 1 < argc) {
+            set_.mode = argv[++i];
+            continue;
+        }
+        if (a == "--modes-probe" && i + 1 < argc) {
+            modes_probe_ = argv[++i];
+            bake_over_ = u8path(modes_probe_).parent_path() / "RoomBake";
+            continue;
+        }
+        if (a == "--modes-public") {
+            pb_public_ = true;
+            continue;
+        }
+        if (a == "--mods-read-probe" && i + 1 < argc) {   // 13.12.2026 (S127): the mods folder the game reads (checks)
+            mr_probe_ = argv[++i];
+            continue;
+        }
         if (a == "--game" && i + 1 < argc) {   // 11.11.2026 (S37n): the game Test in game starts (an .exe or a .bat)
             set_.game = argv[++i];
             game_arg_ = true;
@@ -535,6 +658,15 @@ bool App::init(SDL_Window* win, int argc, char** argv) {
             room_map_req_ = true;
             continue;
         }
+        if (a == "--lights-copy" && i + 1 < argc) {   // 17.12.2026 (S166): "ST10E>ST114;ST303>ST703" - rooms' lights pasted (the checks)
+            lxc_.req = argv[++i];
+            continue;
+        }
+        if (a == "--view-eye" && i + 1 < argc) {   // 13.12.2026 (S125c): a room view from eye x,y,z to x,y,z (the room's mm, Y down; --shot)
+            view_eye_on_ = sscanf(argv[++i], "%f,%f,%f,%f,%f,%f", &view_eye_[0], &view_eye_[1], &view_eye_[2], &view_eye_[3], &view_eye_[4],
+                                  &view_eye_[5]) == 6;
+            continue;
+        }
         if (a == "--split-probe" && i + 1 < argc) {   // 09.11.2026 (S29): --select STxxx --item display - the gap between the two views
             split_probe_ = argv[++i];
             continue;
@@ -546,6 +678,10 @@ bool App::init(SDL_Window* win, int argc, char** argv) {
         if (a == "--dec-probe" && i + 1 < argc) {   // 09.11.2026 (S28): --select STxxx --item display - the rules' decisions of its saves
             dec_probe_ = argv[++i];
             calc_.keep(true);   // the game's answers stay for zf_decisions.py to compare (settings folder calc\q)
+            continue;
+        }
+        if (a == "--bake-over" && i + 1 < argc) {   // 16.12.2026 (S159, checks): the studio's RoomBake is that folder (never the real one)
+            bake_over_ = u8path(argv[++i]);
             continue;
         }
         if (a == "--lights-probe" && i + 1 < argc) {   // 09.11.2026 (S32): --select STxxx --item lights - the lamps read, edited, saved, reverted
@@ -633,6 +769,14 @@ bool App::init(SDL_Window* win, int argc, char** argv) {
             sp_room_ = argv[++i];
             continue;
         }
+        if (a == "--dino-start-probe" && i + 1 < argc) {   // 14.12 (S132): --item room - an added dinosaur's start (ai), the raptor's Start
+            ds_probe_ = argv[++i];
+            continue;
+        }
+        if (a == "--queue-probe" && i + 1 < argc) {   // 14.12 (S133): --item room - dinosaurs over the 10 actor slots in the creature queue
+            qu_probe_ = argv[++i];
+            continue;
+        }
         if (a == "--shot" && i + 1 < argc) shot_path = argv[++i];
         else if (a == "--frames" && i + 1 < argc) shot_after = atoi(argv[++i]);
         else if (a == "--select" && i + 1 < argc) start_select_ = argv[++i];
@@ -644,7 +788,6 @@ bool App::init(SDL_Window* win, int argc, char** argv) {
         else if (a == "--do-export" && i + 1 < argc) do_export_ = argv[++i];
         else if (a == "--do-convert") do_convert_ = true;
         else if (a == "--hd-import" && i + 1 < argc) do_hd_import_.push_back(argv[++i]);   // 31.10: an HD texture pack, then Convert all
-        else if (a == "--zip-check" && i + 2 < argc) { zip_req_dir_ = argv[++i]; zip_req_out_ = argv[++i]; show_packs_ = true; }   // 31.10
         else if (a == "--export-folder" && i + 1 < argc) do_export_folder_ = argv[++i];
         else if (a == "--export-pick") do_export_pick_ = true;
         else if (a == "--no-cull" || (a == "--view-look" && i + 1 < argc)) {   // (S37k) --view-look 0-3: the room's look (one branch:
@@ -703,7 +846,6 @@ bool App::init(SDL_Window* win, int argc, char** argv) {
         else if (a == "--twin-probe" && i + 1 < argc) tw_probe_ = argv[++i];      // 07.11: --item display - Page through whole, Show all, a click on twins, the choice
         else if (a == "--shot-probe" && i + 1 < argc) shot_probe_ = argv[++i];    // 07.11: --item display - the shots of a scene, a cut shape, a group's keys, the bake
         else if (a == "--scene-probe" && i + 1 < argc) scene_probe_ = argv[++i];  // 07.11: --item display - the scene view at each shot of the cutscene
-        else if (a == "--rules-probe" && i + 1 < argc) rules_probe_ = argv[++i];  // 06.11: --item display - the rules' lists, `of` under its rule
         else if (a == "--scr-probe" && i + 1 < argc) scr_probe_ = argv[++i];     // 06.11 (R5/R6): --item display - the script tick by tick
         else if (a == "--scr-sub" && i + 1 < argc) scr_probe_sub_ = atoi(argv[++i]);
         else if (a == "--pop" && i + 1 < argc) {   // 06.11.2026: the views in their own windows from the start (checks)
@@ -732,8 +874,7 @@ bool App::init(SDL_Window* win, int argc, char** argv) {
             regina_probe_ = (regina_probe_n_ = sscanf(argv[++i], "%f,%f,%f,%f", &regina_probe_at_[0], &regina_probe_at_[1], &regina_probe_at_[2],
                                                       &regina_probe_at_[3])) >= 2;
         else if (a == "--packs" || a == "--mymod") {   // 15.11.2026 (S66): --mymod - the My mod window open (--shot); one branch
-            if (a == "--packs") show_packs_ = true;     // for the two: the compiler takes no longer chain of else-if (C1061)
-            else show_mymod_ = mm_want_ = true;
+            show_packs_ = mm_want_ = true;   // for the two: the compiler takes no longer chain of else-if (C1061); (S187) one window
         }                       // 10.10: the mod packages window open (--shot)
         else if (a == "--cheats") show_cheats_ = true;                     // 01.11.2026 (item 21): the Cheats window open (--shot)
         else if (a == "--cheats-game" && i + 1 < argc) cheats_game_arg_ = argv[++i];   // 01.11: a test game folder for the cheats
@@ -778,26 +919,19 @@ bool App::init(SDL_Window* win, int argc, char** argv) {
         else if (a == "--work" && i + 1 < argc) set_.work = argv[++i];     // 10.10: the package to work in (checking runs)
         else if (a[0] != '-') img = a;
     }
+    if (set_.mode == "-") set_.mode.clear();
+    mode_apply();   // 13.12.2026 (S124): the game mode worked in (ui_modes.cpp) - the work folder, the layers, the build's layers
     if (!shot_path.empty() && shot_after <= 0) shot_after = 20;
     // 03.12.2026 (S99, checks only): the old checks of the Cameras page keep that page (a room's Cameras is its Edit Mesh else)
     cams_page_keep_ = start_item_.rfind("cams", 0) == 0 || cam_probe_ >= 0 || cam_keys_ >= 0 || units_probe_ > 0 || !cams_walk_.empty() ||
                       manip_arg_.rfind("cam", 0) == 0 || regina_probe_ || !crawl_dir_.empty();
-    // 13.11.2026 (S56, checks only): a --shot run takes rooms marked Problem from DCME_PROBE_PROBLEM ("204,10D") into the
-    // settings in memory, as DCME_POLY_REC; a --shot run never writes the settings (save_settings)
-    if (!shot_path.empty())
-        if (const char* pp = getenv("DCME_PROBE_PROBLEM"))
-            for (size_t i = 0, j = 0, n = strlen(pp); i <= n; i = j + 1) {
-                j = i;
-                while (j < n && pp[j] != ',') j++;
-                if (j > i) room_problem_put(std::string(pp + i, j - i), true);
-            }
     if (!shot_path.empty())   // (S56, checks only) with --room-map: the 3D view of block N (0: Floor 1)
         if (const char* m3 = getenv("DCME_PROBE_MAP3D")) {
             map_3d_ = true;
             map_lv_want_ = atoi(m3);
         }
     // 15.11.2026 (S65, checks only): a --shot run opens a room on Actors as before (the checks count on it), not on the page the
-    // settings keep - but for DCME_PROBE_ROOM_PAGE ("display"): that page into the settings in memory, as DCME_PROBE_PROBLEM
+    // settings keep - but for DCME_PROBE_ROOM_PAGE ("display"): that page into the settings in memory, as DCME_POLY_REC
     if (!shot_path.empty()) {
         const char* rp = getenv("DCME_PROBE_ROOM_PAGE");
         room_page_on_ = rp && *rp;
@@ -808,7 +942,9 @@ bool App::init(SDL_Window* win, int argc, char** argv) {
     }
     if (img.empty()) img = set_.image;
     if (!img.empty()) open_image(img);
-    if (!start_select_.empty() && disc_.is_open()) {
+    if (!start_select_.empty() && disc_.is_open() && start_select_.rfind("page:", 0) == 0)
+        pick_folder(start_select_);   // 15.12.2026 (S140): --select page:<key> - a page of the tree (page:ui:map/<id> - a map picture)
+    else if (!start_select_.empty() && disc_.is_open()) {
         const DiscFile* f = disc_.find(start_select_.find('.') == std::string::npos ? start_select_ + ".DAT" : start_select_);
         if (!f) f = disc_.find(start_select_);
         if (!f) for (auto& x : disc_.files) if (x.stem == upper(start_select_)) f = &x;
@@ -840,29 +976,34 @@ bool App::init(SDL_Window* win, int argc, char** argv) {
                         s.b = L->c.actors[s.a].motion_sets[0] * 10000 + std::max(0, s.b);
                 }
             }
-            if (start_item_ == "room") room_open(f);   // 08.11.2026 (S22a): --item room - as a click on the room in Library
+            if (start_item_ == "room") room_open(f);   // 08.11.2026 (S22a): --item room - the Room tab with it (as a room picked on the Map)
             else select(s);
         }
     }
+    // 22.12.2026 (S183): the last room again, on the page rooms open on (a checking run: only by DCME_PROBE_LAST_ROOM)
+    if (start_select_.empty() && !start_texts_ && !room_map_req_ && disc_.is_open()) {
+        const char* pr = getenv("DCME_PROBE_LAST_ROOM");
+        std::string st = shot_path.empty() && set_.ui.is_object() && set_.ui.contains("last_room") && set_.ui["last_room"].is_string()
+                             ? set_.ui["last_room"].get<std::string>()
+                             : pr ? std::string(pr) : std::string();
+        for (const DiscFile& x : disc_.files)
+            if (!st.empty() && x.cat == "rooms" && !x.stream && x.stem == st) {
+                room_open(&x);
+                break;
+            }
+    }
     if (start_texts_ && disc_.is_open()) pick_folder(kPageTexts);   // 31.10.2026: --all-texts
     if (room_map_req_ && disc_.is_open()) { pick_folder(kPageMap); map_want_ = true; }   // 01.11.2026: --room-map
+    if (const char* co = getenv("DCME_PROBE_CALC_OUT")) calc_saves_out(u8path(co));   // (checks) that folder's
+    else if (shot_path.empty() && !calc_on_) std::thread(calc_saves_out, calc_home() / "saves").detach();
     last_ticks_ = SDL_GetPerformanceCounter();
     return true;
 }
 
 // mods\names.txt — каждый меш игры по имени: glTF под этим именем в mods игра берёт сама при запуске (dc_meshrep.cpp)
-void App::write_names() {
-    names_done_ = true;
-    const fs::path m = mods_root();
-    std::error_code ec;
-    if (set_.mods.empty()) return;   // only into the game's own mods folder
-    if (!fs::is_directory(m, ec)) return;
-    const std::string t = lib_.names_text();
-    Bytes cur;
-    if (read_file(m / "names.txt", cur) && std::string(cur.begin(), cur.end()) == t) return;
-    write_text(m / "names.txt", t);
-}
-
+// 15.12.2026 (S140, the player: "the subfolders of mods are useless... just junk"; the game 15.12: the list moved into the game's
+// folder, data\names.txt, the installer writes it): the studio writes it into the mods folder at its start no more. --names below
+// (rebuild.ps1's step 2) writes the payload's mods\names.txt; the installer puts it into data
 int App::names_only(int argc, char** argv) {
     wchar_t exe[MAX_PATH];
     if (GetModuleFileNameW(nullptr, exe, MAX_PATH)) exe_dir_ = path_u8(fs::path(exe).parent_path());
@@ -887,13 +1028,16 @@ int App::names_only(int argc, char** argv) {
     lib_.build(disc_);
     std::error_code ec;
     fs::create_directories(u8path(mods), ec);
-    return write_text(u8path(mods) / "names.txt", lib_.names_text()) ? 0 : 3;
+    return write_text(u8path(mods) / "names.txt", lib_.names_text(), WF_DISK) ? 0 : 3;
 }
 
 void App::shutdown() {
     log_.cancel = true;
     if (job_ && job_->joinable()) job_->join();
     if (lib_job_ && lib_job_->joinable()) lib_job_->join();
+    tl_stop_ = true;   // 15.12.2026 (S142): All textures' list stops reading
+    if (tl_job_ && tl_job_->joinable()) tl_job_->join();
+    tix_halt(false);   // 15.12.2026 (S146): textures\index.txt's run stops
     if (door_in_job_ && door_in_job_->joinable()) door_in_job_->join();
     if (tx_job_ && tx_job_->joinable()) tx_job_->join();
     if (map_job_ && map_job_->joinable()) map_job_->join();
@@ -903,6 +1047,7 @@ void App::shutdown() {
     find_stop();          // 09.11.2026 (S25): the reading of Find in game
     map_level_reset();    // 09.11.2026 (S33): the map's 3D level (its thread, its pictures while GL is there)
     lights_game_stop();   // 10.11.2026 (S37j): Lit "As in the game" - its bakes
+    faces_stop();         // 25.12.2026 (S192): the faces read, the face alive
     mods_free();
     free_image();
     tex_pics_free();
@@ -928,19 +1073,29 @@ void App::on_drop(const char* path) {
         }
         return;
     }
+    // 15.12.2026 (S140, the audit 15.12 Sh1; the player: "Group A"): a picture, a model, a WAV or an MP4 dropped on the window is
+    // never a disc image - it closed the open disc (Disc::open closes the old one first, then finds no iso9660 in it). It replaces
+    // what is picked, as Replace... with that file; nothing it fits picked - one line, the disc stays open (ui_replace.cpp)
+    if (const int dk = drop_kind(p)) {
+        drop_replace(path, dk);
+        return;
+    }
     open_image(path);
 }
 
 void App::open_image(const std::string& path) {
     // 01.11.2026: the rooms of this image hold changes not saved - the box asks first (save / don't save / cancel)
-    if (!image_asked_ && disc_.is_open() && (unsaved_rooms() || texts_dirty() || tables_dirty())) {
+    if (!image_asked_ && disc_.is_open() && unsaved_all() > 0) {
         ask_image_ = path;
         quit_ask_ = true;
         return;
     }
     image_asked_ = false;
+    lights_game_reset();   // (S182) the bakes of the old image's rooms
     select(Sel());
     tex_pics_free();
+    tix_halt(true);   // 15.12.2026 (S146): textures\index.txt's run and what it kept are the old image's
+    faces_stop();     // 25.12.2026 (S192): the faces hold files of the old image
     if (lib_job_ && lib_job_->joinable()) lib_job_->join();   // каталог прежнего образа достраивается — дождаться
     // 31.10.2026: the doors (Test in game) and the texts (All texts) of the old image go: read again from the new one
     if (door_in_job_ && door_in_job_->joinable()) door_in_job_->join();
@@ -948,12 +1103,18 @@ void App::open_image(const std::string& path) {
     door_in_ready_ = false;
     test_req_ = TestReq();   // 01.11.2026: a test waiting - its room is of the old image
     test_after_build_ = false;
+    convert_pending_.clear();
+    mod_later_ = MOD_NONE;
     {
         std::lock_guard<std::mutex> lk(door_in_mu_);
         door_in_.clear();
+        door_ins_.clear();
     }
+    scr_roster_.clear();
     texts_reset();
     tables_reset();   // 02.11.2026 (4.2.18): the program's tables of the old image
+    item_pics_.clear();   // (S187, the review) the items' pictures: files of the old disc (DiscFile*)
+    item_pics_of_.clear();
     // 02.11.2026 (4.2 rest, b2b fixes): the songs of Room music hold files of the old disc (DiscFile*) and values of its program,
     // the names of the key item flags its items: read again from the new one
     blk_tunes_ok_ = false;
@@ -1014,8 +1175,15 @@ void App::open_image(const std::string& path) {
         return;
     }
     status_.clear();
-    if (!disc_.dino_crisis) status_ = T("Not Dino Crisis (USA)?", "Не похоже на Dino Crisis (USA)");
+    if (!disc_.dino_crisis) status_ = T("Not Dino Crisis?", "Не похоже на Dino Crisis");
+    // 16.12.2026 (S157): another version of the game - its rooms, models, textures, sounds, movies, (S191) the interface as on any disc;
+    // the program's tables (doors, items, its texts) the studio reads on USA v1.1 only
+    else if (!disc_.v11)
+        status_ = (disc_.version_name.empty() ? std::string("Dino Crisis, a version the studio does not know") : disc_.version_name) +
+                  T(": the program's tables (doors, items, its texts) - on USA v1.1 only",
+                    ": таблицы программы (двери, предметы, её тексты) - только на USA v1.1");
     load_exe(disc_);
+    ui_map_open(disc_);   // (S191) the map screen and its pictures, whatever the version
     set_.image = path;
     save_settings();
     start_library();
@@ -1034,7 +1202,8 @@ Loaded* App::load(const DiscFile* f) {
             for (int pass = 0; pass < 2 && old == cache_.end(); pass++)
                 for (auto i = cache_.begin(); i != cache_.end(); ++i) {
                     const RoomEdit& e = i->second->ed;
-                    if (i->first == sel_.f || e.unsaved() || (e.disp_on && e.disp != e.disp_saved) || (pass == 0 && !e.undo.empty())) continue;
+                    // 17.12.2026 (S166): a room lights were pasted into stays (its Undo: the lights before)
+                    if (i->first == sel_.f || e.unsaved() || e.keep || (e.disp_on && e.disp != e.disp_saved) || (pass == 0 && !e.undo.empty())) continue;
                     if (old == cache_.end() || i->second->used < old->second->used) old = i;
                 }
             if (old == cache_.end()) break;
@@ -1113,7 +1282,22 @@ void App::select(const Sel& s0) {
     if (s.k != K_PTEX || s.f != tex_face_.f || s.a != tex_face_.part) tex_face_ = TexFace();
     if (s.k != K_PTEX || s.f != tex_mark_f_ || s.a != tex_mark_part_) { tex_mark_f_ = nullptr; tex_mark_part_ = tex_mark_ = -1; }
     if (s == sel_) return;
+    if (s.f && s.f != sel_.f) {   // 27.12.2026 (S204): a room in memory picked again - its lights as their file has them now, before anything takes them
+        const auto it = cache_.find(s.f);
+        if (it != cache_.end()) lights_poll(*it->second, true);
+    }
     audio_.stop();
+    // 13.12.2026 (S125): the Script page's Page through ends with the page (another page, another room). (S125b, the player: "I need
+    // to edit the geometry during cutscenes"): Edit Mesh of the room goes on with it - its Page through on at the same tick, its
+    // Script section open (the Timeline at the bottom, the shot's panel), its tools on the room at the tick
+    if (scn_paged_ && s.k == K_DISPLAY && s.f == sel_.f) {
+        scn_paged_ = false;   // Edit Mesh's Page through now: scr_on_, the tick and Play kept
+        scr_open_once_ = true;
+    } else if (scn_paged_ && (s.k != K_SCRIPT || s.f != sel_.f)) {
+        scn_paged_ = false;
+        scr_on_ = false;
+        scr_play_ = false;
+    }
     sel_ = s;
     pick_req_ = item_req(s);   // the tree sets a wider one for a character / room / file node right after
     built_ = Sel();
@@ -1124,7 +1308,11 @@ void App::select(const Sel& s0) {
     play_from_ = 0;
     vplay_ = false;
     vtime_ = 0;
-    if (s.f && s.f->cat == "rooms") room_page_note(s.k);   // 15.11.2026 (S65): the room's page now up - the next room opens on it
+    if (s.f && s.f->cat == "rooms") {
+        if (!set_.ui.is_object()) set_.ui = json::object();
+        set_.ui["last_room"] = s.f->stem;   // 22.12.2026 (S183): the next start opens it (written with the settings, at the latest at the end)
+        room_page_note(s.k);   // 15.11.2026 (S65): the room's page now up - the next room opens on it
+    }
 }
 
 // подготовить вьюпорт под выбранное (3D, картинка, звук, видео)
@@ -1162,6 +1350,14 @@ void App::view_fit(const FileContent& c) {
     view_moved();   // S98: on Edit Mesh the camera looked through stays the left view's
 }
 
+// 15.12.2026 (S144): the selection shows a model (its motion, its textures) or a mesh that is not the room's
+bool App::obj_view(const FileContent& c) const {
+    const int na = (int)c.actors.size(), nm = (int)c.meshes.size();
+    if ((sel_.k == K_MODEL || sel_.k == K_MOTION || (sel_.k == K_PTEX && sel_.a < 10000)) && sel_.a >= 0 && sel_.a < na) return true;
+    const int mi = sel_.k == K_MESH ? sel_.a : (sel_.k == K_PTEX && sel_.a >= 10000) ? sel_.a - 10000 : -1;
+    return mi >= 0 && mi < nm && !(c.meshes[(size_t)mi].kind == "room" && c.is_room);
+}
+
 // the model / mesh the 3D view shows for a selection: a model, 10000 + mesh, the owner of textures; -1 - another view
 static int view_part(const Sel& s) {
     if (s.k == K_MODEL) return s.a;
@@ -1187,6 +1383,12 @@ void App::build_selection() {
         }
         return;
     }
+    // 15.12.2026 (S144): the view of a model or a mesh left - its camera kept for the next one
+    if (obj_built_) {
+        obj_cam_ = v3d_.cam();
+        obj_cam_ok_ = true;
+    }
+    obj_built_ = false;
     built_ = sel_;
     free_image();
     pcm_.clear();
@@ -1377,6 +1579,7 @@ void App::build_selection() {
             const float a[3] = {look_[0] - look_[2], -look_[2], look_[1] - look_[2]}, b[3] = {look_[0] + look_[2], 0, look_[1] + look_[2]};
             v3d_.fit_box(a, b);
         }
+        if (room_view && !keep_view && view_eye_on_) v3d_.look_from(view_eye_, view_eye_ + 3);   // (S125c) --view-eye
         if (room_view && !keep_view && regina_on_) look_as_regina(regina_req_[0], regina_req_[1], regina_req_[2], regina_req_[3] * 3.14159265f / 180);
         // 08.11.2026 (S22f): a camera picked from another file or page (layer_pick) - through it now the view is built
         if (cams_look_req_ >= 0) {
@@ -1387,10 +1590,46 @@ void App::build_selection() {
             cams_look_req_ = -1;
         }
     }
+    // (S144) a model or a mesh, not a room: the camera the player left the last one with (its point, its distance, its turn)
+    if (obj_view(c)) {
+        obj_built_ = true;
+        if (obj_cam_ok_) {
+            v3d_.set_cam(obj_cam_);
+            obj_cam_gen_ = v3d_.gen();
+        }
+    }
     info_ = describe(c);
 }
 
 // ---------------------------------------------------------------- кадр
+// 22.12.2026 (S183): ui.h
+void App::win_esc(bool& open) {
+    if (open) esc_wins_.push_back({(void*)ImGui::GetCurrentWindow()->RootWindow, &open});
+}
+
+void App::esc_tick() {
+    std::vector<EscWin> w;
+    w.swap(esc_wins_);
+    const ImGuiContext& g = *ImGui::GetCurrentContext();
+    if (popup_was_ || g.OpenPopupStack.Size || g.ActiveIdPreviousFrame || !g.NavWindow ||
+        !ImGui::IsKeyPressed(ImGuiKey_Escape, ImGuiInputFlags_None, ImGuiKeyOwner_NoOwner))
+        return;
+    for (const EscWin& e : w)
+        if (e.w == (void*)g.NavWindow->RootWindow && *e.open) {
+            *e.open = false;
+            popup_was_ = true;   // the view's Esc (nothing picked) is not this one
+            return;
+        }
+}
+
+void App::typed_tick() {
+    ImGuiContext& g = *ImGui::GetCurrentContext();
+    if (!g.ActiveId || g.ActiveId != g.InputTextState.ID || g.HoveredIdPreviousFrame == g.ActiveId) return;
+    if (!g.IO.MouseClicked[0] && !g.IO.MouseClicked[1] && !g.IO.MouseClicked[2]) return;
+    ImGui::ClearActiveID();
+    g.InputTextDeactivatedState.ID = 0;
+}
+
 void App::frame() {
     Uint64 now = SDL_GetPerformanceCounter();
     float dt = (float)(now - last_ticks_) / (float)SDL_GetPerformanceFrequency();
@@ -1400,11 +1639,18 @@ void App::frame() {
     if (anim_play_ && sel_.k == K_MOTION) anim_time_ += dt;
     if (vplay_ && pcm_.empty()) vtime_ += dt;
     frame_no++;
+    typed_tick();
+    esc_tick();
     // 07.12.2026 (S108): the studio's window taken again - what Explorer or the game's start did in mods meanwhile (Texture Packs
     // made or turned on, load_order.txt): the texture views look at the layers of mods again (tex_layers), once, not by a timer
     const bool focus = win_ && (SDL_GetWindowFlags(win_) & SDL_WINDOW_INPUT_FOCUS);
-    if (focus && !had_focus_) tl_at_ = 0;
+    if (focus && !had_focus_) {
+        tl_at_ = 0;
+        tix_ask();   // 15.12.2026 (S146, the audit 15.12 O2): a PNG edited elsewhere - textures\index.txt looked at again
+    }
     had_focus_ = focus;
+    tix_tick();
+    if (tex_grid_keep_.f && !(sel_ == tex_grid_keep_)) tex_grid_keep_ = Sel();   // (S147) another pick: one texture opens again
     if (act_req_ && frame_no - act_frame_ > 1) act_req_ = 0;   // 01.11.2026: an action of a menu no editor took (another page)
     view_hov_ = false;
     for (PopWin& p : pop_) p.drawn = false;   // 06.11.2026: the views' own windows (ui_view.cpp)
@@ -1452,10 +1698,6 @@ void App::frame() {
         } else if (job_ && !do_hd_import_.empty())
             status_ = strfmt(T("HD pack: %d more waiting", "HD-пак: ждут ещё %d"), (int)do_hd_import_.size());
     }
-    if (frame_no > 3 && !zip_req_dir_.empty() && !job_ && lib_.ready.load()) {   // as the Build .zip button after its dialog
-        start_zip_check(zip_req_dir_, zip_req_out_);
-        zip_req_dir_.clear();
-    }
     // проверка без человека: выгрузка выбранной папки / вещи (как кнопка Export selected), когда каталог готов и дерево нарисовано
     if (frame_no > 3 && !job_ && lib_.ready.load() && !set_.base.empty() && (!do_export_folder_.empty() || do_export_pick_)) {
         static int waited = 0;
@@ -1475,7 +1717,6 @@ void App::frame() {
             do_export_pick_ = false;
         }
     }
-    if (!names_done_ && lib_.ready.load()) write_names();
     // 10.10: the doors into every room (Test in game) - in its own thread once the catalog is there; 01.11.2026: again once
     // the game's rooms changed (door_in_stale), not while a job writes them
     if (lib_.ready.load() && !job_ && !door_in_busy_.load() && !door_in_ready_.load()) door_in_start();
@@ -1561,7 +1802,10 @@ void App::frame() {
     tl_dock_frame_end();   // 08.11.2026 (S22f): the Timeline's own window; this frame's asks for it are the last
     if (!disc_.is_open()) stl_dock_last_ = false;
     if (show_errors_) win_errors();
-    if (show_packs_ && disc_.is_open()) win_packs();
+    if (show_packs_ && disc_.is_open()) win_mods();
+    if (show_modes_ && disc_.is_open()) modes_window();   // 13.12.2026 (S124)
+    if (!modes_probe_.empty() && disc_.is_open()) modes_probe();
+    if (!mr_probe_.empty() && mr_probe_n_ >= 0 && disc_.is_open()) mods_read_probe();   // 13.12.2026 (S127)
     if (!packs_probe_.empty() && packs_probe_n_ >= 0 && disc_.is_open()) packs_probe();   // --packs-probe <dir> (checks)
     if (!mod_probe_.empty() && mod_probe_n_ >= 0 && disc_.is_open()) mod_probe();   // --mod-probe <dir> (checks, S20)
     if (!dz_probe_.empty() && dz_probe_n_ >= 0 && disc_.is_open()) dz_probe();      // --dz-probe <dir> (checks, S21)
@@ -1570,6 +1814,8 @@ void App::frame() {
     if (!one_probe_.empty() && one_probe_n_ >= 0 && disc_.is_open()) one_probe();   // --one-timeline <dir> (checks, S22b2)
     if (!lp_probe_.empty() && lp_probe_n_ >= 0 && disc_.is_open()) lp_probe();   // --layers-probe <dir> (checks, S22c)
     if (!ra_probe_.empty() && ra_probe_n_ >= 0 && disc_.is_open()) ra_probe();   // --room-add-probe <dir> (checks, S22d)
+    if (!ds_probe_.empty() && ds_probe_n_ >= 0 && disc_.is_open()) ds_probe();   // --dino-start-probe <dir> (checks, S132)
+    if (!qu_probe_.empty() && qu_probe_n_ >= 0 && disc_.is_open()) qu_probe();   // --queue-probe <dir> (checks, S133)
     if (!pl_probe_.empty() && pl_probe_n_ >= 0 && disc_.is_open()) pl_probe();   // --polish-probe <dir> (checks, S22e)
     if (!rep_probe_.empty() && rep_probe_step_ < 100 && disc_.is_open()) replace_probe();   // --replace-probe <dir> (checks, S23)
     if (!mm_probe_.empty() && mm_probe_step_ < 100 && disc_.is_open()) mymod_probe();      // --mymod-probe <dir> (checks, S24)
@@ -1578,6 +1824,9 @@ void App::frame() {
     if (!map_probe_.empty() && map_probe_step_ < 1000 && disc_.is_open()) map_probe();     // --map-probe <dir> (checks, S27)
     if (!crawl_dir_.empty() && crawl_n_ >= 0 && disc_.is_open()) crawl_tick();   // --ui-crawl <dir> (checks, S22f)
     tour_tick();   // 16.11.2026 (S75): DCME_TOUR=<script> (checks; ui_crawl.cpp)
+    if (disc_.is_open()) lightmap_batch_tick();   // 16.12.2026 (S159): Light maps: all rooms
+    if (disc_.is_open()) lightmap_left_tick();   // 21.12.2026 (S177): the maps for the game left behind - written when they end
+    if (disc_.is_open()) lights_copy_tick();   // 17.12.2026 (S166): lights pasted (the room map)
     if (!stl_probe_.empty() && stl_probe_n_ >= 0 && disc_.is_open()) stl_probe();   // --stl-probe <dir> (checks)
     if (!piece_probe_.empty() && piece_probe_n_ >= 0 && disc_.is_open()) piece_probe();   // --piece-probe <dir> (checks)
     if (!poly_probe_.empty() && poly_probe_n_ >= 0 && disc_.is_open()) poly_probe();      // --poly-probe <dir> (checks, S37)
@@ -1594,11 +1843,13 @@ void App::frame() {
         find_tick();                  // 09.11.2026 (S25): Find in game - its index (a thread of its own), Ctrl+F, the hits; its window
         win_find();
         win_tstate();                 // 09.11.2026 (S26): the state of Test in game (the arrow by it)
-        win_mymod();
     }
-    if (disc_.is_open()) {            // 10.11.2026 (S37): Polygon texture - the view made again with the edits, the window
+    if (disc_.is_open()) {            // 10.11.2026 (S37): Polygon texture - the view made again with the edits
         poly_tick();
-        win_poly();
+        // 15.12.2026 (S140): it and Emissive (S129) are sections of the room page's panel now (ui_view.cpp view_3d); another room or
+        // file picked - they go, drawn or not
+        if (poly_.open && sel_.f != poly_.f) poly_.open = false;
+        if (emis_.open && sel_.f != emis_.f) emis_.open = false;
     }
     win_history();   // 02.11.2026 (4.2.19): Edit > History...
     cheats_probe_tick();
@@ -1608,6 +1859,7 @@ void App::frame() {
     if (!cr_probe_.empty() && cr_probe_step_ < 100 && disc_.is_open()) croom_probe();      // 12.11.2026 (S44): --collroom-probe <dir>
     edit_history();    // 01.11.2026: undo / redo of the picked room, Ctrl+S
     unsaved_popup();   // quitting or another image with changes not saved
+    quit_maps_popup();   // (S182) quitting while a light map for the game bakes
     mod_popup();       // 08.11.2026 (S20, D1): Create New Mod, Name your mod
     rep_check_popup(); // 12.11.2026 (S42): Replace...: what the game will make of a model, before it goes in
     retarget_popup();  // 12.11.2026 (S43): Put it on the game's bones (the check's box offers it)
@@ -1623,7 +1875,7 @@ void App::frame() {
             conv_.pieces.clear();   // (review) once: the end of a later job (an export, a check) does not put them again
         }
         // 09.11.2026 (S24): My mod looks again; the build's check of the folder is its check too
-        if (job_is_convert_ || job_is_hd_ || job_is_check_) mymod_after_job();
+        if (job_is_convert_ || job_is_hd_) mymod_after_job();
         else mm_want_ = true;
         if (job_is_convert_ || job_is_hd_ || job_is_merge_) door_in_stale();   // 01.11.2026: the rooms the game reads may be others now
         // 08.11.2026 (review item 24): the merged rooms and what is out of date (the packages' files are new)
@@ -1633,6 +1885,7 @@ void App::frame() {
             // 07.12.2026 (S108): nothing written - the package Texture Packs back as it was (made: away; turned on: off); Mod
             // packages and the views look at it again
             if (!hd_rep_.written && !hd_rep_.screens) tex_packs_undo(hd_tp_mods_, hd_tp_was_, log_.cancel);
+            const int tp_was = hd_tp_was_;   // 15.12.2026 (S140, the audit 15.12 Sh7): 1 - it was off, the import turned it on
             hd_tp_was_ = 0;
             tl_at_ = 0;
             view_mod_key_.clear();   // the 3D view looks at the pictures of mods again now
@@ -1642,14 +1895,24 @@ void App::frame() {
                              kTexPacks);   // 08.12.2026 (S111): Third-Party Texture Packs
             if (hd_rep_.screens) status_ += strfmt(T(", screens %d", ", экранов %d"), hd_rep_.screens);
             status_ += strfmt(T(", %d not placed", ", не легло %d"), hd_rep_.unmatched + hd_rep_.unsupported);
+            if (tp_was == 1 && (hd_rep_.written || hd_rep_.screens))
+                status_ += T(". The package was off in Mods: turned on", ". Пакет был выключен в окне Mods: включён");
+            // 13.12.2026 (S127, GitHub issue 39): "the game shows them" only when the game reads the package they went into
+            mods_read_at_ = -10;
+            const bool shows = game_reads_dir(hd_tp_mods_ / u8path(kTexPacks));
             if (hd_rep_.written || hd_rep_.screens) {
                 status_ += strfmt(T(". Built: %d", ". Собрано: %d"), conv_.built);
                 for (auto& l : hd_rep_.lines)   // the line that sends one to Convert all: it ran
                     if (l.rfind("Rebuild mod lists them", 0) == 0 && !log_.cancel && l.find(" (") != std::string::npos)
-                        l = strfmt("Rebuild mod done (built %d): the game shows them", conv_.built) + l.substr(l.find(" ("));
+                        l = strfmt("Rebuild mod done (built %d): %s", conv_.built, shows ? "the game shows them" : "the game does not show them yet") +
+                            l.substr(l.find(" ("));
             }
             if (hd_rep_.errors || conv_.errors || chk_.errors)
                 status_ += strfmt(T(", errors: %d", ", ошибок: %d"), hd_rep_.errors + conv_.errors + chk_.errors);
+            if (const ModsRead& mr = mods_read(); !shows && !mr.line.empty()) {
+                status_ += ". " + mr.line + " (Game and folders)";
+                hd_rep_.lines.push_back(mr.say);
+            }
             if (log_.cancel && !do_hd_import_.empty()) {   // (S108) Cancel stops the packs waiting too
                 status_ += strfmt(T(". Cancelled: %d waiting not imported", ". Отменено: ждавшие не импортированы (%d)"),
                                   (int)do_hd_import_.size());
@@ -1664,6 +1927,20 @@ void App::frame() {
             else if (chk_.notes + chk_.game + chk_.junk)
                 status_ += strfmt(T(", check: %d remarks", ", проверка: замечаний %d"), chk_.notes + chk_.game + chk_.junk);
             if (conv_.errors || chk_.errors) show_errors_ = shot_path.empty();
+            // 13.12.2026 (S127, GitHub issue 39: "built 1", and the game showed nothing): the game does not read what was built - said
+            // here and in the report (a click on this line opens it)
+            mods_read_at_ = -10;
+            if (const ModsRead& mr = mods_read(); !mr.reads && !mr.line.empty()) {
+                status_ += ". " + mr.line + " (Game and folders)";
+                conv_.lines.push_back(mr.say);
+            }
+            if (mode_on()) {   // 13.12.2026 (S128): a mode with files of the disc now is for the disc's version (MODES_SPEC 2)
+                const std::string dn = mode_disc_after_build();
+                if (!dn.empty()) {
+                    status_ += ". " + dn;
+                    conv_.lines.push_back(dn);
+                }
+            }
             if (!rep_note_.empty()) status_ = rep_note_ + ". " + status_;   // 08.11.2026 (S23): what Replace put there, then the build
             rep_note_.clear();
         } else if (job_is_merge_) {
@@ -1675,9 +1952,6 @@ void App::frame() {
                 status_ += strfmt(T(", errors: %d", ", ошибок: %d"), conv_.errors);
                 show_errors_ = shot_path.empty();
             }
-        } else if (job_is_check_) {
-            status_ = strfmt(T("Check: %d files, %d errors", "Проверка: файлов %d, ошибок %d"), chk_.files, chk_.errors);
-            if (!log_.cancel) { zip_check_open_ = true; show_packs_ = true; }
         } else {
             status_ = strfmt(T("Exported: %d", "Выгружено: %d"), log_.done.load());
             if (log_.errors) {
@@ -1686,21 +1960,35 @@ void App::frame() {
             }
         }
     }
+    if (!convert_pending_.empty() && !job_ && !quit) {   // 22.12.2026 (S182): a Save made while another job ran (it makes the merged rooms too)
+        const fs::path d = convert_pending_.front();     // the folder it was asked for, whatever is worked in now
+        convert_pending_.erase(convert_pending_.begin());
+        merge_pending_ = false;
+        start_convert(d);
+    }
     if (merge_pending_ && !job_) start_merge();   // 08.11.2026: the packages changed while another job ran
+    if (mod_later_ != MOD_NONE && !job_) {   // (S182, the review) Test or Replace asked with a new mod named: the merged rooms are made
+        const int a = mod_later_;
+        mod_later_ = MOD_NONE;
+        mod_run(a);
+    }
     // 01.11.2026: Save and quit - saved once the running job is done, quit once their build is done; Test in game - the game
     // once the saved changes are built
     if (quit_after_save_ == 1 && !job_) quit_after_save_ = save_all(true) < 0 ? 0 : 2;   // one did not save: stay
-    else if (quit_after_save_ == 2 && !job_) quit = true;
+    else if (quit_after_save_ == 2 && !job_) {
+        quit_after_save_ = 0;
+        quit_now();   // (S182) a light map for the game still baking: its window first
+    }
     if (test_after_build_ && !job_) {
         test_after_build_ = false;
         // 01.11.2026 (review): a build with errors or stopped - the game would show the room as built before, not the change
-        if (test_req_.f && (conv_.errors || log_.cancel)) {
+        if ((test_req_.f || test_req_.newgame) && (conv_.errors || log_.cancel)) {
             test_req_ = TestReq();
             status_ += T(". Test not started: the build failed", ". Проба не запущена: сборка с ошибками");
         }
     }
     // 01.11.2026: a test waits for its build, then (through a door) for the doors of the rooms read again
-    if (test_req_.f && !test_after_build_ && (test_req_.here || door_in_ready_.load())) {
+    if ((test_req_.f || test_req_.newgame) && !test_after_build_ && (test_req_.here || test_req_.newgame || door_in_ready_.load())) {
         const TestReq r = test_req_;
         test_req_ = TestReq();
         test_run(r);
@@ -1714,16 +2002,19 @@ void App::top_bar() {
     // cannot start its game (none, not there, no mods folder for it to read)
     {
         const std::string why = test_game_why();
-        if (!why.empty()) ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.9f, 0.3f, 1.0f));   // yellow: seen on the orange
+        const ModsRead& mr = mods_read();   // 13.12.2026 (S127): lit too while the game does not read the studio's mods folder
+        const bool lit = !why.empty() || mr.st != 0;
+        if (lit) ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.9f, 0.3f, 1.0f));   // yellow: seen on the orange
         if (ImGui::Button("Game and folders")) {
             if (show_folders_) show_folders_ = false;
             else folders_open();
         }
-        if (!why.empty()) ImGui::PopStyleColor();
+        if (lit) ImGui::PopStyleColor();
         // 15.11.2026 (S65, the audit's A2: one folder was chosen in three places): the disc image's own button after this one
         // went - the image is this window's first row (its name in this tooltip); the RoomBake folder is a row there too
         if (ImGui::IsItemHovered())
             ImGui::SetTooltip("%s", !why.empty() ? why.c_str()
+                                    : mr.st ? (mr.line + "\n" + mr.tip).c_str()
                                                  : ("The disc image, the game Test in game starts, the mods, source and RoomBake folders\nDisc image: " +
                                                     path_u8(disc_.image_path.filename()))
                                                        .c_str());
@@ -1733,66 +2024,34 @@ void App::top_bar() {
     // 10.10.2026: mods - the mod packages (on, off, order, the one the studio writes into). 08.11.2026 (S17, D3: "Convert all ->
     // Rebuild mod in a menu"): a menu. 15.11.2026 (S66, the audit's B9: three ways into one's mod - the mods button with its
     // menu, Create New Mod beside it, My mod): one button, Mod: <its name>, and one menu - What it changes... (the My mod
-    // window), Mod packages..., Create New Mod..., Rebuild mod, Build .zip..., Open folder
+    // window), Mod packages..., Create New Mod..., Rebuild mod, Open folder. 22.12.2026 (S187, the audit: "one window
+    // Mods: the packages, what it changes, the build"): the button opens that window (win_mods), again - closes it; no menu
     {
         ImGui::SameLine();
         const int wi = set_.work.empty() ? -1 : packs_.find(set_.work);
-        const std::string lbl = "Mod: " + (set_.mods.empty() ? std::string("none") : set_.work.empty() ? std::string("mods folder")
+        const std::string lbl = mode_on() ? "Mode: " + (mode_.title.empty() ? mode_.id : mode_.title) + "###modbtn"   // 13.12.2026 (S124)
+                                : "Mod: " + (set_.mods.empty() ? std::string("none") : set_.work.empty() ? std::string("mods folder")
                                            : wi >= 0 && !packs_.packs[(size_t)wi].name.empty() ? packs_.packs[(size_t)wi].name : set_.work) +
                                 "###modbtn";
-        if (ImGui::Button(lbl.c_str())) {
+        if (mode_on()) ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.95f, 0.75f, 0.35f, 1));
+        const bool mod_clicked = ImGui::Button(lbl.c_str());
+        if (mode_on()) ImGui::PopStyleColor();
+        if (mod_clicked) {
             if (set_.mods.empty()) choose_mods();
-            else ImGui::OpenPopup("modsmenu");
+            else if (show_packs_) show_packs_ = false;
+            else {
+                packs_rescan();
+                show_packs_ = mm_want_ = true;
+            }
         }
-        if (mods_menu_req_ && !set_.mods.empty() && frame_no >= shot_after - 4) { mods_menu_req_ = false; ImGui::OpenPopup("modsmenu"); }   // checks
+        if (mods_menu_req_ && !set_.mods.empty() && frame_no >= shot_after - 4) { mods_menu_req_ = false; show_packs_ = mm_want_ = true; }   // checks
         // 15.11.2026 (S65, the audit's A2): another mods folder - in Game and folders only
-        if (ImGui::IsItemHovered() && !ImGui::IsPopupOpen("modsmenu"))
+        if (ImGui::IsItemHovered())
             ImGui::SetTooltip("%s\n%s", set_.mods.empty() ? T("Not chosen", "Не выбрана") : path_u8(work_root()).c_str(),
                               set_.mods.empty() ? "Click: choose the game's mods folder."
-                              : set_.work.empty() ? "No mod of your own: what you save goes into the mods folder itself.\nClick: Create New Mod and the rest."
-                                                  : "What you save goes into this mod.\nClick: what it changes, packages, Rebuild mod, Build .zip.");
-        ImGui::SetNextWindowPos(ImVec2(ImGui::GetItemRectMin().x, ImGui::GetItemRectMax().y + 2), ImGuiCond_Appearing);   // under its button
-        if (ImGui::BeginPopup("modsmenu")) {
-            if (ImGui::MenuItem("What it changes...")) {   // the My mod window (S24; it was the My mod button of the bar)
-                show_mymod_ = true;
-                mm_want_ = true;
-                ImGui::SetWindowFocus("My mod###mymod");
-            }
-            if (ImGui::IsItemHovered())
-                ImGui::SetTooltip("%s", ("What " + work_label() + " changes in the game, each change with Show and Revert").c_str());
-            if (ImGui::MenuItem("Mod packages...")) { packs_rescan(); show_packs_ = true; }
-            if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", "On, off, their order, the one the studio saves into, Install .zip");
-            if (ImGui::MenuItem("Create New Mod...")) mod_new();   // 08.11.2026 (S20, D1)
-            if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", "A mod of your own: name it, and everything you save goes into it");
-            ImGui::Separator();
-            if (ImGui::MenuItem("Rebuild mod", nullptr, false, job_ == nullptr) && !mod_ask(MOD_REBUILD)) {   // S20: no mod - its name first
-                save_all(false);   // 01.11.2026: what the editors show is what the game gets
-                start_convert();
-            }
-            // 08.11.2026 (audit: "Convert all - what into what?"): what it builds and from where
-            if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
-                ImGui::SetTooltip("%s", strfmt("Builds the game's files again from every change in %s and checks them.\n"
-                                               "Save does it for what it saves; changes not saved yet are saved first.",
-                                               work_label().c_str()).c_str());
-            {
-                // the packages are read when their window opens - here too, once a mods folder (Build .zip... of the old My mod
-                // window stayed off until Mod packages had been opened)
-                if (packs_.mods != mods_root()) packs_rescan();
-                const int zi = set_.work.empty() ? -1 : packs_.find(set_.work);
-                const bool pack = zi >= 0 && work_root() != mods_root();   // a package of one's own, as My mod counted it
-                if (ImGui::MenuItem("Build .zip...", nullptr, false, pack && job_ == nullptr && lib_.ready.load())) pack_zip_ask(zi);
-                if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
-                    ImGui::SetTooltip("%s", pack ? "Your mod as a zip to hand out: unpacked into mods, it is a mod again. It is checked first"
-                                                 : "A zip is made of a mod of your own (Create New Mod above)");
-            }
-            if (ImGui::MenuItem("Open folder")) {
-                std::error_code ec;
-                fs::create_directories(work_root(), ec);
-                open_in_explorer(work_root());
-            }
-            if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", path_u8(work_root()).c_str());
-            ImGui::EndPopup();
-        }
+                              : mode_on() ? "A game mode: what you save goes into it.\nClick: Mods - the packages, Game modes (Back to the game)."
+                              : set_.work.empty() ? "No mod of your own: what you save goes into the mods folder itself.\nClick: Mods - make one with New."
+                                                  : "What you save goes into this mod.\nClick: Mods - the packages, what this one changes, Rebuild.");
     }
     edit_menu();   // 01.11.2026: Undo, Redo, Cut, Copy, Paste, Duplicate, Delete, Pick none (ui_history.cpp)
     cheats_button();   // 01.11.2026 (item 21): the player's cheats for the game (ui_cheats.cpp)
@@ -1963,12 +2222,20 @@ bool App::choose_mods() {
     std::string start = !set_.mods.empty() ? set_.mods : !set_.base.empty() ? set_.base : exe_dir_;
     std::string p = pick_folder_dialog(win_, T("The game's mods folder", "Папка mods игры"), start);
     if (p.empty()) return false;
-    // the game folder itself picked: its mods folder
-    if (fs::exists(u8path(p) / "DinoCrisisME.exe")) p = path_u8(u8path(p) / "mods");
-    set_.mods = p;
-    names_done_ = false;   // names.txt into the newly chosen folder
-    door_in_stale();       // 01.11.2026: the doors as the game of this folder reads the rooms
-    save_settings();
+    // the game folder itself picked: its mods folder. 13.12.2026 (S127, GitHub issue 39): a folder inside the game's mods folder -
+    // that mods folder (the game reads the packages right in it only), a package right in it - with it to work in (mods_pick)
+    std::string work;
+    p = mods_pick(p, work);
+    if (!set_.mods.empty()) {   // (S182) a part changed and not saved the other folder has its own of: Save first
+        std::error_code ec;
+        const fs::path w = u8path(p) / u8path(work);
+        if (switch_stop(!work.empty() && pack_folder(w) ? w : u8path(p))) return false;
+    }
+    mods_set(p, work);   // a mode of the old mods folder no more (S124), its packages, the doors
+    if (const ModsRead& mr = mods_read(); mr.st) {
+        status_ = mr.line + ": Game and folders";
+        if (mr.fix) folders_open();
+    }
     return true;
 }
 
@@ -1993,7 +2260,6 @@ void App::start_export(const DiscFile* only) {
     job_is_convert_ = false;
     job_is_hd_ = false;
     job_is_merge_ = false;
-    job_is_check_ = false;
     status_.clear();
     fs::path root = source_root();
     const bool with_lib = !only;
@@ -2018,6 +2284,10 @@ void App::start_export(const DiscFile* only) {
 
 // ---------------------------------------------------------------- выгрузка выбранного (06.10.2026)
 // player: "I pick a folder like characters - I can export it, everything in it; I pick only a mesh in it - only it goes out"
+std::string App::tex_home(const std::string& dir, const DiscFile* f, const TexCrop& c) const {
+    return lib_.ready.load() ? texture_home(lib_, dir, f, c) : dir;
+}
+
 std::string App::tex_dir(const DiscFile* f, int part) {
     if (!f) return "textures";
     if (lib_.ready.load()) {
@@ -2075,7 +2345,7 @@ ExportReq App::item_req(const Sel& s) {
         Loaded* L = load(f);
         if (L) {
             const auto& cr = part_crops(*L, s.a);
-            if (s.b >= 0 && s.b < (int)cr.size()) { r.label = cr[s.b].file_name(); r.textures.push_back({tex_dir(f, s.a), cr[s.b]}); return r; }
+            if (s.b >= 0 && s.b < (int)cr.size()) { r.label = cr[s.b].file_name(); r.textures.push_back({tex_home(tex_dir(f, s.a), f, cr[s.b]), cr[s.b]}); return r; }
         }
         return r;
     }
@@ -2114,6 +2384,8 @@ void App::pick_folder(const std::string& key) {
 
 const ExportReq* App::picked_req() {
     if (!sel_folder_.empty()) {
+        if (sel_folder_ == kPageTexLib) return tl_req_.count() ? &tl_req_ : nullptr;   // (S142) the one picked on All textures
+        if (faces_page()) return faces_req();   // (S192) the face's texture
         auto it = folder_req_.find(sel_folder_);
         return it != folder_req_.end() && it->second.count() ? &it->second : nullptr;
     }
@@ -2141,7 +2413,6 @@ void App::start_export_req(const ExportReq& r) {
     job_is_convert_ = false;
     job_is_hd_ = false;
     job_is_merge_ = false;
-    job_is_check_ = false;
     status_.clear();
     fs::path root = source_root();
     const int fmt = set_.model_format;
@@ -2193,53 +2464,88 @@ void App::start_export_req(const ExportReq& r) {
             step("sound", true);
         }
         for (auto& t : r.textures) { if (log_.cancel) break; step(t.second.file_name(), ex.export_texture(u8path(t.first), t.second)); }
-        log_.running = false;
-    });
-}
-
-// одна вещь каталога: 'c' — персонаж (все его модели; движения — в основной), 'a' — одна модель, 'm' — меш (оружие, предмет,
-// переход)
-void App::start_export_item(char kind, int i) {
-    if (job_ || !lib_.ready) return;
-    if (set_.base.empty() && !choose_base()) return;
-    create_source_tree(source_root());
-    log_.lines.clear();
-    log_.cancel = false;
-    log_.running = true;
-    log_.done = 0;
-    log_.errors = 0;
-    std::vector<int> items;
-    if (kind == 'c') { if (i >= 0 && i < (int)lib_.chars.size()) items = lib_.chars[i].actors; kind = 'a'; }
-    else items.push_back(i);
-    log_.total = (int)items.size();
-    job_is_convert_ = false;
-    job_is_hd_ = false;
-    job_is_merge_ = false;
-    job_is_check_ = false;
-    status_.clear();
-    fs::path root = source_root();
-    const int fmt = set_.model_format;
-    job_ = std::make_unique<std::thread>([this, root, kind, items, fmt] {
-        ExportOptions eo;
-        eo.model_format = (ModelFormat)fmt;
-        Exporter ex(disc_, root, eo, &log_);
-        for (int k : items) {
-            {
-                std::lock_guard<std::mutex> lk(log_.mu);
-                log_.current = kind == 'a' ? lib_.actors[k].id : lib_.meshes[k].id;
+        if (ex.kept_textures)   // 15.12.2026 (S140, the audit 15.12 Sh3)
+            log_.add(strfmt("%d texture(s) kept: a PNG of that name was there already (yours stays; delete it to export the game's again)",
+                            ex.kept_textures));
+        // 15.12.2026 (S144): the pictures under their own names (an Interface picture: source\textures\ui\map\<id>.png, as its
+        // Export PNG); a PNG there already is kept (yours stays)
+        int kept_named = 0;
+        for (const ExportReq::Named& p : r.named) {
+            if (log_.cancel) break;
+            std::error_code ec;
+            const fs::path dir = root / u8path(p.dir), to = dir / u8path(p.name);
+            if (fs::exists(to, ec)) {
+                kept_named++;
+                step(p.name, true);
+                continue;
             }
-            const bool ok = kind == 'a' ? ex.export_actor(lib_, k) : ex.export_mesh(lib_, k);
-            if (!ok) log_.errors++;
-            log_.done++;
+            fs::create_directories(dir, ec);
+            const bool whole = p.c.w() > 0 && p.c.h() > 0 && p.c.rgba.size() == (size_t)p.c.w() * (size_t)p.c.h();
+            step(p.name, whole && write_png(to, p.c.w(), p.c.h(), p.c.rgba.data()));
         }
+        if (kept_named)
+            log_.add(strfmt("%d picture(s) kept: a PNG of that name was there already (yours stays; delete it to export the game's again)",
+                            kept_named));
         log_.running = false;
     });
 }
 
 // ---------------------------------------------------------------- конвертация mods
-void App::start_convert() {
-    if (job_) return;
+// 15.12.2026 (S146, the audit 15.12 O2): textures\index.txt kept by the studio itself (convert_tex.h tex_index_update) - one run
+// at a time in the background; it waits for a job of the mod (Rebuild mod and an HD import write the index themselves) and for
+// the catalog (the folders of characters and models are found by it). Said in the status bar when it changed the index, failed,
+// or Replace waits for it (rep_note_); a run that changed nothing says nothing
+void App::tix_tick() {
+    if (tix_job_ && tix_done_.load()) {
+        tix_job_->join();
+        tix_job_.reset();
+        const bool stopped = tix_res_ < 0 && tix_said_.empty();
+        if (!stopped && (tix_res_ != 0 || !rep_note_.empty())) {
+            status_ = (rep_note_.empty() ? std::string() : rep_note_ + ". ") + tix_said_;
+            rep_note_.clear();
+        }
+    }
+    if (!tix_want_ || tix_job_ || job_) return;
+    if (set_.mods.empty()) {   // no mods folder chosen yet: nothing to keep it for
+        tix_want_ = false;
+        return;
+    }
+    if (!disc_.is_open() || !lib_.ready.load()) return;   // the image and its catalog first (the studio's start)
+    tix_want_ = false;
+    tix_done_ = false;
+    tix_stop_ = false;
+    tix_res_ = 0;
+    tix_said_.clear();
+    const fs::path mods = work_root();
+    tix_job_ = std::make_unique<std::thread>([this, mods] {
+        std::string said;
+        const int r = tex_index_update(disc_, lib_, mods, tix_cache_, said, &tix_stop_, face_index_tail(mods));   // (S191) the faces' contours too
+        tix_said_ = said;
+        tix_res_ = r;
+        tix_done_ = true;
+    });
+}
+
+void App::tix_halt(bool reset) {
+    if (tix_job_) {
+        tix_stop_ = true;
+        if (tix_job_->joinable()) tix_job_->join();
+        tix_job_.reset();
+        if (tix_res_ < 0 && tix_said_.empty()) tix_want_ = true;   // stopped half way: run again after what stopped it
+    }
+    tix_stop_ = false;
+    if (reset) tix_cache_ = TexIndexCache();
+}
+
+void App::start_convert(const fs::path& dir) {
+    if (job_) {   // (S182) it was not built at all
+        const fs::path d = dir.empty() ? work_root() : dir;
+        if (std::find(convert_pending_.begin(), convert_pending_.end(), d) == convert_pending_.end()) convert_pending_.push_back(d);
+        return;
+    }
     if (set_.mods.empty() && !choose_mods()) return;   // the game's mods folder, never a silent one next to source
+    tix_halt(false);   // 15.12.2026 (S146): Rebuild mod writes textures\index.txt itself - the studio's own run waits for it
+    convert_n_++;
     conv_ = ConvertReport();
     chk_ = CheckReport();
     log_.lines.clear();
@@ -2250,10 +2556,9 @@ void App::start_convert() {
     job_is_convert_ = true;
     job_is_hd_ = false;
     job_is_merge_ = false;
-    job_is_check_ = false;
     show_errors_ = false;   // the window reads the reports the job writes
     status_.clear();
-    fs::path mods = work_root();   // 10.10: the package the studio works in (or mods itself)
+    fs::path mods = dir.empty() ? work_root() : dir;   // 10.10: the package the studio works in (or mods itself)
     const fs::path src = source_root();
     const fs::path all = mods_root();
     job_ = std::make_unique<std::thread>([this, mods, src, all] {
@@ -2288,7 +2593,6 @@ void App::start_merge() {
     log_.total = 0;
     job_is_convert_ = false;
     job_is_hd_ = false;
-    job_is_check_ = false;
     job_is_merge_ = true;
     show_errors_ = false;
     status_.clear();
@@ -2351,11 +2655,11 @@ void App::start_hd_import(const std::string& pack, bool replace) {
     job_is_hd_ = true;
     job_is_merge_ = false;
     job_is_convert_ = false;
-    job_is_check_ = false;
     show_errors_ = false;
     status_.clear();
     const fs::path own = mods_root(), mods = own / kTexPacks, keep = replace ? fs::path() : own;
     const fs::path src = source_root();
+    tix_halt(false);   // 15.12.2026 (S146): the import writes textures\index.txt itself - the studio's own run waits for it
     job_ = std::make_unique<std::thread>([this, pack, mods, keep, src] {
         hd_import(disc_, lib_, u8path(pack), mods, true, hd_rep_, &log_, keep);
         if (!log_.cancel && (hd_rep_.written || hd_rep_.screens)) {
@@ -2364,29 +2668,6 @@ void App::start_hd_import(const std::string& pack, bool replace) {
             convert_all(disc_, mods, conv_, &log_, &lib_);
             run_mod_check(mods, src);
         }
-        log_.running = false;
-    });
-}
-
-// 31.10.2026: a package before it goes into a zip - the check, then the packages window asks what to leave out (ui_packs.cpp)
-void App::start_zip_check(const std::string& dir, const std::string& zip) {
-    if (job_ || !lib_.ready.load() || dir.empty() || zip.empty()) return;
-    chk_ = CheckReport();
-    zip_dir_ = dir;
-    zip_out_ = zip;
-    zip_drop_game_ = zip_drop_junk_ = true;
-    log_.lines.clear();
-    log_.cancel = false;
-    log_.running = true;
-    job_is_check_ = true;
-    job_is_convert_ = false;
-    job_is_hd_ = false;
-    job_is_merge_ = false;
-    show_errors_ = false;
-    status_.clear();
-    const fs::path root = mods_root() / u8path(dir), src = source_root();
-    job_ = std::make_unique<std::thread>([this, root, src] {
-        run_mod_check(root, src);
         log_.running = false;
     });
 }
@@ -2417,17 +2698,18 @@ void App::win_errors() {
         if (!show_errors_) errs_max_ = false;
         return;
     }
+    win_esc(show_errors_);
     if (!errs_max_) win_kept("errs");   // (S94) not the full window's size
     std::vector<std::string> lines;
     if (job_is_hd_) {   // 31.10.2026: the HD pack's report, the errors of Convert all after it, every texture written
         lines = hd_rep_.lines;
         if (conv_.errors) lines.insert(lines.end(), conv_.lines.begin(), conv_.lines.end());
     } else if (job_is_convert_ || job_is_merge_) lines = conv_.lines;
-    else if (!job_is_check_) {
+    else {
         std::lock_guard<std::mutex> lk(log_.mu);
         lines = log_.lines;
     }
-    if ((job_is_hd_ || job_is_convert_ || job_is_check_) && !chk_.items.empty() && !job_) {   // 31.10.2026: the mod check
+    if ((job_is_hd_ || job_is_convert_) && !chk_.items.empty() && !job_) {   // 31.10.2026: the mod check
         if (!lines.empty()) lines.push_back("");
         for (auto& l : chk_.lines()) lines.push_back(l);
     }
@@ -2503,19 +2785,6 @@ void App::win_errors() {
 }
 
 // строка состояния: что выбрано · итог работы · source и mods (клик — открыть, правый клик — сменить)
-// путь, укороченный слева до ширины w: «…\base\source»
-static std::string fit_path(const std::string& p, float w) {
-    if (ImGui::CalcTextSize(p.c_str()).x <= w) return p;
-    size_t pos = 0;
-    for (;;) {
-        size_t n = p.find('\\', pos + 1);
-        if (n == std::string::npos) return "…" + p.substr(p.rfind('\\') == std::string::npos ? 0 : p.rfind('\\'));
-        std::string s = "…" + p.substr(n);
-        if (ImGui::CalcTextSize(s.c_str()).x <= w) return s;
-        pos = n;
-    }
-}
-
 void App::status_bar() {
     float x0 = ImGui::GetCursorPosX();
     // 08.11.2026 (S17, D3): what is picked is the header's over the screen now (screen_title); here a leaf's model from mods and
@@ -2532,8 +2801,9 @@ void App::status_bar() {
     if (!status_.empty()) {
         ImGui::SameLine(std::max(x0 + info_w + sp, right - ImGui::CalcTextSize(status_.c_str()).x));
         ImGui::TextColored(ImVec4(0.95f, 0.62f, 0.30f, 1), "%s", status_.c_str());
-        if (ImGui::IsItemClicked() && (conv_.errors || log_.errors || job_is_hd_ || (job_is_merge_ && !conv_.lines.empty()) ||
-                                       ((job_is_convert_ || job_is_check_) && !chk_.items.empty())))
+        // 13.12.2026 (S127): a Rebuild mod's report opens with no errors too (where the pictures are, a folder the game does not read)
+        if (ImGui::IsItemClicked() && (conv_.errors || log_.errors || job_is_hd_ || ((job_is_merge_ || job_is_convert_) && !conv_.lines.empty()) ||
+                                       (job_is_convert_ && !chk_.items.empty())))
             show_errors_ = true;
     }
 }

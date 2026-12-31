@@ -6,17 +6,19 @@ A mod tool for [Dino Crisis - Modern Edition](../../../Dino-Crisis-Modern-Editio
 
 ## Use
 
-1. Install Dino Crisis ME.
+1. Install Dino Crisis ME 1.09.
 2. Unpack the studio anywhere. Inside the game folder the studio finds the game's mods folder by itself, elsewhere it asks for it once.
-3. Run `DinoCrisisME_Studio.exe` and open the Dino Crisis (USA) v1.1 disc image (Track 1 `.bin` or `.cue`).
+3. Run `DinoCrisisME_Studio.exe` and open your Dino Crisis disc image (Track 1 `.bin` or `.cue`). USA v1.1 is best: the game's tables (items, doors, codes) are read on it only.
 
 Windows 10 or 11, 64-bit, OpenGL 3.3.
 
-## Mod packages
+## Mods
 
-Each mod in its own folder: `mods\<name>\` with `mod.json` and the same folders inside (textures, characters, rooms...). The game reads every package that is on; a file two packages have is taken from the lower one in the list.
+Each mod in its own folder: `mods\<name>\` with the game's folders inside (textures, characters, rooms...). The game reads every mod that is on; a file two mods have is taken from the lower one in the list.
 
-Click **Mod** at the top, then **Mod packages**: on and off, order, New, Install .zip, Build .zip. Save and Rebuild mod write into the highlighted line.
+The button with the mod's name at the top opens the window **Mods**: on and off, order, New, Rebuild, and what the mod changes in the game. Save writes into the highlighted line.
+
+To install a mod, put its folder into `mods`. To give yours away, copy its folder (Open folder).
 
 ## Build
 

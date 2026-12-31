@@ -5,6 +5,7 @@
 #include <cctype>
 #include <cstring>
 #include <memory>
+#include <mutex>
 #include <set>
 #include <sstream>
 
@@ -20,6 +21,7 @@
 #include "polyuv.h"
 #include "pieces.h"   // 11.11.2026 (S38d): piece_from_build
 #include "roombake.h"   // 03.12.2026 (S104): bake_sig of the copies of pieces
+#include "faces.h"       // 25.12.2026 (S191): the changed contours of the animated faces there too
 #include "iface_map.h"   // 21.11.2026: the pictures of the section Interface (textures/ui/map) into textures/index.txt
 
 #include "../deps/stb/stb_image.h"   // 07.12.2026 (S109): its implementation - png.cpp
@@ -383,11 +385,34 @@ static void motion_report(const DiscFile& f, const MotionResult& mr, ConvertRepo
 }
 
 static bool convert_room_try(Disc& d, const DiscFile& f, const fs::path& pd, const fs::path& out, ConvertReport& rep, bool allow_relocate,
-                             bool& relocated, const std::vector<MotionJob>* jobs, PlacementCtx& pctx);
+                             bool& relocated, const std::vector<MotionJob>* jobs, PlacementCtx& pctx, bool edits);
+
+// 13.12.2026 (S124, game modes - MODES_SPEC.md): a mode's room folder keeps only the mode's own files; the ones it has not got the game
+// reads from the layers under it (his mod), and its DAT of the room takes the place of theirs - so it is built of them too
+static std::mutex g_under_mu;
+static fs::path g_under_top;
+static std::vector<fs::path> g_under;
+
+void convert_under_set(const fs::path& top, const std::vector<fs::path>& under) {
+    std::lock_guard<std::mutex> lk(g_under_mu);
+    g_under_top = top;
+    g_under = under;
+}
+
+// the folders under pd of the layers under the mode (none: pd is not the mode's)
+static std::vector<fs::path> under_of(const fs::path& pd) {
+    std::vector<fs::path> out;
+    std::lock_guard<std::mutex> lk(g_under_mu);
+    if (g_under_top.empty() || pd.empty()) return out;
+    const fs::path rel = pd.lexically_normal().lexically_relative(g_under_top.lexically_normal());
+    if (rel.empty() || *rel.begin() == "..") return out;
+    for (const fs::path& u : g_under) out.push_back(u / rel);
+    return out;
+}
 
 // комната: сначала с перекладкой удлинённых движений в конец блока; не влезло в сектора — те же кадры на прежнем месте
 bool convert_room(Disc& d, const DiscFile& f, const fs::path& pd, const fs::path& out, ConvertReport& rep, const std::vector<MotionJob>* jobs,
-                  PlacementCtx* pctx) {
+                  PlacementCtx* pctx, bool edits) {
     PlacementCtx own;
     PlacementCtx& pc = pctx ? *pctx : own;
     auto merge = [&](const ConvertReport& r, bool built) {
@@ -398,24 +423,33 @@ bool convert_room(Disc& d, const DiscFile& f, const fs::path& pd, const fs::path
     };
     ConvertReport r1;
     bool reloc = false;
-    if (convert_room_try(d, f, pd, out, r1, true, reloc, jobs, pc)) { merge(r1, true); return true; }
+    if (convert_room_try(d, f, pd, out, r1, true, reloc, jobs, pc, edits)) { merge(r1, true); return true; }
     if (!reloc) { merge(r1, false); return false; }
     ConvertReport r2;
     bool dummy = false;
-    bool ok = convert_room_try(d, f, pd, out, r2, false, dummy, jobs, pc);
+    bool ok = convert_room_try(d, f, pd, out, r2, false, dummy, jobs, pc, edits);
     merge(r2, ok);
     return ok;
 }
 
 static bool convert_room_try(Disc& d, const DiscFile& f, const fs::path& pd, const fs::path& out, ConvertReport& rep, bool allow_relocate,
-                             bool& relocated, const std::vector<MotionJob>* jobs, PlacementCtx& pctx) {
+                             bool& relocated, const std::vector<MotionJob>* jobs, PlacementCtx& pctx, bool edits) {
     relocated = false;
     const char* files[] = {"collision.json", "cameras.json", "footsteps.json", "triggers.json", "texts.json", "script.json",
                            "enemies.json", "items.json", "doors.json", "zones.json", "script.txt", "lights.json",
                            "polygon_uv.json"};
     bool any = jobs && !jobs->empty();
-    auto has = [&](const char* n) { return !pd.empty() && fs::exists(pd / n); };
-    for (auto* n : files) if (has(n)) any = true;
+    // (S124) a file of the mode's room or, when it has not got it, of the layers under it; any: only the mode's own files make it
+    // build the room
+    const std::vector<fs::path> und = under_of(pd);
+    auto pf = [&](const std::string& n) -> fs::path {
+        std::error_code e2;
+        if (pd.empty() || fs::exists(pd / u8path(n), e2)) return pd / u8path(n);
+        for (const fs::path& u : und) if (fs::exists(u / u8path(n), e2)) return u / u8path(n);
+        return pd / u8path(n);
+    };
+    auto has = [&](const char* n) { return !pd.empty() && fs::exists(pf(n)); };
+    for (auto* n : files) if (!pd.empty() && fs::exists(pd / n)) any = true;
     const fs::path old_marker = pd.empty() ? fs::path() : pd / ".dcme_built.json";
     if (!any) {   // правок файла нет (папка — только меш и картинки): прежний свой вывод убрать
         if (marker_ours(out, old_marker)) drop_output(out, old_marker);
@@ -424,6 +458,22 @@ static bool convert_room_try(Disc& d, const DiscFile& f, const fs::path& pd, con
     Bytes orig;
     bool base_mods = false;
     if (!load_base(d, f, out, old_marker, orig, base_mods, rep)) return false;
+    // 13.12.2026 (S124): a game mode's room with no file of the player's own in the mode - its base is the room the strongest
+    // layer under it has: the player's own file there (not the studio's build, or kept under its build), else the disc as for that
+    // layer's build. base_mods stays: the mode's own output goes when nothing changed (the game reads the layer's file then)
+    bool base_under = false;
+    if (!base_mods) {
+        const std::vector<fs::path> uo = under_of(out);
+        for (size_t i = 0; i < uo.size(); i++) {
+            std::error_code e2;
+            if (!fs::exists(uo[i], e2)) continue;
+            Bytes b;
+            if (!marker_ours(uo[i], i < und.size() ? und[i] / ".dcme_built.json" : fs::path())) base_under = read_file(uo[i], b);
+            else if (fs::exists(player_base(uo[i]), e2)) base_under = read_file(player_base(uo[i]), b);
+            if (base_under) orig.swap(b);
+            break;
+        }
+    }
     FileContent fc;
     if (!analyze_raw(d, f, orig, fc) || !fc.is_room) { rep.errors++; rep.lines.push_back(f.name + ": not a room file"); return false; }
     auto ents = fc.ents;
@@ -451,7 +501,7 @@ static bool convert_room_try(Disc& d, const DiscFile& f, const fs::path& pd, con
     if (has("polygon_uv.json")) {
         json j;
         std::vector<PolyUV> list;
-        if (!load_json(pd / "polygon_uv.json", j, err) || !polys_from_json(j, list, err)) {
+        if (!load_json(pf("polygon_uv.json"), j, err) || !polys_from_json(j, list, err)) {
             rep.errors++;
             rep.lines.push_back(f.name + ": polygon_uv.json: " + err);
             return false;
@@ -465,7 +515,7 @@ static bool convert_room_try(Disc& d, const DiscFile& f, const fs::path& pd, con
     // ---- коллизия
     if (has("collision.json") && r.coll.ok) {
         json j;
-        if (!load_json(pd / "collision.json", j, err)) { rep.errors++; rep.lines.push_back(f.name + ": collision.json: " + err); return false; }
+        if (!load_json(pf("collision.json"), j, err)) { rep.errors++; rep.lines.push_back(f.name + ": collision.json: " + err); return false; }
         Collision c = r.coll;
         if (!collision_from_json(j, c, err)) {
             rep.errors++;
@@ -479,7 +529,7 @@ static bool convert_room_try(Disc& d, const DiscFile& f, const fs::path& pd, con
     // ---- камеры
     if (has("cameras.json") && r.cam_off) {
         json j;
-        if (!load_json(pd / "cameras.json", j, err)) { rep.errors++; rep.lines.push_back(f.name + ": cameras.json: " + err); return false; }
+        if (!load_json(pf("cameras.json"), j, err)) { rep.errors++; rep.lines.push_back(f.name + ": cameras.json: " + err); return false; }
         Bytes sec(4, 0);
         try {
             auto& cams = j.at("cameras");
@@ -502,7 +552,7 @@ static bool convert_room_try(Disc& d, const DiscFile& f, const fs::path& pd, con
         json j;
         std::vector<RoomLight> list;
         RoomLights g;
-        if (!load_json(pd / "lights.json", j, err) || !lights_from_json(j, list, err)) {
+        if (!load_json(pf("lights.json"), j, err) || !lights_from_json(j, list, err)) {
             rep.errors++;
             rep.lines.push_back(f.name + ": lights.json: " + err);
             return false;
@@ -522,7 +572,7 @@ static bool convert_room_try(Disc& d, const DiscFile& f, const fs::path& pd, con
     const char* steps = has("footsteps.json") ? "footsteps.json" : has("triggers.json") ? "triggers.json" : nullptr;
     if (steps && r.trig_off) {
         json j;
-        if (!load_json(pd / steps, j, err)) { rep.errors++; rep.lines.push_back(f.name + ": " + steps + ": " + err); return false; }
+        if (!load_json(pf(steps), j, err)) { rep.errors++; rep.lines.push_back(f.name + ": " + steps + ": " + err); return false; }
         Bytes sec(4, 0);
         try {
             auto& tr = j.count("zones") ? j.at("zones") : j.at("triggers");
@@ -542,7 +592,7 @@ static bool convert_room_try(Disc& d, const DiscFile& f, const fs::path& pd, con
     // ---- скрипт: подпрограммы того же размера (байты как есть)
     if (has("script.json") && r.script_size) {
         json j;
-        if (!load_json(pd / "script.json", j, err)) { rep.errors++; rep.lines.push_back(f.name + ": script.json: " + err); return false; }
+        if (!load_json(pf("script.json"), j, err)) { rep.errors++; rep.lines.push_back(f.name + ": script.json: " + err); return false; }
         try {
             for (auto& s : j.at("subroutines")) {
                 uint32_t off = s.at("offset"), size = s.at("size");
@@ -575,13 +625,13 @@ static bool convert_room_try(Disc& d, const DiscFile& f, const fs::path& pd, con
     rep.pieces[f.stem];   // 05.12.2026 (S104): the room's copies built (none: the marks of its bake on copies are held)
     if (has("enemies.json") || has("script.txt")) {
         json j = json::object();
-        if (has("enemies.json") && !load_json(pd / "enemies.json", j, err)) { rep.errors++; rep.lines.push_back(f.name + ": enemies.json: " + err); return false; }
+        if (has("enemies.json") && !load_json(pf("enemies.json"), j, err)) { rep.errors++; rep.lines.push_back(f.name + ": enemies.json: " + err); return false; }
         // 14.10.2026 (player: "the scene's raptor does not become an enemy after its scene - it flies about broken"): an enemy
         // line a scenario adds names a fighter of its kind ("from" after it, script_edit.h); its motions come in the same way
         // as a species of enemies.json - as extra records here, taken out again after the loop
         if (has("script.txt")) {
             Bytes t;
-            read_file(pd / "script.txt", t);
+            read_file(pf("script.txt"), t);
             std::istringstream in(std::string(t.begin(), t.end()));
             std::string ln, prev;
             std::set<std::string> seen;
@@ -954,7 +1004,7 @@ static bool convert_room_try(Disc& d, const DiscFile& f, const fs::path& pd, con
     // ---- расстановка (на месте в байткоде; после script.json, чтобы правки полей были последними)
     const Bytes blk_pre_place = blk;   // 06.10.2026: for script.txt below - which lines the json edits changed
     for (const char* w : {"enemies", "items", "doors", "zones"}) {
-        fs::path p = pd / (std::string(w) + ".json");
+        fs::path p = pf(std::string(w) + ".json");
         if (pd.empty() || !fs::exists(p)) continue;
         json j;
         if (std::string(w) == "enemies" && have_put) j = enemies_put;
@@ -982,7 +1032,7 @@ static bool convert_room_try(Disc& d, const DiscFile& f, const fs::path& pd, con
         std::vector<ScriptAtom> atoms = im.atoms;
         if (has("script.txt")) {
             Bytes t;
-            read_file(pd / "script.txt", t);
+            read_file(pf("script.txt"), t);
             // 01.11.2026 (STUDIO_REVIEW_1101 4.1): the format line - a script.txt of a newer Studio is told
             const std::string txt(t.begin(), t.end());
             const int fmt = script_text_format(txt);
@@ -1027,7 +1077,7 @@ static bool convert_room_try(Disc& d, const DiscFile& f, const fs::path& pd, con
             err.clear();
         }
         for (const char* w : {"enemies", "items"}) {
-            const fs::path p = pd / (std::string(w) + ".json");
+            const fs::path p = pf(std::string(w) + ".json");
             if (!has((std::string(w) + ".json").c_str())) continue;
             json j;
             if (std::string(w) == "enemies" && have_put) j = enemies_put;
@@ -1043,7 +1093,7 @@ static bool convert_room_try(Disc& d, const DiscFile& f, const fs::path& pd, con
         }
         if (has("texts.json") && !r2.strings.empty()) {
             json j;
-            if (!load_json(pd / "texts.json", j, err)) { rep.errors++; rep.lines.push_back(f.name + ": texts.json: " + err); return false; }
+            if (!load_json(pf("texts.json"), j, err)) { rep.errors++; rep.lines.push_back(f.name + ": texts.json: " + err); return false; }
             try {
                 for (auto& t : j.at("texts")) {
                     size_t i = t.at("index");
@@ -1099,6 +1149,10 @@ static bool convert_room_try(Disc& d, const DiscFile& f, const fs::path& pd, con
     // ничего не изменилось (папку скопировали из source как есть) — файл не собираем, прежний свой вывод убираем
     if (blk == fc.blocks[fc.room_block].data && !other_changed) {
         drop_unchanged(out, old_marker, base_mods);
+        if (edits) {   // (S158) its edit as "what to change", when one was there
+            std::error_code e3;
+            fs::remove(built_edits(out), e3);
+        }
         rep.unchanged++;
         return true;
     }
@@ -1107,6 +1161,71 @@ static bool convert_room_try(Disc& d, const DiscFile& f, const fs::path& pd, con
         rep.errors++;
         rep.lines.push_back(strfmt("%s: the room block grew to %u bytes, the game has room for %u", f.name.c_str(), (unsigned)blk.size(), 0x5D000u));
         return false;
+    }
+    // 16.12.2026 (S155, the player: "Why does a save take several seconds every time? Can it be made shorter?"): Save builds the whole
+    // package, and packing the room files was most of it (his 54 rooms: 4.3 s). The file is made of the base file, the room block, the
+    // other blocks the motions changed and the blocks of ours; their sums are its mark's "pack_key" - the same at the next build and
+    // the file there the one built (its sha1 in the mark): it is kept, not packed and written again. "pack1" - the packing's own
+    // version (a change of rebuild_container, container_put_ours or the LZSS packer takes the next one)
+    std::string pack_key;
+    // 16.12.2026 (S158, versions stage 2): a room a package's build makes (Convert all, the merged rooms) - its edit as "what to
+    // change" beside it (convert_out.h RoomEdits): the base's room block, the block built, the disc; written when the one there is
+    // not of this build (the room's pack_key) and disc, else kept as it is
+    RoomEdits ed;
+    if (edits) {
+        ed.room = f.stem;
+        ed.disc = d.version_id;
+        ed.disc_name = d.version_name;
+        ed.base = base_mods ? "mods file" : base_under ? "mods file under the mode" : "disc";
+        ed.base_file = &orig;
+        ed.base_block = &fc.blocks[fc.room_block].data;
+        ed.block = &blk;
+        for (auto& kv : mb)
+            if (kv.first != fc.room_block && kv.second != fc.blocks[kv.first].data) ed.other_blocks.push_back(kv.first);
+        ed.ours = (int)pic_blocks.size() + (modblk.empty() ? 0 : 1) + (int)foreign_blocks.size();
+    }
+    auto edits_out = [&](const std::string& file_sha1) {
+        if (!edits || room_edits_fresh(out, pack_key, d.version_id)) return;
+        ed.key = pack_key;
+        ed.out_file_sha1 = file_sha1;
+        std::string e2;
+        if (!room_edits_write(out, ed, e2)) notes.push_back("its edit as \"what to change\" (.dcme) is not written: " + e2);
+    };
+    {
+        std::string s = strfmt("pack1 %u %d ", f.nsec, entry) + sha1_hex(orig.data(), orig.size()) + " " + sha1_hex(blk.data(), blk.size());
+        for (auto& kv : mb)
+            if (kv.first != fc.room_block && kv.second != fc.blocks[kv.first].data)
+                s += strfmt(" b%d ", kv.first) + sha1_hex(kv.second.data(), kv.second.size());
+        for (const OursBlock& b : pic_blocks) s += strfmt(" p%u %08X %u ", b.type, b.dest, b.param) + sha1_hex(b.plain.data(), b.plain.size());
+        if (!modblk.empty()) s += strfmt(" m%08X ", kModRamBase) + sha1_hex(modblk.data(), modblk.size());
+        for (auto& fb : foreign_blocks) s += strfmt(" f%08X ", fb.first) + sha1_hex(fb.second.data(), fb.second.size());
+        pack_key = sha1_hex(s.data(), s.size());
+        json mk0;
+        std::string e0;
+        std::error_code ec0;
+        const fs::path m0 = built_marker(out);
+        if (fs::exists(m0, ec0) && load_json(m0, mk0, e0) && mk0.value("pack_key", "") == pack_key && marker_ours(out, old_marker)) {
+            const uint32_t have = (uint32_t)fs::file_size(out, ec0);
+            if (have > f.nsec * 2048u)
+                notes.push_back(strfmt("the room file grew past its place on the disc (%u -> %u sectors): Dino Crisis ME reads it from mods",
+                                       f.nsec, (unsigned)((have + 2047u) / 2048u)));
+            if (!modblk.empty())
+                notes.push_back(strfmt("memory for mods: %u bytes at %08X (enemies from other rooms; the room block has its own room)",
+                                       (unsigned)modblk.size(), kModRamBase));
+            if (!foreign_blocks.empty()) notes.push_back(strfmt("%d block(s) for enemy kinds of other stages", (int)foreign_blocks.size()));
+            if (!pic_blocks.empty()) notes.push_back(strfmt("%d upload(s) of pictures of enemy kinds of other rooms", (int)pic_blocks.size()));
+            if (!d.version_id.empty() && mk0.value("disc", "") != d.version_id) {   // (S158) a mark written before: the disc, once
+                mark_disc(mk0, d);
+                write_marker(out, mk0, old_marker);
+            }
+            edits_out(mk0.value("output_sha1", ""));   // (S158)
+            rep.built++;
+            rep.lines.push_back(strfmt("%s: built from %d change(s) on top of the %s (%u bytes of %u) - the same as the file there, kept",
+                                       f.name.c_str(), applied, base_mods ? "file in mods" : base_under ? "room under the mode" : "disc file",
+                                       have, f.nsec * 2048u));
+            for (auto& n : notes) rep.lines.push_back("  " + n);
+            return true;
+        }
     }
     Bytes file;
     if (!rebuild_container(orig, ents, entry, blk, f.nsec * 2048u, file, err, true)) {
@@ -1154,11 +1273,14 @@ static bool convert_room_try(Disc& d, const DiscFile& f, const fs::path& pd, con
     fs::create_directories(out.parent_path(), ec);
     if (!keep_player_file(f, out, old_marker, rep)) return false;
     if (!write_file(out, file.data(), file.size())) { rep.errors++; rep.lines.push_back(f.name + ": cannot write " + path_u8(out)); return false; }
-    json mk = {{"source", f.name}, {"base", base_mods ? "mods file" : "disc"}, {"applied", applied}, {"output_sha1", sha1_hex(file.data(), file.size())}};
+    json mk = {{"source", f.name}, {"base", base_mods ? "mods file" : base_under ? "mods file under the mode" : "disc"}, {"applied", applied}, {"output_sha1", sha1_hex(file.data(), file.size())},
+               {"pack_key", pack_key}};   // (S155)
+    mark_disc(mk, d);   // (S158)
     write_marker(out, mk, old_marker);
+    edits_out(mk.value("output_sha1", ""));   // (S158)
     rep.built++;
     std::string line = strfmt("%s: built from %d change(s) on top of the %s (%u bytes of %u)", f.name.c_str(), applied,
-                              base_mods ? "file in mods" : "disc file", (unsigned)file.size(), f.nsec * 2048u);
+                              base_mods ? "file in mods" : base_under ? "room under the mode" : "disc file", (unsigned)file.size(), f.nsec * 2048u);
     rep.lines.push_back(line);
     for (auto& n : notes) rep.lines.push_back("  " + n);
     return true;
@@ -1208,6 +1330,7 @@ static bool convert_motions_file(Disc& d, const DiscFile& f, const fs::path& out
     if (!keep_player_file(f, out, fs::path(), rep)) return false;
     if (!write_file(out, file.data(), file.size())) { rep.errors++; rep.lines.push_back(f.name + ": cannot write " + path_u8(out)); return false; }
     json mk = {{"source", f.name}, {"base", base_mods ? "mods file" : "disc"}, {"output_sha1", sha1_hex(file.data(), file.size())}};
+    mark_disc(mk, d);   // (S158)
     write_marker(out, mk, fs::path());
     rep.built++;
     rep.lines.push_back(strfmt("%s: motions -> %u bytes of %u", f.name.c_str(), (unsigned)file.size(), f.nsec * 2048u));
@@ -1265,6 +1388,7 @@ bool convert_items(Disc& d, const DiscFile& f, const fs::path& pd, const fs::pat
     if (!keep_player_file(f, out, old_marker, rep)) return false;
     if (!write_file(out, file.data(), file.size())) { rep.errors++; rep.lines.push_back(f.name + ": cannot write " + path_u8(out)); return false; }
     json mk = {{"source", f.name}, {"base", base_mods ? "mods file" : "disc"}, {"output_sha1", sha1_hex(file.data(), file.size())}};
+    mark_disc(mk, d);   // (S158)
     write_marker(out, mk, old_marker);
     rep.built++;
     rep.lines.push_back(strfmt("%s: %d picture(s)", f.name.c_str(), applied));
@@ -1317,6 +1441,7 @@ bool convert_other(Disc& d, const DiscFile& f, const fs::path& pd, const fs::pat
     if (!keep_player_file(f, out, old_marker, rep)) return false;
     if (!write_file(out, file.data(), file.size())) { rep.errors++; rep.lines.push_back(f.name + ": cannot write " + path_u8(out)); return false; }
     json mk = {{"source", f.name}, {"base", base_mods ? "mods file" : "disc"}, {"output_sha1", sha1_hex(file.data(), file.size())}};
+    mark_disc(mk, d);   // (S158)
     write_marker(out, mk, old_marker);
     size_t diff = 0;
     for (size_t i = 0; i < file.size() && i < disc.size(); i++) diff += file[i] != disc[i];
@@ -1644,6 +1769,7 @@ void convert_all(Disc& d, const fs::path& mods, ConvertReport& rep, ExportLog* l
     for (auto& kv : cat.jobs)
         if (!todo.count(kv.first)) todo[kv.first] = {kv.first, fs::path()};
     if (log) { log->total = (int)todo.size() + 2; log->done = 0; }
+    const int built0 = rep.built;   // (S158) the game files built or kept below - the package's "made_on"
     PlacementCtx pctx;   // флаги «взят» во всей игре — один раз на конвертацию (только если добавляют предметы)
     for (auto& kv : todo) {
         if (log && log->cancel) break;
@@ -1655,12 +1781,23 @@ void convert_all(Disc& d, const fs::path& mods, ConvertReport& rep, ExportLog* l
         const int e0 = rep.errors;   // (S64) a file not built: its lines go to rep.failed (the report shows them first)
         const size_t l0 = rep.lines.size();
         if (t.f->cat == "screens") convert_screen(d, *t.f, t.dir, out, rep);
-        else if (t.f->cat == "rooms") convert_room(d, *t.f, t.dir, out, rep, jobs, &pctx);
+        else if (t.f->cat == "rooms") convert_room(d, *t.f, t.dir, out, rep, jobs, &pctx, true);   // (S158) with its edit
         else if (t.f->cat == "other") convert_other(d, *t.f, t.dir, out, rep);
         else if (t.f->cat == "items") convert_items(d, *t.f, t.dir, out, rep);
         else convert_motions_file(d, *t.f, out, rep, jobs);
         if (rep.errors > e0 && rep.lines.size() > l0) rep.failed.push_back({l0, rep.lines.size()});
         if (log) log->done++;
+    }
+    // 16.12.2026 (S158): a package remembers the disc its game files were built on - mod.json "made_on" {disc, name}; the fields
+    // the studio does not set stay (as pack_save_info keeps them); written when it changes
+    if (rep.built > built0 && !d.version_id.empty() && fs::is_regular_file(mods / "mod.json", ec)) {
+        json mj;
+        std::string me;
+        const json want = {{"disc", d.version_id}, {"name", d.version_name}};
+        if (load_json(mods / "mod.json", mj, me) && mj.is_object() && (!mj.contains("made_on") || mj["made_on"] != want)) {
+            mj["made_on"] = want;
+            write_text(mods / "mod.json", mj.dump(2) + "\n");
+        }
     }
     // наш прежний вывод файлов, у которых правок больше нет (движения убрали из glTF) — убрать
     for (const char* c : {"characters", "doors", "rooms"}) {
@@ -1683,6 +1820,7 @@ void convert_all(Disc& d, const fs::path& mods, ConvertReport& rep, ExportLog* l
     for (const char* c : {"characters", "weapons", "items", "doors", "rooms"}) write_mesh_index(mods, c, cat.index[c], rep);
     convert_textures(d, *lib, mods, rep, log);
     convert_ui_textures(d, mods, rep, log);   // 21.11.2026: the section Interface's pictures, after the list above (iface_map.cpp)
+    convert_faces(mods, rep);   // 25.12.2026 (S191): the changed contours of the animated faces, after them (faces.h)
     if (log) log->done++;
     write_screen_index(mods, rep);   // экраны PNG крупнее 320x240 - список для игры (convert_tex.cpp)
     if (log) log->done++;

@@ -3,8 +3,7 @@
 //   errors - what the game cannot read: a glTF that does not load, its picture or buffer missing, a PNG, JSON, WAV or MP4
 //     that does not open, a list (index.txt) naming a file that is not there;
 //   the game's own files - what every player has on the disc: copies of disc files, untouched exports (the fingerprint in
-//     <name>.json, the game skips them), textures, screens and item pictures with the game's pixels. A zip of the package
-//     goes without them (pack_build_zip skip);
+//     <name>.json, the game skips them), textures, screens and item pictures with the game's pixels;
 //   junk - files nothing reads (Thumbs.db, desktop.ini, .bak, .tmp, archives, .git);
 //   notes - files the game does not read where they lie (the top of the folder, a folder it does not know, a texture window
 //     the file does not have, several models in one folder, changed textures Convert all has not listed) and the limits:
@@ -30,7 +29,7 @@ struct CheckItem {
 struct CheckReport {
     fs::path root;
     std::vector<CheckItem> items;
-    std::set<std::string> game_paths, junk_paths;   // from the folder with '/'; a folder ends with '/' (zip_write_dir skip)
+    std::set<std::string> game_paths, junk_paths;   // from the folder with '/'; a folder ends with '/'
     int files = 0, errors = 0, game = 0, junk = 0, notes = 0;
     uint64_t bytes = 0, game_bytes = 0, junk_bytes = 0;
     int hd = 0;                 // changed textures (the game replaces them by textures\index.txt)

@@ -36,9 +36,13 @@ using MotionJobs = std::map<const DiscFile*, std::vector<MotionJob>>;
 
 // lib — готовый каталог (приложение); nullptr — построить (~2 с)
 void convert_all(Disc& d, const fs::path& mods_root, ConvertReport& rep, ExportLog* log = nullptr, const Library* lib = nullptr);
+// 13.12.2026 (S124): a game mode the studio works in - its folder (top) and the layers under it (the top one first): a room's file the
+// mode's folder of the room has not got is read from theirs (top empty - none)
+void convert_under_set(const fs::path& top, const std::vector<fs::path>& under);
 // одна комната: patch_dir = mods\rooms\ST100 (пусто — только движения), out = mods\rooms\ST100.DAT
+// edits (S158): a package's build (Convert all, the merged rooms) - the room's edit as "what to change" beside it (convert_out.h)
 bool convert_room(Disc& d, const DiscFile& f, const fs::path& patch_dir, const fs::path& out, ConvertReport& rep,
-                  const std::vector<MotionJob>* jobs = nullptr, PlacementCtx* pctx = nullptr);
+                  const std::vector<MotionJob>* jobs = nullptr, PlacementCtx* pctx = nullptr, bool edits = false);
 
 // 01.11.2026 (4.2.12): one record of cameras.json as the build writes it (68 bytes: raw, then the named fields over it)
 Bytes camera_rec_from_json(const json& x);

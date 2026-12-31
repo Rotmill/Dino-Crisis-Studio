@@ -50,10 +50,29 @@ struct RoomLight {
     int area[2] = {0, 0};              // a spot: the face it shines from, mm (round: [0] its diameter; 0 0 - a point)
     float rot[3] = {90, 0, 0};         // (S37i) a spot: its rotation as the studio shows it (light_spot_rot; lights.json only)
     float aim[2] = {0, 90};            // (S37i) a directional: its turn and how far down it shines, degrees (light_dir_aim)
+    bool from_place = false;           // (S170) a directional: it shines from its place (pos), not from far off - the bake lights
+                                       // nothing past the plane through it, its shadows only from what is between (lights.json
+                                       // "from_place", the studio's own, written only when on)
+    int zone = 0;                      // (S173) a directional: where it lights - 0 everywhere, 1 a box, 2 a sphere (lights.json
+    int zbox[6] = {0, 0, 0, 0, 0, 0};  // "zone", the studio's own, written only when set): the box - its low corner x, y, z and
+    int zsph[4] = {0, 0, 0, 0};        // its high one (room mm, Y down); the sphere - its middle and radius
     uint8_t raw[20] = {};              // a point of the game: its record (the bytes not named above)
+    std::string name;                  // 22.12.2026 (S184): the player's own name of it ("" - Lamp 3, New spot 1 ...; lights.json "name",
+                                       // written only when given; not a part of the light - the light maps do not go by it)
+    // 25.12.2026 (S193, the player of the lifts: "I want the lamps to ride with this scenery ... and respawn there"): the piece of the
+    // room it hangs on when the game moves it: 0 - by the rule both have (dc_lampride.h: the piece it stands nearest to), 1 - none, it
+    // stays, 2 - the piece ride_gp at ride_at (its group & 0x1FFFFF, its CREATE's place, mm). lights.json "ride", written only when set;
+    // not a part of the light where it stands - the light maps do not go by it
+    int ride = 0, ride_at[3] = {0, 0, 0};
+    uint32_t ride_gp = 0;
+    int uid = 0;                       // 27.12.2026 (S204): which lamp of the room in memory it is, whatever is changed in it (lights_number);
+                                       // not a part of the light: not in lights.json, == does not go by it
     bool operator==(const RoomLight& o) const;
     bool operator!=(const RoomLight& o) const { return !(*this == o); }
 };
+// 22.12.2026 (S187, the review: naming a lamp and Save threw the room's light map away and none was baked instead): the same lights,
+// whatever their names are (== goes by the names too: a name given is a change to save); (S193) and whatever they hang on
+bool lights_same(const std::vector<RoomLight>& a, const std::vector<RoomLight>& b);
 
 struct RoomLights {
     bool ok = false;
@@ -92,29 +111,136 @@ float light_spot_at(const RoomLight& L, const float p[3]);
 void light_spot_rot(const RoomLight& L, float rot[3]);
 // sets a spot's rot and the turn it gives
 void light_set_rot(RoomLight& L, const float rot[3]);
+// 16.12.2026 (S156): sets a spot's turn by its frame - d the way it shines, u across its width (game axes, Y down; u made square to
+// d, its height across both as light_spot_axes has it): its rot to a tenth of a degree and the turn that gives (light_set_rot)
+void light_set_frame(RoomLight& L, const float d[3], const float u[3]);
 // (S37i) a directional light: its turn (0 along +Z, 90 along +X) and how far down it shines, degrees - its own aim when that
 // gives the way of its dir (the game's vector), else worked out from dir (down -90..90); a set aim may go past 90 either way
 void light_dir_aim(const RoomLight& L, float aim[2]);
 // sets a directional light's aim and its dir's way (dir keeps its length; none - 4096)
 void light_set_dir_aim(RoomLight& L, float turn, float down);
 
+// 14.12.2026 (S129, the player: "I cannot mark a part of a material that should glow: the painted vertex shading of the game lights
+// some places, and with my own light in the studio I cannot make that glow yet. Pick a texture, draw on it a rectangle or one with
+// smoothed corners up to an oval - a 2D capsule - and all inside that shape lights the texture, as an emissive. The texture itself"):
+// an area of a texture that glows - lights.json "emissive" (beside "look"), kept with the room's look. tpage, clut: the texture (a
+// 15-bit page - its page alone); rect: u0, v0, u1, v1 in its page's texels (the edges between texels, 0..256, u1 > u0); round: its
+// corners' radius, 0 square .. 1 half of its shorter side (a capsule: a square box - a circle); soft: its edge fading inward, in
+// texels (0 - sharp, texel by texel); power: the glow, the texel's own colour times it added to its light
+// 14.12.2026 (S137, the player: "only certain lamps should glow. The lamps are just a texture ... I would like to pick right in the
+// room the lamps that glow, and the others stay unlit"): a polygon of the room mesh as the marks key it (roombake.h PolyKey: its
+// group's header in memory & 0x1FFFFF, 't' a triangle or 'q' a quad, its record in the group's array)
+struct GlowPoly {
+    uint32_t gp = 0;
+    char tq = 0;
+    int i = 0;
+    bool operator<(const GlowPoly& o) const { return gp != o.gp ? gp < o.gp : tq != o.tq ? tq < o.tq : i < o.i; }
+    bool operator==(const GlowPoly& o) const { return gp == o.gp && tq == o.tq && i == o.i; }
+};
+struct TexGlow {
+    uint16_t tpage = 0, clut = 0;
+    float rect[4] = {0, 0, 0, 0};
+    float round = 0.f, soft = 0.f, power = 1.f;
+    // (S137) only: it glows on the polygons of polys alone (sorted, each once; lights.json "polys", may be empty - on none); else on
+    // every polygon with its texture (no "polys")
+    bool only = false;
+    std::vector<GlowPoly> polys;
+    bool operator==(const TexGlow& o) const {
+        return tpage == o.tpage && clut == o.clut && rect[0] == o.rect[0] && rect[1] == o.rect[1] && rect[2] == o.rect[2] &&
+               rect[3] == o.rect[3] && round == o.round && soft == o.soft && power == o.power && only == o.only && polys == o.polys;
+    }
+    bool operator!=(const TexGlow& o) const { return !(*this == o); }
+};
+constexpr int kGlowsTex = 8, kGlowsRoom = 64;   // the areas of one texture (the view's shader takes 8), of a room
+constexpr int kGlowPolys = 4096;                // (S137) the polygons of one area
+constexpr int kDynPolys = 16384;                // (S178) a room's dynamic polygons (RoomLook::dyn)
+// the area is of this polygon's texture: its page's place and depth (a 15-bit page - any palette)
+bool glow_tex(const TexGlow& g, uint16_t tpage, uint16_t clut);
+// how much the texel (u, v) of its page glows, 0..1: its middle inside the shape - 1, outside - 0, the soft edge between: glow_cover_at
+// its middle (a sharp area - the view's shader and the game take it so)
+float glow_cover(const TexGlow& g, int u, int v);
+// (S137) at a point of its page (in texels: texel u spans u..u + 1): a soft area (soft > 0) fades smoothly across its texels - the
+// view's shader takes it at the point the fragment samples
+float glow_cover_at(const TexGlow& g, float pu, float pv);
+// (S137) it glows on that polygon (one of its texture): an area of every polygon, or that one among its polys
+bool glow_on(const TexGlow& g, const GlowPoly& p);
+// 17.12.2026 (S167, the player in ST309: "I cannot take polygons out of the emissive I put on: some parts of the pipes and two
+// boxes stay white"): a triangle of the view and the room's emissive areas (the view's shader takes 8 of a texture) - 2: an area of
+// its texture over its texels glows on it, 1: only such areas glowing on other polygons alone (Emissive glow: taken out), 0: none
+// over its texels. have, p: its polygon as the marks key it
+int glow_class(const std::vector<TexGlow>& G, const MTri& t, bool have, const GlowPoly& p);
+// (S137) Edit Mesh's picked polygons and their textures (all: every polygon of the room with its texture); each area of a picked
+// one's texture: GLOW_ONLY - it glows on the picked ones of its texture only; GLOW_TOO - on them too (an area of every polygon stays
+// so); GLOW_NOT - not on them (an area of every polygon: on each one of its texture in all but them); GLOW_ALL - on every polygon with
+// its texture again. Returns how many areas changed
+struct GlowPolyTex {
+    GlowPoly p;
+    uint16_t tpage = 0, clut = 0;
+};
+enum { GLOW_ONLY = 0, GLOW_TOO = 1, GLOW_NOT = 2, GLOW_ALL = 3 };
+int glow_pick(std::vector<TexGlow>& G, int op, const std::vector<GlowPolyTex>& picked, const std::vector<GlowPolyTex>& all);
+
 // 12.11.2026 (S38h, the player: "give me an option to make the light's shadows stronger, a slider"; "the polygons' edges are not
 // smoothed by the light"; "without the new lighting the room looks better: the depth, the chiaroscuro"; "the seats' legs and the
 // vent turned a flat grey, as if with no textures") - the room's look: lights.json "look" {shadow, painted, smooth, bounce}; the
 // game's bake of the room takes it (pt_renderer.c lj_parse, gpu_vk_raster.cpp rl_finish); none - as before
+// 13.12.2026 (S123, the player: "a reset to the defaults in Room look"; "the defaults for all the rooms at once: take away all the
+// baked vertex shading of the static, the ambient light for all the rooms at once, its intensity, the shadows' strength - the base,
+// and then I go room by room adding the light sources"): own - the numbers the room sets itself; the others are the base's (all
+// the rooms: lights\_base.json), their values here only shown (look_rebase); ambient - the room's ambient light times this
+// 16.12.2026 (S153, the player: "make it so I can bake with several bounces of light"): bounces - how many times the light bounces
+enum : unsigned { LK_SHADOW = 1u, LK_PAINTED = 2u, LK_SMOOTH = 4u, LK_BOUNCE = 8u, LK_AMBIENT = 16u, LK_BOUNCES = 32u, LK_FALLOFF = 64u,
+                  LK_ALL = 127u };   // (S161) LK_FALLOFF
 struct RoomLook {
     float shadow = 1.f;    // the shadows' strength: 0 none, 1 as the lights give them, up to 10 deeper
     float painted = 0.f;   // how much of the painted light and shade (the polygons' corner colours) the tone keeps, 0..1
     float smooth = 0.f;    // the light smooth across the edges of polygons meeting at up to this angle, 0..90 degrees
     float bounce = -1.f;   // the share the walls pass on, 0..0.95 (-1: the game's own)
-    bool is_default() const { return shadow == 1.f && painted == 0.f && smooth == 0.f && bounce < 0.f; }
-    bool operator==(const RoomLook& o) const {
-        return shadow == o.shadow && painted == o.painted && smooth == o.smooth && bounce == o.bounce;
+    float ambient = 1.f;   // (S123) the ambient light: its ambient lights times this (1 as they give it, 0 none, up to 4)
+    float bounces = -1.f;  // (S153) how many times the light bounces, 0..8 (-1: the game's own)
+    float falloff = 0.f;   // (S161) the lamps' falloff: 0 the game's straight line, 1 physical (the inverse square), between mixed
+    unsigned own = 0;      // (S123) LK_*: the numbers set here
+    std::vector<TexGlow> glow;   // (S129) the areas of its textures that glow (lights.json "emissive"); not one of the numbers
+    // 21.12.2026 (S178, the player: "a way to pick polygons and make them dynamic - not taken into the light map's bake"): his
+    // dynamic polygons of the room mesh (lights.json "dynamic", sorted, each once): the map for the game keeps them out of the bake
+    // as the later versions (meta bit 64: no patch, no shadow, no bounce; the game lights them by the room's lamps); not a number
+    std::vector<GlowPoly> dyn;
+    bool is_default() const { return own == 0; }   // (S123) none of its own: all of them the base's
+    float get(unsigned bit) const {
+        return bit == LK_SHADOW ? shadow : bit == LK_PAINTED ? painted : bit == LK_SMOOTH ? smooth : bit == LK_BOUNCE ? bounce
+               : bit == LK_BOUNCES ? bounces : bit == LK_FALLOFF ? falloff : ambient;
+    }
+    void set(unsigned bit, float v) {
+        (bit == LK_SHADOW ? shadow : bit == LK_PAINTED ? painted : bit == LK_SMOOTH ? smooth : bit == LK_BOUNCE ? bounce
+         : bit == LK_BOUNCES ? bounces : bit == LK_FALLOFF ? falloff : ambient) = v;
+    }
+    bool operator==(const RoomLook& o) const {   // (S123) the numbers set here (what the others show is the base's)
+        if (own != o.own || glow != o.glow || dyn != o.dyn) return false;   // (S129) its emissive areas too; (S178) its dynamic polygons
+        for (unsigned b = LK_SHADOW; b <= LK_FALLOFF; b <<= 1)
+            if ((own & b) && get(b) != o.get(b)) return false;
+        return true;
     }
     bool operator!=(const RoomLook& o) const { return !(*this == o); }
 };
-// into a lights.json (the default look: none there) and out of it (none or not numbers: the default)
+// into a lights.json: (S123) only the numbers set here, "v": 2 (a number not there follows the base); none set - no "look";
+// (S129) its emissive areas - "emissive" beside it (none - no "emissive"); (S178) its dynamic polygons - "dynamic" (none - no key)
 void look_to_json(json& j, const RoomLook& k);
+// out of it: the numbers there are set; (S123) a file of before ("v" none) - those apart from the game's own (1, 0, 0, none, 1)
 RoomLook look_from_json(const json& j);
+// (S123) the numbers k does not set: the base's (those it sets; the others the game's own)
+RoomLook look_rebase(RoomLook k, const RoomLook& base);
+// 27.12.2026 (S204; the game session dimmed two rooms by the player's word while the studio was open, and the studio would have put the
+// lamps it had read before back over them; the player: "yes, teach it"): what lights.json keeps of the lights and the look
+json lights_doc(const std::vector<RoomLight>& list, const RoomLook& k);
+// each lamp of the room in memory has a number of its own (RoomLight::uid): a new one - none yet, or a copy with the number of the lamp it
+// was made of - gets the next
+void lights_number(std::vector<RoomLight>& list, int& next);
+// f - the lamps read from the file again: the ones that are b's (as the file had them before) get b's numbers, the others new ones
+void lights_number_as(const std::vector<RoomLight>& b, std::vector<RoomLight>& f, int& next);
+// the lights changed outside the studio: b - as the studio had them from their file last, f - as the file has them now (numbered as b), m - as
+// they are in the studio. What the studio did not change follows the file, what it did stays: number by number of each lamp and of each
+// emissive area, one added or deleted on either side too. false - a number changed on both sides, each its own way: the studio's stays
+bool lights_follow(const std::vector<RoomLight>& b, const RoomLook& bk, const std::vector<RoomLight>& f, const RoomLook& fk, std::vector<RoomLight>& m,
+                   RoomLook& mk);
 
 }  // namespace dc

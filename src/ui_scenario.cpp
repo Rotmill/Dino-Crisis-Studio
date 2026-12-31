@@ -585,7 +585,7 @@ void App::scenario_view_sync(Loaded& L) {
             for (uint8_t v : a.b) sig += (char)v;
         }
     if (sig != E.scn_view_sig) { remesh = remesh || !E.scn_view_sig.empty(); E.scn_view_sig = sig; }
-    if (remesh && sel_.k == K_SCRIPT && L.c.file == sel_.f) room_mesh(L, true);
+    if (remesh && sel_.k == K_SCRIPT && L.c.file == sel_.f && !scn_paged_) room_mesh(L, true);   // (S125) paging: the run's room
 }
 
 // markers of the shown event: enemies, zones and the other places of its commands (the picked one white)
@@ -635,6 +635,7 @@ void App::scn_add_items(Loaded& L, int kind, const float at[3], bool on_floor, b
     };
     auto pick = [&](const ScnOp* o, int scene) {
         if (here) {   // the Script page: its panel adds it at the point (scn_click_ is the menu's point)
+            scn_page_back_ = K_NONE;   // (S187, the review) its own: no page to go back to
             for (int k = 0; k < 3; k++) scn_click_[k] = at[k];
             add_floor_ = on_floor;
             if (o) scn_here_op_ = o;
@@ -692,38 +693,55 @@ void App::scn_add_items(Loaded& L, int kind, const float at[3], bool on_floor, b
     }
 }
 
+
 void App::scenario_refresh(Loaded& L) {
     // 08.11.2026 (S22a): the Script view's lines only on its page (the Room tab reads the script on every page: its sync must not
     // draw the Script's marks over another page's)
     if (!(sel_.k == K_SCRIPT && sel_.f == L.c.file)) return;
     RoomEdit& E = L.ed;
     std::vector<float> lines;
+    if (scn_paged_ && scr_on_ && scr_.f == L.c.file) lines = disp_lines_;   // 13.12.2026 (S125): paging through - the run's room's own
     if (E.scn_ev < 0 || E.scn_ev >= (int)E.scn.regions.size()) { v3d_.set_lines(lines); return; }
+    // 13.12.2026 (S125, the player: "the points where to come, where to turn are not marked apart from the cameras' points, the
+    // objects'... by colour at least"; "I must go into it, pick something in it, so that the points show"): the marks of every
+    // event the game starts at once - the one shown lit, the others dim (a click on one opens its event); a point by what it is:
+    // where an actor walks or looks - lime, a camera's eye and target - blue (the line it looks along too), the others (a place,
+    // a sound, a light) - cyan; the picked one white, the one under the mouse yellow; the actors' marks by role as before
     std::vector<int> ids;
     for (auto& n : E.scn.regions[E.scn_ev].nodes) atoms_of(n, ids);
-    std::sort(ids.begin(), ids.end());
+    const std::set<int> cur(ids.begin(), ids.end());
     std::set<int> hidden;
     std::map<int, std::vector<ScnPoint>> spts;
-    scene_marks(E, E.scn.regions[E.scn_ev].nodes, hidden, spts);
-    json en = json::array(), zo = json::array();
-    std::vector<int> en_roles, zo_kinds;             // 01.11.2026: the colour of each actor's mark (role_color), of each zone
+    for (int g = 0; g < (int)E.scn.regions.size(); g++) {
+        if (g != E.scn_ev && E.scn.regions[g].subs.empty()) continue;
+        if (g != E.scn_ev)
+            for (auto& n : E.scn.regions[g].nodes) atoms_of(n, ids);
+        scene_marks(E, E.scn.regions[g].nodes, hidden, spts);
+    }
+    std::sort(ids.begin(), ids.end());
+    ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+    json en = json::array(), zo = json::array(), en2 = json::array(), zo2 = json::array();
+    std::vector<int> en_roles, zo_kinds, en2_roles, zo2_kinds;   // 01.11.2026: the colour of each actor's mark (role_color), of each zone
     int sel_en = -1, sel_zo = -1, hov_en = -1, hov_zo = -1;
-    auto seg = [&](float x0, float y0, float z0, float x1, float y1, float z1, float r, float g, float b) {
-        lines.insert(lines.end(), {x0, y0, z0, r, g, b, x1, y1, z1, r, g, b});
-    };
+    std::vector<float> ln_dim;   // (S125) the other events' lines: at under half their colour, after the lit ones
     for (int i : ids) {
         const ScriptAtom& a = E.scn_atoms[i];
         if (a.kind != ScriptAtom::OP || a.b.empty() || hidden.count(i)) continue;
         const bool picked = akey(a) == E.scn_sel;
         const bool hot = !picked && akey(a) == scn_hov_key_;   // 01.11.2026 (review): under the mouse
         const bool scene = spts.count(i) > 0;
+        const bool lit = picked || hot || cur.count(i) > 0;
+        std::vector<float>& ln_out = lit ? lines : ln_dim;
+        auto seg = [&](float x0, float y0, float z0, float x1, float y1, float z1, float r, float g, float b) {
+            ln_out.insert(ln_out.end(), {x0, y0, z0, r, g, b, x1, y1, z1, r, g, b});
+        };
         if (scn_quad_at(a) >= 0) {
             json q = json::array();
             for (int k = 0; k < 4; k++) q.push_back({(int)(int16_t)le16(&a.b[4 + k * 4]), (int)(int16_t)le16(&a.b[6 + k * 4])});
             if (picked) sel_zo = (int)zo.size();
             if (hot) hov_zo = (int)zo.size();
-            zo.push_back({{"zone", q}, {"floor", (int)a.b[22]}});
-            zo_kinds.push_back(a.b[2] == 0 ? 1 : a.b[2] == 4 || a.b[2] == 8 ? 2 : 0);   // a door, an item or a box, others
+            (lit ? zo : zo2).push_back({{"zone", q}, {"floor", (int)a.b[22]}});
+            (lit ? zo_kinds : zo2_kinds).push_back(a.b[2] == 0 ? 1 : a.b[2] == 4 || a.b[2] == 8 ? 2 : 0);   // a door, an item or a box, others
         }
         const std::vector<ScnPoint> pts = scene ? spts[i] : scn_points(a);
         float prev[3] = {0, 0, 0};
@@ -734,26 +752,40 @@ void App::scenario_refresh(Loaded& L) {
             if (p.turn_at >= 0) {   // an actor stands there: the enemy marker (pole, ring, where it looks)
                 if (picked) sel_en = (int)en.size();
                 if (hot) hov_en = (int)en.size();
-                en.push_back({{"x", (int)x}, {"y", (int)y}, {"z", (int)z}, {"rotation", (int)(int16_t)le16(&h.b[p.turn_at])}});
+                (lit ? en : en2).push_back({{"x", (int)x}, {"y", (int)y}, {"z", (int)z}, {"rotation", (int)(int16_t)le16(&h.b[p.turn_at])}});
                 // by role, as enemy_role without the catalog: a person (kind 1), a scene's actor (a scene, the AI bit 0x80,
                 // a character command of a scene), an enemy
                 const bool actor_op = h.b[0] == 0x20 || h.b[0] == 0x59 || h.b[0] == 0x5B;
-                en_roles.push_back(actor_op && h.b.size() > 2 && h.b[2] == 1 ? 1
-                                   : scene || !actor_op || (h.b[0] == 0x20 && h.b.size() > 5 && (h.b[5] & 0x80)) ? 2 : 0);
-            } else {                // a point: a cross and a short pole (white picked, yellow under the mouse)
-                const float r = picked || hot ? 1.0f : 0.3f, g = picked ? 1.0f : hot ? 0.86f : 0.9f, b = picked ? 1.0f : hot ? 0.27f : 0.95f;
+                (lit ? en_roles : en2_roles)
+                    .push_back(actor_op && h.b.size() > 2 && h.b[2] == 1 ? 1
+                               : scene || !actor_op || (h.b[0] == 0x20 && h.b.size() > 5 && (h.b[5] & 0x80)) ? 2 : 0);
+            } else {   // a point: a cross and a short pole - (S125) by what it is; white picked, yellow under the mouse
+                const bool pt_walk = h.b[0] == 0x3A || h.b[0] == 0x3D || h.b[0] == 0x5A;   // where an actor walks to, looks at
+                const bool pt_cam = h.b[0] == 0x2E || h.b[0] == 0x4C || h.b[0] == 0x5B;    // a camera's eye, its target
+                float r = pt_walk ? 0.55f : pt_cam ? 0.35f : 0.3f, g = pt_walk ? 1.0f : pt_cam ? 0.5f : 0.9f, b = pt_walk ? 0.3f : pt_cam ? 1.0f : 0.95f;
+                if (picked) r = g = b = 1.0f;
+                else if (hot) {
+                    r = 1.0f;
+                    g = 0.86f;
+                    b = 0.27f;
+                }
                 seg(x - 250, y, z, x + 250, y, z, r, g, b);
                 seg(x, y, z - 250, x, y, z + 250, r, g, b);
                 seg(x, y, z, x, y - 600, z, r, g, b);
             }
-            // eye and target of a camera: the line it looks along
+            // eye and target of a camera: the line it looks along ((S125) bluish, as its points)
             if (k > 0 && (a.b[0] == 0x2E || a.b[0] == 0x4C || (a.b[0] == 0x5B && k == 2) || (scene && p.atom == pts[k - 1].atom)))
-                seg(prev[0], prev[1], prev[2], x, y, z, 0.55f, 0.55f, 0.6f);
+                seg(prev[0], prev[1], prev[2], x, y, z, 0.3f, 0.4f, 0.75f);
             prev[0] = x; prev[1] = y; prev[2] = z;
         }
     }
     placement_overlay_sel(en, 0, sel_en, lines, &en_roles, hov_en);
     placement_overlay_sel(zo, 3, sel_zo, lines, &zo_kinds, hov_zo);
+    placement_overlay_sel(en2, 0, -1, ln_dim, &en2_roles, -1);   // (S125) the other events' marks, dim
+    placement_overlay_sel(zo2, 3, -1, ln_dim, &zo2_kinds, -1);
+    for (size_t k = 0; k + 5 < ln_dim.size(); k += 6)
+        for (size_t ch = 3; ch < 6; ch++) ln_dim[k + ch] *= 0.45f;
+    lines.insert(lines.end(), ln_dim.begin(), ln_dim.end());
     v3d_.set_lines(lines);
     scn_hov_drawn_ = scn_hov_key_;
 }
@@ -944,67 +976,6 @@ bool App::scn_show_line(Loaded& L, const std::string& key) {
             return true;
         }
     return false;
-}
-
-// 08.11.2026 (S22f, the player: "the cameras are three or four; that list is the keys of the camera on a scene's timeline"): the
-// Room tab's Scenes - an event with camera shots (0x2E, 0x4C) a row, named as the Script's list names it, its keys counted; made
-// again when the script, the language or the names change
-bool App::scene_rows(Loaded& L, std::vector<DzRow>& out) {
-    out.clear();
-    std::vector<int> shots;
-    if (!sl_rows(L, 7, shots)) return false;
-    DzTitleCache& C = scene_tcache_;
-    const bool lib = lib_.ready.load(), fd = fdict_ready_.load();
-    if (!C.ready || C.f != L.c.file || C.src != L.ed.scn_from || C.lang != g_lang || C.lib != lib || C.fd != fd) {
-        C.f = L.c.file;
-        C.src = L.ed.scn_from;
-        C.ready = true;
-        C.lang = g_lang;
-        C.lib = lib;
-        C.fd = fd;
-        tcache_builds_++;
-        C.rows.clear();
-        const RoomEdit& E = L.ed;
-        std::map<int, std::string> sub_t = sub_titles(L, false), sub_ui = sub_titles(L, true);
-        for (int r = 0; r < (int)E.scn.regions.size(); r++) {
-            const ScnRegion& g = E.scn.regions[r];
-            if (g.subs.empty()) continue;
-            DzRow w;
-            w.atom = r;
-            for (int i : shots)
-                if (has_key(g.nodes, E.scn_atoms, akey(E.scn_atoms[i]))) w.n++;
-            if (!w.n) continue;
-            std::string t;
-            for (int k : g.subs) {
-                t += (t.empty() ? "" : ", ") + sub_t[k];
-                w.title += (w.title.empty() ? "" : ", ") + sub_ui[k];
-            }
-            w.dim = t.rfind("Camera", 0) == 0;   // a camera's view (it mostly puts room pieces): dimmer, as the Script's list
-            C.rows.push_back(w);
-        }
-    }
-    out = C.rows;
-    return true;
-}
-
-void App::room_pick_scene(Loaded& L, int ev) {
-    const DiscFile* f = L.c.file;
-    if (!(sel_.f == f && sel_.k == K_SCRIPT)) {
-        if (sel_.f == f) keep_view_next_ = true;   // the same room: the camera stays where it looks
-        select(Sel{f, K_SCRIPT, -1, -1});
-    }
-    if (Loaded* LS = load(f)) {
-        RoomEdit& E = LS->ed;
-        if (ev >= 0 && ev < (int)E.scn.regions.size() && E.scn_ev != ev) {
-            E.scn_ev = ev;
-            E.scn_sel.clear();
-            scenario_refresh(*LS);
-        }
-        stl_on_ = true;      // its keys: the Timeline
-        scr_play_ = false;   // (one playhead, as the Timeline's box)
-        scn_scroll_ = true;
-        scn_ev_seen_.clear();   // (S22f, audit: the same event picked again after a scroll - in sight again)
-    }
 }
 
 // 01.11.2026 (player: "Ctrl+C, Ctrl+V ... the standard commands of any editor"): the picked line of the shown event for the
@@ -2861,25 +2832,13 @@ void App::scenario_panel(Loaded& L, int part) {
                 scr_play_ = false;   // 08.11.2026 (S22b2): Display's Script's Play too - one playhead
                 if (!tl && stl_cam_) stl_camera(false);
             }
+            // 13.12.2026 (S125, the player: "for that you added the button Play in Edit Mesh, and it is not needed"): the Timeline
+            // pages through here - the game's camera on the left, this view on the right, the shot's polygons in the panel
             if (ImGui::IsItemHovered())
-                ImGui::SetTooltip("%s", "The picked event in time, as the game runs it: the camera, the actors, the waits, the texts\n"
-                                        "The view shows the actors and the camera at the playhead");
-            ImGui::SameLine();
-            const bool can = E.scn_ev >= 0 && E.scn_ev < (int)E.scn.regions.size() && !E.scn.regions[E.scn_ev].subs.empty();
-            ImGui::BeginDisabled(!can);
-            if (ImGui::Button("Play in Edit Mesh###scnplay")) {
-                if (stl_cam_) stl_camera(false);   // (S62) the Timeline stays on: back here, it is shown
-                keep_view_next_ = true;   // the same room: the camera stays where it looks till the run's takes it
-                select(Sel{L.c.file, K_DISPLAY, -1, -1});
-                scr_pick(E.scn.regions[E.scn_ev].subs[0], std::string());
-                scr_play_ = true;
-                scr_play_to_ = -1;
-            }
-            ImGui::EndDisabled();
-            if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
-                ImGui::SetTooltip("%s", can ? "Edit Mesh plays this event as the game runs it, for the room's polygons (pick, hide,\n"
-                                              "layers): the timeline at the bottom, the room's cutscenes in a list, Regina to walk"
-                                            : "An event the game starts: this one is a part of another");
+                ImGui::SetTooltip("%s", "The picked event in time, as the game runs it: the shots, the actors, the waits, the texts (the timeline below)\n"
+                                        "The game's camera at the playhead on the left, this view on the right: a click on an actor picks the line\n"
+                                        "that put it there (drag it on); polygons picked on the left - Hide or Show them in the shot (the panel).\n"
+                                        "Edit Mesh of the room goes on at the same tick: its tools on the room's polygons during the cutscene");
         }
         if (!dr) script_newer_line(E);   // 01.11.2026 (review): the messages are over the view now
     }
@@ -2912,7 +2871,10 @@ void App::scenario_panel(Loaded& L, int part) {
     }
     // 01.11.2026 (review): the moves of the view in one line, as the other room editors
     if (!dr) hint_line(T(move_hint(true, true, nullptr, "add here").c_str(), "Правая кнопка: добавить. Тянуть: двигать. Q/E: поворот."),
-              T("Pick: click a zone, a point or an actor; Esc: none\n\n"
+              T("Pick: click a zone, a point or an actor; Esc: none\n"
+                "Points: lime - where an actor walks or looks, blue - a camera's eye and target, cyan - the others\n"
+                "Timeline on: a click on an actor of the run - the line that put it there; the other events' marks dim -\n"
+                "a click on one opens its event\n\n"
                 "Move: drag a mark - along the floor (a zone: its middle); Shift in a drag: height (a point)\n"
                 "The square in the middle: a zone - move it all; a point - move at its height\nA zone's side: resize it, kept straight\n"
                 "Q / E: turn\nIn a drag: Ctrl - no step; Esc or right click - back\nDelete: remove the picked line\nCtrl+X / Ctrl+C: cut, copy the picked line\n"
@@ -2920,10 +2882,24 @@ void App::scenario_panel(Loaded& L, int part) {
                 "View: a drag where nothing is (or Alt + drag) turns it, right drag moves it; F looks at the pick\n"
                 "Right button held + W A S D: fly (Q / E: down, up; Shift: faster; wheel: speed)\n\n"
                 "Right click: add here; on a mark - its line's actions; the game from here",
-                "Щелчок: выбрать зону, точку или актёра\nТянуть: двигать по полу (точка: Shift - вверх / вниз)\n"
+                "Щелчок: выбрать зону, точку или актёра\n"
+                "Точки: салатовые - куда актёр идёт или смотрит, синие - глаз и цель камеры, голубые - остальные\n"
+                "С таймлайном: щелчок по актёру прогона - строка, которая поставила его туда; метки других событий тусклые -\n"
+                "щелчок по такой открывает её событие\n"
+                "Тянуть: двигать по полу (точка: Shift - вверх / вниз)\n"
                 "Квадрат в центре: зона - двигать целиком; точка - двигать на своей высоте\nУгол зоны: менять форму\n"
                 "При перетаскивании: Esc или правый щелчок - отмена\nQ / E: повернуть\nF: показать\nDelete: удалить выбранную строку\nCtrl+X / Ctrl+C: вырезать, копировать строку\nCtrl+V: вставить после неё (в выбранный If или цикл - внутрь)\nCtrl+D: дублировать\nEsc: снять выбор\nAlt + тянуть: вращать вид\nПравая кнопка: добавить сюда, проба в игре отсюда\n"
                 "Правая кнопка, тянуть: сдвинуть вид\nПравая кнопка + W A S D: полёт (Q / E: вниз, вверх; Shift: быстрее; колесо: скорость)"));
+    // 13.12.2026 (S125): the run pages through (the Timeline on) - the shot at the playhead, its cut shape, its polygons (Hide, Show
+    // in the shot), as Edit Mesh's Script had them
+    if (!dr && scn_paged_ && scr_on_ && scr_.tl && scr_.f == L.c.file) {
+        const int sh = scr_shot_of(scr_tick_);
+        const std::string head = (sh >= 0 ? scr_shot_label(L, sh) : std::string("No shot")) + strfmt(", tick %d###dscript", scr_tick_);
+        if (cat_begin(kCatScript, head, ImGuiTreeNodeFlags_DefaultOpen)) {
+            scr_shot_ui(L, true);
+            cat_end(kCatScript);
+        }
+    }
     // names: subroutines by what starts them, texts by their first words. 02.11.2026 (4.2 rest, F16): sub_titles (shared with the
     // pieces panel) - sub_title the names of the line phrases, sub_ui of the list and the Sub combos (in English both, S117)
     std::map<int, std::string> sub_title = sub_titles(L, false), sub_ui = sub_titles(L, true);
@@ -3606,6 +3582,12 @@ void App::scenario_panel(Loaded& L, int part) {
         scn_into_ = scn_into_back_;
         scn_into_back_ = -1;
     }
+    if (here_req && scn_page_back_ != K_NONE) {   // (S187) asked for on Doors or Zones: the new line is of that page - back there, picked
+        for (const ScriptAtom& a : E.scn_atoms)
+            if (akey(a) == E.scn_sel && (scn_page_back_ == K_DOORS ? door_line(a) : scn_quad_at(a) >= 0 && a.b.size() > 2 && a.b[2] >= 1 && a.b[2] <= 11 && a.b[2] != 4))
+                scn_page_go_ = scn_page_back_;
+        scn_page_back_ = K_NONE;
+    }
     // 02.11.2026 (STUDIO_REVIEW_1101 4.2.17): the small form of the ready block picked in "+ Add", under its button (checks:
     // --scn-block-form N opens the form of block N for the shot)
     if (scn_blk_form_req_ >= 0 && (shot_after <= 0 || frame_no >= shot_after - 30)) {
@@ -3799,6 +3781,8 @@ bool in_quad(const float q[4][2], float x, float y, float& area) {
 
 }  // namespace
 
+int tl_lane_of(const VmEvent& e);   // ui_scn_timeline.cpp (S125: an actor's lines)
+
 bool App::scenario_viewport(bool hovered, float img_x, float img_y) {
     Loaded* L = load(sel_.f);
     if (!L) return false;
@@ -3806,7 +3790,7 @@ bool App::scenario_viewport(bool hovered, float img_x, float img_y) {
     if (!scenario_sync(*L)) return false;
     RoomEdit& E = L->ed;
     // 11.11.2026 (S38e): the room's placed actors leave the view while the Timeline shows the run's, come back after (one rebuild)
-    if ((stl_actors_on(*L) && !placed_actors()) != view_dummies_off_) room_mesh(*L, true);
+    if (!scn_paged_ && (stl_actors_on(*L) && !placed_actors()) != view_dummies_off_) room_mesh(*L, true);   // (S125) paging: the run's room
     if (E.scn_text || E.scn_ev < 0 || E.scn_ev >= (int)E.scn.regions.size()) {
         manip_.reset();
         scn_back_.clear();
@@ -3815,6 +3799,15 @@ bool App::scenario_viewport(bool hovered, float img_x, float img_y) {
     }
     // 08.11.2026 (S22d): a line or an enemy's scene another page's menu asked for - the panel adds it at that point to the top of
     // Room start (this page's Add to as it was after it); a paste of lines - as Ctrl+V here
+    if (scn_page_go_ != K_NONE) {   // (S187) the door or the zone is in: its page again
+        const Kind k = scn_page_go_;
+        scn_page_go_ = K_NONE;
+        dz_key_ = E.scn_sel;
+        dz_room_ = L->c.file->stem;
+        keep_view_next_ = true;
+        select(Sel{L->c.file, k, -1, -1});
+        return false;
+    }
     if (room_add_due(*L, K_SCRIPT)) {
         RoomAdd a = room_add_;
         room_add_ = RoomAdd();
@@ -3849,7 +3842,8 @@ bool App::scenario_viewport(bool hovered, float img_x, float img_y) {
     // 14.10.2026: closed scene blocks - their lines are not markers, the block's points are (in its lines: p.atom)
     std::set<int> hidden;
     std::map<int, std::vector<ScnPoint>> spts;
-    scene_marks(E, E.scn.regions[E.scn_ev].nodes, hidden, spts);
+    for (int g = 0; g < (int)E.scn.regions.size(); g++)   // (S125) every event's marks: the one shown and the others, dim
+        if (g == E.scn_ev || !E.scn.regions[g].subs.empty()) scene_marks(E, E.scn.regions[g].nodes, hidden, spts);
     auto points_of = [&](int i) { auto it = spts.find(i); return it != spts.end() ? it->second : scn_points(E.scn_atoms[i]); };
     auto host_i = [](int i, const ScnPoint& p) { return p.atom >= 0 ? p.atom : i; };
     auto host = [&](int i, const ScnPoint& p) -> ScriptAtom& { return E.scn_atoms[host_i(i, p)]; };
@@ -4010,8 +4004,24 @@ bool App::scenario_viewport(bool hovered, float img_x, float img_y) {
     }
     // a marker of the event under the mouse: a point (its foot, the middle and the top of its pole) within 18 pixels, else
     // the smallest zone the mouse is in (01.11.2026: what a click picks, what lights up under the mouse)
-    std::vector<int> ids;
-    for (auto& n : E.scn.regions[E.scn_ev].nodes) atoms_of(n, ids);
+    // 13.12.2026 (S125): the marks of every event the game starts are there (scenario_refresh) - the event shown's first, a click on
+    // another's opens its event; ev_of: an atom's event
+    std::vector<int> ids, cur_ids;
+    std::map<int, int> ev_of;
+    const int ev0 = E.scn_ev;
+    for (auto& n : E.scn.regions[ev0].nodes) atoms_of(n, cur_ids);
+    for (int i : cur_ids) ev_of[i] = ev0;
+    for (int g = 0; g < (int)E.scn.regions.size(); g++) {
+        if (g == ev0 || E.scn.regions[g].subs.empty()) continue;
+        std::vector<int> o;
+        for (auto& n : E.scn.regions[g].nodes) atoms_of(n, o);
+        for (int i : o) ev_of.emplace(i, g);
+    }
+    for (const auto& kv : ev_of) ids.push_back(kv.first);
+    auto other = [&](int i) {
+        const auto it = ev_of.find(i);
+        return it != ev_of.end() && it->second != ev0;
+    };
     auto mark_at = [&](int& best_pt, bool& best_is_pt) {
         int best = -1;
         best_pt = 0;
@@ -4027,7 +4037,7 @@ bool App::scenario_viewport(bool hovered, float img_x, float img_y) {
                 for (float up : {0.0f, ps[k].turn_at >= 0 ? 900.0f : 300.0f, ps[k].turn_at >= 0 ? 1800.0f : 600.0f}) {
                     float sx, sy;
                     if (!v3d_.project(x, y - up, z, sx, sy)) continue;
-                    const float d = (sx - mx) * (sx - mx) + (sy - my) * (sy - my);
+                    const float d = ((sx - mx) * (sx - mx) + (sy - my) * (sy - my)) * (other(i) ? 2.25f : 1.0f);   // (S125) the event shown's first
                     if (d < bd) { bd = d; best = i; best_pt = k; best_is_pt = true; }
                 }
             }
@@ -4042,10 +4052,140 @@ bool App::scenario_viewport(bool hovered, float img_x, float img_y) {
                 bool ok = true;
                 for (int k = 0; k < 4 && ok; k++) ok = v3d_.project(rd(a, q + k * 4), y, rd(a, q + k * 4 + 2), s[k][0], s[k][1]);
                 float area;
-                if (ok && in_quad(s, mx, my, area) && area < barea) { barea = area; best = i; }
+                if (ok && in_quad(s, mx, my, area)) {
+                    if (other(i)) area *= 4.0f;   // (S125) the event shown's zones first
+                    if (area < barea) { barea = area; best = i; }
+                }
             }
         return best;
     };
+    // 13.12.2026 (S125, the player: "a character simply cannot be picked - not in the script while it plays, not anywhere; they are
+    // picked not at all obviously"): paging through, an actor of the run at the playhead under the mouse (within 18 px of its post,
+    // foot to head) - the line of the event shown (or of what it starts) that put it where it is: the last that placed it or sent it
+    // to a point by the playhead, else the first after; in a closed scene block - the block, at that point
+    auto pos_pt = [&](int atom) {   // the point an actor stands at or goes to (not where it looks, not a camera's)
+        const std::vector<ScnPoint> ps = scn_points(E.scn_atoms[atom]);
+        for (int k = 0; k < (int)ps.size(); k++)
+            if (!std::strcmp(ps[k].name, "place") || !std::strcmp(ps[k].name, "point")) return k;
+        return -1;
+    };
+    auto actor_at = [&]() {
+        int best = -1;
+        if (!scn_paged_ || !stl_actors_on(*L) || !scr_.tl || scr_.f != L->c.file) return best;
+        const VmState* st = stl_state();
+        if (!st) return best;
+        float bd = 18.0f * 18.0f;
+        for (int k = 0; k < kVmActors; k++) {
+            const VmActor& a = st->act[k];
+            if (!a.live || !a.shown) continue;
+            if (k == 10 && cams_reg_f_ == L->c.file && (view_walk_ || view_regina_)) continue;   // the player walks his own Regina
+            // (S188) by its post, and by the figure where the motion carries it (hanging under the edge, half a metre off its place)
+            for (int w = 0; w < (a.posed && fig_models() ? 2 : 1); w++) {
+                const float* p = w ? a.body : a.pos;
+                const float y0 = w ? a.body[1] + 850 : a.pos[1], y1 = w ? a.body[1] - 750 : a.pos[1] - 1700;
+                float fx, fy, hx, hy;
+                if (!v3d_.project(p[0], y0, p[2], fx, fy) || !v3d_.project(p[0], y1, p[2], hx, hy)) continue;
+                const float vx = hx - fx, vy = hy - fy, l2 = vx * vx + vy * vy;
+                const float u = l2 > 1e-6f ? std::clamp(((mx - fx) * vx + (my - fy) * vy) / l2, 0.0f, 1.0f) : 0.0f;
+                const float dx = fx + vx * u - mx, dy = fy + vy * u - my, d = dx * dx + dy * dy;
+                if (d < bd) {
+                    bd = d;
+                    best = k;
+                }
+            }
+        }
+        return best;
+    };
+    auto actor_line = [&](int k) {   // its line (an atom); -1: no line of the event shown moves it
+        if (k < 0 || !stl_.tl || stl_.tl != scr_.tl || E.scn_atoms.size() != scr_.atoms.size()) return -1;
+        if (scn_al_tl_ == stl_.tl && scn_al_tick_ == scr_tick_ && scn_al_k_ == k && scn_al_ev_ == E.scn_ev) return scn_al_;
+        std::vector<std::pair<int, int>> by;   // its lines by the playhead: the tick, the atom
+        int after = -1, ta = 0;
+        for (const VmEvent& e : stl_.tl->events) {
+            if (tl_lane_of(e) != 1 || e.slot != k || e.atom < 0 || e.atom >= (int)E.scn_atoms.size() || !stl_.mine.count(e.atom)) continue;
+            if (pos_pt(e.atom) < 0) continue;
+            if (e.tick <= scr_tick_) by.push_back({e.tick, e.atom});
+            else if (after < 0 || e.tick < ta) {
+                ta = e.tick;
+                after = e.atom;
+            }
+        }
+        std::stable_sort(by.begin(), by.end(), [](const std::pair<int, int>& a, const std::pair<int, int>& b) { return a.first < b.first; });
+        int line = by.empty() ? after : by.back().second;
+        // 23.12.2026 (S188, the player in ST404: "I want to correct Regina's place in this scene and cannot"): a line that sends it to
+        // a point holds it once it is nearer that point than where it set out from (at a walk's first tick the mouse moved the walk's
+        // end, she stood where she was; a line that turns it to a point never held it): else the line before - one that placed it, or
+        // that brought it where it stood when the next came
+        auto pos = [&](int tick, float p[3]) {
+            const VmState s = stl_.tl->at(std::clamp(tick, 0, stl_.tl->end));
+            for (int q = 0; q < 3; q++) p[q] = s.act[k].pos[q];
+        };
+        float at[3], from[3];
+        if (!by.empty()) pos(scr_tick_, at);
+        for (size_t i = by.size(), n = 0; i-- > 0 && n < 12; n++) {
+            const ScriptAtom& a = E.scn_atoms[(size_t)by[i].second];
+            const ScnPoint p = scn_points(a)[(size_t)pos_pt(by[i].second)];
+            bool holds = !std::strcmp(p.name, "place");
+            if (!holds) {
+                pos(by[i].first, from);
+                const float to = std::hypot(at[0] - rd(a, p.at), at[2] - rd(a, p.at + 4)), gone = std::hypot(at[0] - from[0], at[2] - from[2]);
+                holds = i + 1 == by.size() ? to <= gone : to <= 200.0f;
+            }
+            if (holds) {
+                line = by[i].second;
+                break;
+            }
+            for (int q = 0; q < 3; q++) at[q] = from[q];
+        }
+        scn_al_tl_ = stl_.tl;
+        scn_al_tick_ = scr_tick_;
+        scn_al_k_ = k;
+        scn_al_ev_ = E.scn_ev;
+        return scn_al_ = line;
+    };
+    auto owner = [&](int atom, int& pt) {   // the line a click takes for it (its closed scene block, else itself), its point there
+        pt = 0;
+        if (atom < 0) return -1;
+        const int own = pos_pt(atom);
+        if (own < 0) return -1;
+        const int at = scn_points(E.scn_atoms[atom])[own].at;
+        for (const auto& kv : spts)
+            for (int k = 0; k < (int)kv.second.size(); k++)
+                if ((kv.second[k].atom >= 0 ? kv.second[k].atom : kv.first) == atom && kv.second[k].at == at) {
+                    pt = k;
+                    return ev_of.count(kv.first) ? kv.first : -1;
+                }
+        if (hidden.count(atom)) return -1;
+        pt = own;
+        return ev_of.count(atom) ? atom : -1;
+    };
+    // (S125, checks) --scn-drag-probe dx,dy --scn-probe-actor K: the mouse at actor K of the run (the middle of its post), pressed
+    // and dragged from there; <shot>.actors.txt - the run's actors at the playhead, the line a click on each takes
+    if (scn_probe_ && scn_probe_actor_ >= 0 && frame_no <= 40) {
+        const VmState* st = scn_paged_ && stl_actors_on(*L) ? stl_state() : nullptr;
+        std::string rep = strfmt("tick %d, event %d, paging %d, run %s\n", scr_tick_, E.scn_ev, scn_paged_ ? 1 : 0, st ? "yes" : "no");
+        scn_probe_t_[0] = scn_probe_t_[1] = -1;
+        for (int k = 0; st && k < kVmActors; k++) {
+            const VmActor& a = st->act[k];
+            if (!a.live || !a.shown) continue;
+            float sx = -1, sy = -1;
+            const bool on = a.posed && fig_models() ? v3d_.project(a.body[0], a.body[1], a.body[2], sx, sy)   // (S188) her figure's pelvis
+                                                    : v3d_.project(a.pos[0], a.pos[1] - 850, a.pos[2], sx, sy);
+            int apt = 0;
+            const int ln = owner(actor_line(k), apt);
+            rep += strfmt("actor %d at %.0f %.0f %.0f, its pelvis %.0f %.0f %.0f, on screen %s %.0f %.0f, line %s point %d\n", k, a.pos[0], a.pos[1],
+                          a.pos[2], a.body[0], a.body[1], a.body[2], on ? "yes" : "no", sx, sy, ln >= 0 ? akey(E.scn_atoms[ln]).c_str() : "-", apt);
+            if (k != scn_probe_actor_ || !on) continue;
+            scn_probe_t_[0] = img_x + sx;
+            scn_probe_t_[1] = img_y + sy;
+            if (frame_no == 40 && ln >= 0) {
+                scn_probe_before_.clear();
+                for (uint8_t v : E.scn_atoms[ln].b) scn_probe_before_ += strfmt("%02X ", v);
+                scn_probe_before_ += "(" + akey(E.scn_atoms[ln]) + ")";
+            }
+        }
+        if (frame_no == 40) write_text(u8path(shot_path + ".actors.txt"), rep);
+    }
     // a press on another point of the line: the tool onto it, dragged by its mark; on no handle: the marker under the mouse
     // picks its line and drags it (a point by its mark, a zone by its middle); the square drags the point at its own height
     if (hovered && !io.KeyAlt && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
@@ -4071,7 +4211,28 @@ bool App::scenario_viewport(bool hovered, float img_x, float img_y) {
                     best_pt = std::max(0, ch.pt);
                 }
             }
-            if (best >= 0) {
+            int apt = 0;   // (S125) an actor of the run under the mouse (no mark of the event shown nearer): its line, dragged
+            const int aln = best >= 0 && best_is_pt && !other(best) ? -1 : owner(actor_line(actor_at()), apt);
+            if (aln >= 0) {
+                if (other(aln)) {   // a line of what the event starts: that event, the playhead where it is
+                    stl_want_tick_ = scr_tick_;
+                    E.scn_ev = ev_of[aln];
+                }
+                scr_play_ = false;
+                E.scn_sel = akey(E.scn_atoms[aln]);
+                scn_pt_key_ = E.scn_sel;
+                scn_pt_ = apt;
+                scn_scroll_ = true;
+                pi = aln;
+                geometry();
+                if (!pts.empty() && manip_geo(v3d_, spec).ok) manip_.grab(env, spec, MH_BODY);
+                scenario_refresh(*L);
+                took = true;
+            } else if (best >= 0) {
+                if (other(best)) {   // (S125) another event's mark: its event (one the event shown starts - the playhead stays)
+                    if (scn_paged_ && stl_.mine.count(best)) stl_want_tick_ = scr_tick_;
+                    E.scn_ev = ev_of[best];
+                }
                 E.scn_sel = akey(E.scn_atoms[best]);
                 scn_pt_key_ = E.scn_sel;
                 scn_pt_ = best_is_pt ? best_pt : 0;
@@ -4090,7 +4251,7 @@ bool App::scenario_viewport(bool hovered, float img_x, float img_y) {
     if (hovered && ImGui::IsMouseReleased(ImGuiMouseButton_Left)) {
         struct OwnHit { float d; RoomHit h; };
         std::vector<OwnHit> own_pts, own_quads;
-        for (int i : ids) {
+        for (int i : cur_ids) {   // (S125) the event shown's
             const ScriptAtom& a = E.scn_atoms[i];
             if (a.kind != ScriptAtom::OP || a.b.empty() || hidden.count(i)) continue;
             const int lk = line_room_kind(a);
@@ -4260,7 +4421,12 @@ bool App::scenario_viewport(bool hovered, float img_x, float img_y) {
         bool hpt = false;
         if (hovered && !manip_.holds() && !hot && !ImGui::IsMouseDown(ImGuiMouseButton_Right)) {
             const int h = mark_at(hp, hpt);
-            if (h >= 0) hk = akey(E.scn_atoms[h]);
+            int apt = 0;   // (S125) an actor of the run: its line lights up, the hand says a click takes it
+            const int aln = h >= 0 && hpt && !other(h) ? -1 : owner(actor_line(actor_at()), apt);
+            if (aln >= 0) {
+                hk = akey(E.scn_atoms[aln]);
+                ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+            } else if (h >= 0) hk = akey(E.scn_atoms[h]);
         } else if (!hovered) {
             hk = scn_list_hov_;
             // 08.11.2026 (S22e): the Room tab's row of a door, a zone, a light, an effect, a sound or an event shot - its mark
@@ -4294,9 +4460,22 @@ bool App::scenario_viewport(bool hovered, float img_x, float img_y) {
         // (as a left click picks it), the menu starts with its actions, as in Enemies and Items
         int bp = 0;
         bool bip = false;
-        const int b = mark_at(bp, bip);
+        int b = mark_at(bp, bip);
+        if (b < 0 || !bip || other(b)) {   // (S125) an actor of the run: the line that put it there
+            int apt = 0;
+            const int aln = owner(actor_line(actor_at()), apt);
+            if (aln >= 0) {
+                b = aln;
+                bp = apt;
+                bip = true;
+            }
+        }
         scn_menu_line_ = b >= 0;
         if (b >= 0) {
+            if (other(b)) {   // (S125) another event's: its event (one the event shown starts - the playhead stays)
+                if (scn_paged_ && stl_.mine.count(b)) stl_want_tick_ = scr_tick_;
+                E.scn_ev = ev_of[b];
+            }
             E.scn_sel = akey(E.scn_atoms[b]);
             scn_pt_key_ = E.scn_sel;
             scn_pt_ = bip ? bp : 0;
@@ -4362,7 +4541,7 @@ bool App::scenario_viewport(bool hovered, float img_x, float img_y) {
         if (sel_i >= 0) order.push_back(sel_i);
         if (hov_i >= 0 && hov_i != sel_i) order.push_back(hov_i);
         if (view_labels_)
-            for (int i : ids)
+            for (int i : cur_ids)   // (S125) the event shown's
                 if (i != sel_i && i != hov_i) order.push_back(i);
         ImDrawList* nl = ImGui::GetWindowDrawList();
         nl->PushClipRect(r0, r1, true);
@@ -4468,6 +4647,7 @@ void App::input_probe() {
     tour_feed();            // 16.11.2026 (S75): DCME_TOUR (ui_crawl.cpp)
     ccam_feed();            // 08.11.2026 (S22g): --ccam-probe (ui_camcoll.cpp)
     obj_feed();             // 11.11.2026 (S38c): --obj-probe (ui_rooms.cpp)
+    mylight_feed();         // 14.12.2026 (S138): DCME_PROBE_MYLIGHT_CLICKS (ui_view.cpp)
     if (!scn_probe_) return;
     ImGuiIO& io = ImGui::GetIO();
     const int f = frame_no;

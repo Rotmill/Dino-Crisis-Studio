@@ -14,6 +14,7 @@
 #include "gfx.h"
 #include "i18n.h"
 #include "ui.h"
+#include "version.h"
 
 using namespace dc;
 
@@ -121,6 +122,9 @@ static void apply_style(float scale) {
     // so it reads as off next to an active one
     c[ImGuiCol_CheckboxSelectedBg] = ImVec4(0.22f, 0.23f, 0.25f, 1);
     c[ImGuiCol_NavCursor] = accent;
+    // 22.12.2026 (S183, the audit: under any question of the studio its dark screen went light grey): under a box it goes darker
+    c[ImGuiCol_ModalWindowDimBg] = ImVec4(0, 0, 0, 0.45f);
+    c[ImGuiCol_NavWindowingDimBg] = ImVec4(0, 0, 0, 0.30f);
     s.DisabledAlpha = 0.45f;
     s.ScaleAllSizes(scale);
 }
@@ -131,6 +135,11 @@ int main(int argc, char** argv) {
         if (!strcmp(argv[i], "--names")) {   // сборка пакета игры (rebuild.ps1): mods\names.txt без окна
             App app;
             const int r = app.names_only(argc, argv);
+            CoUninitialize();
+            return r;
+        } else if (!strcmp(argv[i], "--lamp-walk")) {   // 25.12.2026 (S197) a check with no window (ui_ride.cpp lamp_walk)
+            App app;
+            const int r = app.lamp_walk(argc, argv);
             CoUninitialize();
             return r;
         }
@@ -159,7 +168,7 @@ int main(int argc, char** argv) {
     SDL_GetDisplayUsableBounds(0, &usable);
     int ww = std::min((int)(1440 * scale), usable.w - 40), wh = std::min((int)(900 * scale), usable.h - 60);
     if (shot) { ww = shot_w; wh = shot_h; scale = 1; }
-    SDL_Window* win = SDL_CreateWindow("Dino Crisis ME Studio", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, ww, wh,
+    SDL_Window* win = SDL_CreateWindow("Dino Crisis ME Studio v" DCME_STUDIO_VERSION, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, ww, wh,
                                        SDL_WINDOW_OPENGL | SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI | (shot ? SDL_WINDOW_HIDDEN : 0));
     if (!win) return 1;
     SDL_GLContext ctx = SDL_GL_CreateContext(win);
@@ -186,7 +195,7 @@ int main(int argc, char** argv) {
 
     App app;
     app.init(win, argc, argv);
-    if (!shot) SDL_ShowWindow(win);
+    if (!shot) app.window_show();   // 22.12.2026 (S183): where it was left (its place, size, screen, maximized)
     // снимок: рисуем в свою текстуру (окно скрыто — его буфер не годится)
     unsigned sfbo = 0, stex = 0;
     if (shot) {
@@ -199,6 +208,10 @@ int main(int argc, char** argv) {
         gl::BindFramebuffer(GL_FRAMEBUFFER, 0);
     }
     while (!app.quit) {
+        // 22.12.2026 (S183, the audit: minimized, the studio drew without a stop - 26 % of a core: a minimized window has no vertical
+        // sync to wait for): with nothing of it on the screen it looks ten times a second; at work (a build, a bake, a sound) - as often
+        // as on the screen
+        if (!shot && app.out_of_sight()) SDL_WaitEventTimeout(nullptr, app.at_work() ? 15 : 100);
         SDL_Event e;
         while (SDL_PollEvent(&e)) {
             ImGui_ImplSDL2_ProcessEvent(&e);

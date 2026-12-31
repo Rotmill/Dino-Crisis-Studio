@@ -11,7 +11,6 @@
 //   hdtiles  <образ> <ФАЙЛ> <json>         плитки загрузок файла (XXH3), его окна и палитры - для проверок hdimport
 //   check    <образ> <папка> [source]      31.10.2026: проверка мода (mods или пакет): ошибки, файлы самой игры, лишнее, пределы
 //   uimap    <образ> <out.png> [ключ=значение ...]  21.11.2026: экран карты инвентаря, как его рисует игра (раздел Interface)
-//   checkzip <образ> <mods> <пакет> <zip> [keep]  zip пакета без файлов самой игры и мусора (keep - со всем, как раньше)
 //   states   <образ> [ИМЯ]                 01.11.2026: состояния комнат (фаза и флаги): что показывает каждое
 //   cheats   <game folder> [key=value ...]  01.11.2026 (item 21): the player's cheats (dc_cheats.cfg): every key; or set them
 //   cheatpacks <game folder> [<image>]     02.11.2026: the cheat packages from the disc (mods\_cheats\play_as: the heroes)
@@ -20,6 +19,7 @@
 //   texpacks <image> <mods>                07.12.2026 (S108): the HD texture packs put into <mods>\Third-Party Texture Packs (S111;
 //                                          Texture Packs till S110, moved there first) - archives, folders - go into that
 //                                          package, then it is built - the game runs it before it reads mods
+#include <atomic>
 #include <chrono>
 #include <cstring>
 #include <iostream>
@@ -29,6 +29,7 @@
 #include <cmath>
 #include <functional>
 #include <sstream>
+#include <thread>
 
 #include "cheatpacks.h"
 #include "cheats.h"
@@ -45,17 +46,20 @@
 #include "script_edit.h"
 #include "pieces.h"
 #include "roombake.h"
+#include "roomtwin.h"
 #include "smooth.h"      // 09.12.2026 (S113): smooth, smoothbake
 #include "packs.h"
 #include "pack_merge.h"
 #include "room_states.h"
 #include "room_vm.h"
+#include "rides.h"   // 25.12.2026 (S193)
 #include "scenario.h"
 #include "scn_ops.h"
 #include "scn_scenes.h"
 #include "species.h"
 #include "texts_csv.h"
 #include "twosided.h"
+#include "faces.h"       // 25.12.2026 (S191): faces
 #include "iface_map.h"   // 21.11.2026: uimap
 #include "texpacks.h"    // 07.12.2026 (S108, S109): texpacks
 #include "workers.h"     // 08.12.2026 (S110): DCME_TP_THREADS, DCME_TP_MEMORY_MB, DCME_TP_PROGRESS
@@ -65,8 +69,7 @@
 
 using namespace dc;
 
-// 10.10.2026: mod packages without the window (checks): packs <mods> | packnew <mods> <name> | packzip <mods> <dir> <zip> |
-// packinstall <mods> <zip> [replace] | packorder <mods> <dir,-dir,...>
+// 10.10.2026: mod packages without the window (checks): packs <mods> | packnew <mods> <name> | packorder <mods> <dir,-dir,...>
 static int pack_cmd(int argc, char** argv) {
     const std::string cmd = argv[1];
     const fs::path mods = u8path(argv[2]);
@@ -85,22 +88,6 @@ static int pack_cmd(int argc, char** argv) {
     if (cmd == "packnew" && argc > 3) {
         if (!pack_create(mods, argv[3], dir, err)) { std::cerr << err << "\n"; return 1; }
         std::cout << "new " << dir << "\n";
-        return 0;
-    }
-    if (cmd == "packzip" && argc > 4) {
-        int n = 0;
-        if (!pack_build_zip(mods, argv[3], u8path(argv[4]), err, &n)) { std::cerr << err << "\n"; return 1; }
-        std::cout << "zip " << argv[4] << " files " << n << "\n";
-        return 0;
-    }
-    if (cmd == "packinstall" && argc > 3) {
-        bool exists = false;
-        const bool replace = argc > 4 && std::string(argv[4]) == "replace";
-        if (!pack_install_zip(u8path(argv[3]), mods, replace, dir, exists, err)) {
-            std::cerr << err << (exists ? " (exists)" : "") << "\n";
-            return exists ? 3 : 1;
-        }
-        std::cout << "installed " << dir << "\n";
         return 0;
     }
     if (cmd == "packorder" && argc > 3) {
@@ -128,13 +115,12 @@ static int pack_cmd(int argc, char** argv) {
         std::cout << "order saved\n";
         return 0;
     }
-    std::cerr << "usage: packs <mods> | packnew <mods> <name> | packzip <mods> <dir> <zip> | packinstall <mods> <zip> [replace] | "
-                 "packorder <mods> <dir,-dir,...>\n";
+    std::cerr << "usage: packs <mods> | packnew <mods> <name> | packorder <mods> <dir,-dir,...>\n";
     return 2;
 }
 
 // 01.11.2026 (item 21): the player's cheats without the window (no image). cheats <game folder>: every key, its value, default
-// and range; cheats <game folder> key=value ...: set (into the range; on / off, a list's choice by its name, 35 or 35%), written
+// and range; cheats <game folder> key=value ...: set (into the range; on / off, a list's choice by its name, 35 or 35%; S131: x1.5), written
 // as the window writes it, the changes printed. A key that is not one: nothing written, the keys close to it.
 static int cheats_cmd(int argc, char** argv) {
     const fs::path game = cheats_game_dir(u8path(argv[2]));
@@ -155,6 +141,8 @@ static int cheats_cmd(int argc, char** argv) {
                     also += strfmt("%s%s %s", also.empty() ? "; also " : ", ", cheats_num(x).c_str(), cheats_value_text(i, x, false).c_str());
             return s + also;
         }
+        if (d.pct < 0)   // 14.12.2026 (S131): a multiplier - the file's numbers and as the window shows them
+            return cheats_num(d.lo) + "-" + cheats_num(d.hi) + " = x" + cheats_num(d.lo * -d.pct) + "-x" + cheats_num(d.hi * -d.pct);
         const float k = d.pct > 0 ? d.pct : 1.0f;
         return cheats_num(d.lo * k) + "-" + cheats_num(d.hi * k) + (d.pct > 0 ? "%" : "");
     };
@@ -191,14 +179,17 @@ static int cheats_cmd(int argc, char** argv) {
             const int i = g_cheat_order[n];
             const CheatDef& d = g_cheat_defs[i];
             const int ov = cheats_changed(c, i) ? cheats_overrider(c, i) : -1;
-            std::cout << strfmt("%c %-24s %-8s %-8s %s (%s)%s%s%s%s%s\n", cheats_changed(c, i) ? '*' : ' ',
+            std::cout << strfmt("%c %-24s %-8s %-8s %s (%s)%s%s%s%s%s%s\n", cheats_changed(c, i) ? '*' : ' ',
                                 ((d.flags & CHEAT_MORE) ? std::string("  ") + d.key : std::string(d.key)).c_str(), cheats_num(c.v[i]).c_str(),
                                 cheats_num(d.def).c_str(), cheats_value_text(i, c.v[i], false).c_str(), range(i).c_str(),
                                 (d.flags & CHEAT_EXPERIMENTAL) ? " experimental" : "", (d.flags & CHEAT_NEXT_ROOM) ? " next-room" : "",
-                                (d.flags & CHEAT_HIDDEN) ? " unused" : "", c.have_caps && !c.caps[i] ? " NOT IN THIS GAME VERSION YET" : "",
+                                (d.flags & CHEAT_HIDDEN) ? " unused" : "", (d.flags & CHEAT_EDGE) ? " end-of-row" : "",   // (S131) no row of its own
+                                c.have_caps && !c.caps[i] ? " NOT IN THIS GAME VERSION YET" : "",
                                 ov >= 0 ? strfmt(" no effect while %s=%s", g_cheat_defs[ov].key, cheats_num(c.v[ov]).c_str()).c_str() : "");
         }
-        std::cout << cheats_on_count(c) << " not at default" << (c.v[CHEAT_ON] < 0.5f ? ", cheat.on is off" : "") << "\n";
+        int nset = 0;   // 14.12.2026 (S131): the keys marked "*" (cheats_on_count counts the window's rows: an end of a row is its row)
+        for (int i = 0; i < CHEAT_COUNT; i++) nset += i != CHEAT_ON && !(g_cheat_defs[i].flags & CHEAT_HIDDEN) && cheats_changed(c, i) ? 1 : 0;
+        std::cout << nset << " not at default" << (c.v[CHEAT_ON] < 0.5f ? ", cheat.on is off" : "") << "\n";
         return 0;
     }
     int changed = 0;
@@ -252,13 +243,15 @@ static int cheatpacks_cmd(int argc, char** argv) {
 static int usage() {
     std::cerr << "usage: list <image> | roomsig <image> <ST10D> [export.json] | piececopies <image> <ROOM> <its mods folder> [the DAT the game reads] | export <image> <folder> [NAME...] | convert <image> <mods> | selftest <image> | "
                  "textsout <image> <mods> <csv> | textsin <image> <mods> <csv> | hdimport <image> <pack folder or archive> <mods> [replace] | "
-                 "hdtiles <image> <FILE> <json> | check <image> <folder> [source] | checkzip <image> <mods> <package> <zip> [keep] | "
+                 "hdtiles <image> <FILE> <json> | check <image> <folder> [source] | "
                  "cheats <game folder> [key=value ...] | cheatpacks <game folder> [<image>] | merge <image> <mods> [plan|drop] | "
                  "texpacks <image> <mods> | "
-                 "roomvm <image> <ROOM> [sub] [ticks] [out.json] [flag=B/b,..] [rec=N] [slot=N] [ext=N] [raise=B/b@T,..] [answers=0] [gone=0] [story=1] [model=1] | roomvm <image> all [ticks] [list] [answers=0] [gone=0] | "
+                 "roomvm <image> <ROOM> [sub] [ticks] [out.json] [flag=B/b,..] [rec=N] [slot=N] [ext=N] [raise=B/b@T,..] [answers=0] [gone=0] [story=1] [model=1] [by=N] [mash=0] [figs=0] [path=N] | roomvm <image> all [ticks] [list] [answers=0] [gone=0] [figs=1] [mash=0] | "
+                 "roomvm <image> <ROOM>|all parts | "
                  "stepsounds <image> <out folder> | uimap <image> <out.png> [floor= seen= here= target= doors= mark= facing= frame= inventory= scale= mods= hits=] | "
                  "bodyrule <image> <bake folder> [ROOM|all] (the disc's script; a mod's script.txt is not read) | "
-                 "smooth <image> [mods=<folder>] | smoothbake <image> <RoomBake folder> [mods=<folder>] [dry]\n";
+                 "smooth <image> [mods=<folder>] | smoothbake <image> <RoomBake folder> [mods=<folder>] [dry] | tixprobe <image> <dir> | "
+                 "twin <image> <ROOM> <ROOM after> [lights.json] [out.json]\n";
     return 2;
 }
 
@@ -304,6 +297,7 @@ static int texpacks_cmd(int argc, char** argv) {
 // one rule for every room of the disc (/PSX/DATA/ST*.DAT with a room mesh). The room's DAT - the one the game reads (mods=: the
 // folder and its packages that are on, the later wins), else the disc's.
 // smooth <image> [mods=<folder>] - the rule's objects, a line each (the lines of the reference smooth_ref.py report), then the total.
+// 14.12.2026 (S139): and the objects with their normals only (round by the shape, smooth.h) - a line each, the totals split.
 // smoothbake <image> <RoomBake> [mods=<folder>] [dry] - the key into every bake of <RoomBake>\display, the Studio's and the
 // auto-bakes (their made_by, made and the rest as they were): written where it changed (none - taken away), a line each; dry -
 // nothing written. Exit 0 - done, 1 - a bake not read or not written
@@ -326,7 +320,7 @@ static int smooth_cmd(Disc& d, int argc, char** argv) {
     }
     std::sort(rooms.begin(), rooms.end(), [](const DiscFile* a, const DiscFile* b) { return a->path < b->path; });
     std::map<std::string, std::vector<SmoothRec>> res;   // "ST113" -> its records
-    int nobj = 0, npoly = 0, nroom = 0, nmesh = 0;
+    int nobj = 0, npoly = 0, nroom = 0, nmesh = 0, nrgb = 0, prgb = 0;   // S139: nrgb, prgb - the smoothed ones (their colours too)
     for (const DiscFile* f : rooms) {
         std::vector<SmoothRec> r;
         std::vector<SmoothObj> objs;
@@ -339,13 +333,18 @@ static int smooth_cmd(Disc& d, int argc, char** argv) {
             std::cout << smooth_line(st, o) << "\n";
             nobj++;
             npoly += o.n;
+            if (o.rgb) {
+                nrgb++;
+                prgb += o.n;
+            }
         }
         if (!r.empty()) {
             nroom++;
             res[st] = std::move(r);
         }
     }
-    std::cout << strfmt("smoothed objects: %d, polygons: %d, rooms: %d\n", nobj, npoly, nroom);
+    std::cout << strfmt("objects with normals: %d, polygons: %d, rooms: %d; of them smoothed (their colours too): %d objects, %d polygons\n",
+                        nobj, npoly, nroom, nrgb, prgb);
     std::cout << strfmt("rooms with a mesh: %d of %d files ST*.DAT; their DATs from %s\n", nmesh, (int)rooms.size(),
                         mods.empty() ? "the disc" : ("the game's view of " + path_u8(mods) + ", else the disc").c_str());
     if (!bake) return 0;
@@ -392,6 +391,223 @@ static int smooth_cmd(Disc& d, int argc, char** argv) {
     return nerr ? 1 : 0;
 }
 
+// 15.12.2026 (S146, the audit 15.12 O2): textures\index.txt as the studio keeps it (convert_tex.h tex_index_update) against Rebuild
+// mod's (convert_textures + convert_ui_textures, run on a copy of the folder): tixprobe <image> <dir> - <dir>\mods made anew. Made
+// there: a changed texture of a character, one with the game's own pixels, a name with no such window, changed textures of a
+// room, an Interface picture; each step compared to the byte, the times of a cold and a warm run, nothing written when nothing
+// changed, written again when a picture it lists changes in place, stopped when asked, gone with the pictures, a new cache (the
+// studio started again) over Rebuild's own index. <dir>\tix_probe.txt
+static int tix_probe_cmd(Disc& d, int argc, char** argv) {
+    if (argc < 4) return usage();
+    const fs::path dir = u8path(argv[3]), mods = dir / "mods", rb = dir / "mods_rebuild", idx = mods / "textures" / "index.txt";
+    std::error_code ec;
+    fs::remove_all(mods, ec);
+    fs::remove_all(rb, ec);
+    fs::create_directories(mods, ec);
+    std::string log;
+    int fails = 0;
+    auto say = [&](const std::string& s) {
+        log += s + "\n";
+        std::cout << s << "\n";
+    };
+    auto check = [&](bool ok, const std::string& what) {
+        say(std::string(ok ? "OK   " : "FAIL ") + what);
+        fails += ok ? 0 : 1;
+    };
+    auto text = [](const fs::path& p) {
+        Bytes b;
+        return read_file(p, b) ? std::string(b.begin(), b.end()) : std::string("<none>");
+    };
+    auto ms = [](std::chrono::steady_clock::time_point t) {
+        return (long long)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t).count();
+    };
+    auto mtime = [](const fs::path& p) {
+        std::error_code e;
+        return fs::exists(p, e) ? (long long)fs::last_write_time(p, e).time_since_epoch().count() : -1LL;
+    };
+    Library lib;
+    auto t0 = std::chrono::steady_clock::now();
+    lib.build(d);
+    say(strfmt("catalog: %lld ms", ms(t0)));
+    TexIndexCache tc;
+    std::string said;
+    int r = 0;
+    auto tix = [&](const char* what) {
+        const auto t = std::chrono::steady_clock::now();
+        r = tex_index_update(d, lib, mods, tc, said, nullptr, face_index_tail(mods));
+        const long long took = ms(t);
+        size_t np = 0, nb = 0;
+        for (auto& kv : tc.places)
+            for (auto& pl : kv.second) {
+                np++;
+                nb += pl.hash.size() + pl.line.size() + 2 * sizeof(std::string);
+            }
+        say(strfmt("tix, %s: %d in %lld ms (%s); files read %d, places %d (about %d KB)", what, r, took, said.c_str(), (int)tc.places.size(),
+                   (int)np, (int)(nb / 1024)));
+    };
+    auto rebuild = [&]() {   // Rebuild mod's text: the folder copied, its index away, convert_textures and convert_ui_textures there
+        fs::remove_all(rb, ec);
+        fs::copy(mods, rb, fs::copy_options::recursive, ec);
+        fs::remove(rb / "textures" / "index.txt", ec);
+        ConvertReport rep;
+        const auto t = std::chrono::steady_clock::now();
+        convert_textures(d, lib, rb, rep, nullptr);
+        convert_ui_textures(d, rb, rep, nullptr);
+        convert_faces(rb, rep);
+        say(strfmt("  Rebuild mod's textures: %lld ms", ms(t)));
+        return text(rb / "textures" / "index.txt");
+    };
+    auto same = [&](const char* when) {
+        const std::string a = text(idx), b = rebuild();
+        int n = 0;
+        for (char c : a) n += c == '\n' ? 1 : 0;
+        check(a == b, strfmt("%s: the same text as Rebuild mod writes (%s)", when, a == "<none>" ? "no index" : strfmt("%d bytes, %d lines", (int)a.size(), n).c_str()));
+        if (a != b) {
+            write_text(dir / (std::string("tix_") + when + ".txt"), a);
+            write_text(dir / (std::string("rebuild_") + when + ".txt"), b);
+        }
+    };
+    auto changed = [&](const fs::path& p, const TexCrop& c, uint32_t x) {   // twice its size, its colors turned
+        const int w = c.w() * 2, h = c.h() * 2;
+        std::vector<uint32_t> px((size_t)w * h);
+        for (int y = 0; y < h; y++)
+            for (int k = 0; k < w; k++) px[(size_t)y * w + k] = 0xFF000000u | ((c.rgba[(size_t)(y / 2) * c.w() + k / 2] ^ x) & 0xFFFFFFu);
+        return write_png(p, w, h, px.data());
+    };
+    // a character's textures: the first one of the catalog with 2 windows or more
+    std::string who;
+    std::vector<TexCrop> cc;
+    int nact = 0;
+    for (const LibActor& a : lib.actors) {
+        if (!a.at.f) continue;
+        FileContent fc;
+        if (!analyze(d, *a.at.f, fc) || a.at.part < 0 || a.at.part >= (int)fc.actors.size()) continue;
+        nact++;
+        cc = crops_for_model(fc.vram, fc.actors[(size_t)a.at.part].model);
+        if (cc.size() >= 2) {
+            who = a.id;
+            break;
+        }
+    }
+    check(!who.empty(), strfmt("a character with 2 windows or more: %s (%d of %d looked at)", who.c_str(), nact, (int)lib.actors.size()));
+    // a room's: ST102's first meshes
+    std::vector<TexCrop> rc;
+    if (const DiscFile* room = d.find("ST102.DAT")) {
+        FileContent fc;
+        if (analyze(d, *room, fc))
+            for (auto& m : fc.meshes) {
+                std::vector<TexCrop> v = crops_for_mesh(fc.vram, m.tris);
+                rc.insert(rc.end(), v.begin(), v.end());
+                if (rc.size() >= 3) break;
+            }
+    }
+    check(rc.size() >= 3, strfmt("ST102: %d windows", (int)rc.size()));
+    const UiTex* ut = ui_map_texture("frame_tab_map");
+    check(ut != nullptr, "the Interface picture frame_tab_map");
+    if (who.empty() || rc.size() < 3 || !ut) {
+        write_text(dir / "tix_probe.txt", log);
+        return 1;
+    }
+    const fs::path cd = mods / "characters" / u8path(who), rd = mods / "rooms" / "ST102", ud = ui_map_dir(mods);
+    for (const fs::path& p : {cd, rd, ud}) fs::create_directories(p, ec);
+    check(changed(cd / u8path(cc[0].file_name()), cc[0], 0xFFFFFF), "a changed texture of " + who + ": " + cc[0].file_name());
+    check(write_png(cd / u8path(cc[1].file_name()), cc[1].w(), cc[1].h(), cc[1].rgba.data()), "one with the game's own pixels: " + cc[1].file_name());
+    const uint32_t four[4] = {0xFF0000FFu, 0xFF00FF00u, 0xFFFF0000u, 0xFFFFFFFFu};
+    check(write_png(cd / "tp0000_cx0_cy0_u0-1_v0-1.png", 2, 2, four), "a name with no such window");
+    check(changed(rd / u8path(rc[0].file_name()), rc[0], 0x00FF00), "a changed texture of ST102: " + rc[0].file_name());
+    {
+        std::vector<uint32_t> px((size_t)ut->w * 2 * ut->h * 2);
+        for (size_t i = 0; i < px.size(); i++) px[i] = 0xFF2080E0u ^ (uint32_t)(i & 0xFF);
+        check(write_png(ud / "frame_tab_map.png", ut->w * 2, ut->h * 2, px.data()), "an Interface picture: frame_tab_map");
+    }
+    tix("cold");
+    check(r == 1, "the first run writes it");
+    same("cold");
+    const long long m1 = mtime(idx);
+    tix("warm, nothing changed");
+    check(r == 0 && mtime(idx) == m1, "nothing changed: not written");
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    const std::string t1 = text(idx);
+    changed(cd / u8path(cc[0].file_name()), cc[0], 0x0000FF);   // the same name and size, other pixels
+    tix("one picture changed in place");
+    check(r == 1 && text(idx) == t1 && mtime(idx) != m1, "the same text, written again (the running game reads the picture again)");
+    changed(rd / u8path(rc[1].file_name()), rc[1], 0x808080);
+    tix("a picture added");
+    check(r == 1, "written");
+    same("added");
+    {
+        changed(rd / u8path(rc[2].file_name()), rc[2], 0xFF00FF);
+        std::atomic<bool> stop{true};
+        const std::string before = text(idx);
+        r = tex_index_update(d, lib, mods, tc, said, &stop);
+        check(r == -1 && said.empty() && text(idx) == before, "asked to stop: stopped, nothing written");
+        tix("after the stop");
+        check(r == 1, "the next run writes it");
+        same("after_stop");
+    }
+    {   // 25.12.2026 (S191): the contours of a face: as they are - no line; changed - listed; changed again - written again
+        int reg = -1;
+        for (size_t i = 0; i < lib.actors.size(); i++)
+            if (lib.actors[i].id == "regina") reg = (int)i;
+        const fs::path fd = mods / "characters" / "regina", ff = fd / "face_regina.json";
+        fs::create_directories(fd, ec);
+        check(export_faces(d, lib, reg, fd) == 1 && fs::exists(ff, ec), "Regina's face contours written with their picture");
+        fs::remove(fd / "face_regina.png", ec);
+        const std::string before = text(idx);
+        tix("a face file as it is");
+        check(r == 0 && text(idx) == before, "the game's own contours: not listed");
+        auto move = [&](double by) {
+            Bytes b;
+            read_file(ff, b);
+            json j = json::parse(b.begin(), b.end());
+            j["costumes"]["0"]["mouth"][0]["p"][0][0] = j["costumes"]["0"]["mouth"][0]["p"][0][0].get<double>() + by;
+            write_text(ff, j.dump(1));
+        };
+        move(2);
+        tix("a point of the mouth moved");
+        check(r == 1 && text(idx) == before + "face regina 0 ../characters/regina/face_regina.json\n", "listed at the end");
+        same("face");
+        const std::string t2 = text(idx);
+        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+        move(1);
+        tix("the point moved again");
+        check(r == 1 && text(idx) == t2, "the same text, written again (the running game reads the contours again)");
+        tix("nothing new after it");
+        check(r == 0, "nothing new: not written");
+        move(-3);
+        tix("the point back in its place");
+        check(r == 1 && text(idx) == before, "the game's own again: the line gone");
+        fs::remove_all(fd, ec);
+    }
+    fs::remove_all(cd, ec);
+    tix("the character's pictures away");
+    check(r == 1, "written");
+    same("char_away");
+    fs::remove_all(rd, ec);
+    fs::remove_all(mods / "textures" / "ui", ec);
+    tix("all away");
+    check(r == 1 && !fs::exists(idx, ec), "no changed pictures: no index");
+    same("all_away");
+    tix("nothing there");
+    check(r == 0, "nothing there: nothing done");
+    // the studio started again: a new cache over the index Rebuild mod wrote - as it is, not written
+    fs::create_directories(rd, ec);
+    changed(rd / u8path(rc[0].file_name()), rc[0], 0x00FF00);
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    {
+        ConvertReport rep;
+        convert_textures(d, lib, mods, rep, nullptr);
+        convert_ui_textures(d, mods, rep, nullptr);
+    }
+    const long long m2 = mtime(idx);
+    tc = TexIndexCache();
+    tix("a new cache over Rebuild's index");
+    check(r == 0 && mtime(idx) == m2, "the studio started again: Rebuild's index as it is, not written");
+    say(strfmt("RESULT %s: %d FAIL", fails ? "FAIL" : "OK", fails));
+    write_text(dir / "tix_probe.txt", log);
+    return fails ? 1 : 0;
+}
+
 static int main_u8(int argc, char** argv) {
     if (argc < 3) return usage();
     {   // 08.12.2026 (S110): the HD import's threads and memory for the checks (workers.h; none - this machine's)
@@ -408,10 +624,15 @@ static int main_u8(int argc, char** argv) {
     std::string err;
     if (!d.open(u8path(argv[2]), err)) { std::cerr << "cannot open image: " << err << "\n"; return 1; }
     load_exe(d);
+    ui_map_open(d);   // (S191) the map screen's tables, its pictures' windows on this disc
     std::cout << "image: " << path_u8(d.image_path) << " (" << (d.raw2352 ? "raw 2352" : "2048") << "), files " << d.files.size()
-              << ", exe " << d.exe_name << ", Dino Crisis: " << (d.dino_crisis ? "yes" : "NO") << "\n";
+              << ", exe " << d.exe_name << ", Dino Crisis: " << (d.dino_crisis ? "yes" : "NO") << ", version "
+              << (d.version_id.empty() ? std::string("unknown") : d.version_id + " (" + d.version_name + ")")
+              << (d.v11 ? "" : ", the program's tables (doors, items, texts): none (USA v1.1 only)") << "\n";
     auto t0 = std::chrono::steady_clock::now();
     if (cmd == "uimap") return ui_map_cli(d, argc, argv);   // 21.11.2026: the map screen as the game draws it (iface_map.cpp)
+    if (cmd == "faces") return faces_cli(d, argc, argv);   // 25.12.2026 (S191): the animated faces, their contours of a mod (faces.h)
+    if (cmd == "tixprobe") return tix_probe_cmd(d, argc, argv);   // 15.12.2026 (S146): textures\index.txt as the studio keeps it
     if (cmd == "smooth" || cmd == "smoothbake") return smooth_cmd(d, argc, argv);   // 09.12.2026 (S113): the bake key "smooth"
     if (cmd == "library") {   // каталог без повторов: модели, меши, наборы движений
         Library lib;
@@ -872,14 +1093,16 @@ static int main_u8(int argc, char** argv) {
                 std::vector<ScriptAtom> atoms;
                 std::string e;
                 if (!read_file(u8path(text_path), tb)) { std::cerr << "cannot read " << text_path << "\n"; return 1; }
+                int kept = 0;
                 if (!script_decompose(c.blocks[c.room_block].data, c.room, im, e) || !script_from_text(im, std::string(tb.begin(), tb.end()), atoms, e) ||
-                    !script_assemble(im, atoms, sec, e)) {
+                    (kept = script_keep_pieces(atoms), !script_assemble(im, atoms, sec, e))) {
                     std::cerr << text_path << ": " << e << "\n";
                     return 1;
                 }
                 std::cout << "script " << text_path << "\n";
+                if (kept) std::cout << strfmt("  %d DESTROY of its own pieces' slots made empty, as in the game\n", kept);
             }
-            const RoomDyn y = room_dyn(sec, cams);
+            const RoomDyn y = room_dyn(sec, cams, c.room.stage);
             if (!y.ok) { std::cout << r.f->stem << ": " << y.err << "\n"; continue; }
             std::cout << strfmt("%s: %d routines (%d init, %d shot, %d event), %d start states from %d flag tests\n", r.f->stem.c_str(), y.subs,
                                 y.n_init, y.n_shot, y.n_event, y.states, y.flag_tests);
@@ -890,6 +1113,22 @@ static int main_u8(int argc, char** argv) {
                 std::cout << strfmt("  script %u bytes at %X, cameras %d; shots:", (unsigned)sec.size(), c.room.script_off, (int)cams.size()) << t << "\n";
             }
             for (const auto& [g, w] : y.why) std::cout << "  " << hex_up(g, 6) << " " << w << "\n";
+            for (const auto& [sl, gs] : y.moved)   // (S200) what the script moves or turns while she is in the room: slot, group, routines
+                for (const auto& [g, who] : gs) {
+                    std::string t;
+                    for (int w : who) t += " " + std::to_string(w);
+                    std::cout << "  moves: slot " << sl << " " << hex_up(g, 6) << " by" << t << "\n";
+                }
+            for (const auto& [sl, gs] : room_start_goes(c, y))   // (S203) what the room's start puts up on some of its ways only
+                for (uint32_t g : gs) {
+                    int on = 0;
+                    for (const auto& w : y.start_ways) {
+                        bool here = false;
+                        for (size_t k = 0; k < w.size(); k++) here = here || (w[k] == 1 && y.start[k].slot == sl && y.start[k].gp == g);
+                        on += here;
+                    }
+                    std::cout << strfmt("  goes: slot %d %s there on %d of the start's %d ways, nothing in its place\n", sl, hex_up(g, 6).c_str(), on, (int)y.start_ways.size());
+                }
             for (const auto& [sl, gs] : y.never) {
                 std::string t;
                 for (uint32_t g : gs) t += " " + hex_up(g, 6) + (room_dyn_never(y, g) ? "" : "(seen in another slot)");
@@ -1530,11 +1769,11 @@ static int main_u8(int argc, char** argv) {
                             (int)plan.rooms.size(), plan.mergeable(), plan.stale(), plan.pack ? "there" : "none",
                             plan.pack ? (plan.pack_on ? " (on)" : " (off)") : "", rep.built, rep.unchanged, rep.errors);
         return rep.errors ? 1 : 0;
-    } else if (cmd == "check" || cmd == "checkzip") {
+    } else if (cmd == "check") {
         // 31.10.2026: the mod check (modcheck.h); source - given, or the source folder next to mods (a package: two levels up)
-        if (argc < (cmd == "check" ? 4 : 6)) return usage();
-        const fs::path dir = cmd == "check" ? u8path(argv[3]) : u8path(argv[3]) / u8path(argv[4]);
-        fs::path src = cmd == "check" && argc > 4 ? u8path(argv[4]) : fs::path();
+        if (argc < 4) return usage();
+        const fs::path dir = u8path(argv[3]);
+        fs::path src = argc > 4 ? u8path(argv[4]) : fs::path();
         std::error_code ec;
         for (fs::path up = dir.parent_path(); src.empty() && !up.empty() && up != up.parent_path(); up = up.parent_path()) {
             if (fs::is_directory(up / "source", ec)) src = up / "source";
@@ -1547,14 +1786,6 @@ static int main_u8(int argc, char** argv) {
         for (auto& l : rep.lines(1000)) std::cout << l << "\n";
         std::cout << strfmt("source %s, seconds %.1f\n", src.empty() ? "-" : path_u8(src).c_str(),
                             std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
-        if (cmd == "checkzip") {
-            std::set<std::string> skip = rep.game_paths;
-            skip.insert(rep.junk_paths.begin(), rep.junk_paths.end());
-            const bool keep = argc > 6 && std::string(argv[6]) == "keep";
-            int n = 0;
-            if (!pack_build_zip(u8path(argv[3]), argv[4], u8path(argv[5]), err, &n, keep ? nullptr : &skip)) { std::cerr << err << "\n"; return 1; }
-            std::cout << "zip " << argv[5] << " files " << n << (keep ? "" : strfmt(", left out %d", (int)skip.size())) << "\n";
-        }
         return rep.errors ? 1 : 0;
     } else if (cmd == "hdimport") {
         // 31.10.2026: an HD texture pack into the mods folder (hd_import.h); xxh3 of nothing - XXH3 0.8 must give 2D06800538D394C2
@@ -2183,6 +2414,51 @@ static int main_u8(int argc, char** argv) {
             }
         }
         std::cout << strfmt("rooms %d, with several states %d, most states %d, capped %d\n", rooms, multi, most, capped);
+    } else if (cmd == "twin") {
+        // 25.12.2026 (S197): twin <image> <FROM> <TO> [lights.json of FROM] [out: the lights.json as TO has it]: one room before and after
+        // (roomtwin.h) - the groups, polygons and textures of FROM in TO's numbers; the emissive areas of the file moved
+        if (argc < 5) return usage();
+        Disc d;
+        std::string err;
+        if (!d.open(u8path(argv[2]), err)) return std::cerr << err << "\n", 1;
+        FileContent c[2];
+        for (int k = 0; k < 2; k++) {
+            const DiscFile* f = d.find(upper(argv[3 + k]) + ".DAT");
+            if (!f || !analyze(d, *f, c[k]) || !c[k].is_room) return std::cerr << argv[3 + k] << ": not a room\n", 1;
+        }
+        const RoomTwin t = room_twin(c[0], c[1]);
+        int one = 0;
+        for (const RoomTwin::Pair& p : t.pairs) one += p.same_uv;
+        int as = 0;
+        for (const auto& kv : t.gp) as += kv.first == kv.second;
+        std::cout << strfmt("%s -> %s: %d of %d polygons, %d with their picture; %d groups, %d at the same address\n", argv[3], argv[4], (int)t.pairs.size(), t.polys, one,
+                            (int)t.gp.size(), as);
+        std::map<std::pair<std::pair<int, int>, RoomTwin::Tex>, int> tx;
+        for (const RoomTwin::Pair& p : t.pairs)
+            if (p.same_uv) tx[{{p.tpage, p.clut}, p.to}]++;
+        for (const auto& kv : tx)
+            std::cout << strfmt("  page %d palette %d -> page %d palette %d%s: %d polygons\n", kv.first.first.first, kv.first.first.second, kv.first.second.tpage, kv.first.second.clut,
+                                kv.first.second.du || kv.first.second.dv ? strfmt(" moved %d %d", kv.first.second.du, kv.first.second.dv).c_str() : "", kv.second);
+        if (argc > 5) {
+            Bytes b;
+            if (!read_file(u8path(argv[5]), b)) return std::cerr << argv[5] << ": not read\n", 1;
+            json j = json::parse(b.begin(), b.end());
+            std::vector<RoomLight> v;
+            if (!lights_from_json(j, v, err)) return std::cerr << err << "\n", 1;
+            RoomLook look = look_from_json(j);
+            const std::vector<TexGlow> was = look.glow;
+            const TwinMoved m = twin_move(t, c[0], c[1], look, v);
+            std::cout << strfmt("emissive: %d areas -> %d, %d polygons named; dynamic %d; lamps' pieces %d; polygons not there %d\n", (int)was.size(), m.areas, m.polys, m.dyn, m.rides, m.lost_polys);
+            for (const std::string& q : m.lost) std::cout << "  no such texture: " << q << "\n";
+            for (const TexGlow& g : was) std::cout << strfmt("  was page %d palette %d rect %.0f %.0f %.0f %.0f polygons %s\n", g.tpage, g.clut, g.rect[0], g.rect[1], g.rect[2], g.rect[3], g.only ? strfmt("%d", (int)g.polys.size()).c_str() : "all");
+            for (const TexGlow& g : look.glow) std::cout << strfmt("  now page %d palette %d rect %.0f %.0f %.0f %.0f polygons %s\n", g.tpage, g.clut, g.rect[0], g.rect[1], g.rect[2], g.rect[3], g.only ? strfmt("%d", (int)g.polys.size()).c_str() : "all");
+            if (argc > 6) {
+                json o = lights_json(upper(argv[4]), v);
+                look_to_json(o, look);
+                write_text(u8path(argv[6]), o.dump(1));
+            }
+        }
+        return 0;
     } else if (cmd == "roomvm") {
         // 06.11.2026: roomvm <image> <ROOM> [sub] [ticks] [out.json]: the room script run tick by tick (room_vm.h): the summary,
         // the golden checks of the room (docs/script_vm/room_vm.md), the events ("~" - after a wait the studio let go);
@@ -2199,16 +2475,365 @@ static int main_u8(int argc, char** argv) {
             return o + "\"";
         };
         auto place = [](int64_t at) { return at >= 0 ? strfmt("@%04X", (unsigned)at) : std::string("@new "); };
+        // 23.12.2026 (S188): CORE's models and motions (the actors' figures: VmOptions::figs) - read once
+        auto core_c = std::make_shared<FileContent>();
+        int core_got = 0;   // 1 read, 2 none
+        auto figs_of = [&](const FileContent& c) {
+            if (!core_got) {
+                const DiscFile* cf = d.find("CORE.DAT");
+                core_got = cf && analyze(d, *cf, *core_c) ? 1 : 2;
+            }
+            return vm_figs(c, core_got == 1 ? core_c.get() : nullptr);
+        };
+        // (S143) the doors of every room of the disc that lead into a room; (S188) every room read once
+        std::map<std::string, std::vector<VmDoorIn>> doors_in;
+        bool doors_got = false;
+        auto doors_into = [&](const std::string& rm) -> std::vector<VmDoorIn> {
+            if (!doors_got) {
+                doors_got = true;
+                for (auto& rf : d.files) {
+                    if (rf.cat != "rooms" || rf.stream) continue;
+                    FileContent rc;
+                    if (!analyze(d, rf, rc) || !rc.is_room) continue;
+                    const json j = room_doors_json(rc);
+                    if (!j.contains("doors")) continue;
+                    for (auto& de : j["doors"]) {
+                        const std::string to = upper(de.value("to", std::string()));
+                        if (to == rf.stem) continue;
+                        VmDoorIn v;
+                        v.stem = rf.stem;
+                        v.from = vm_room_code(rf.stem);
+                        v.x = de.value("x", 0);
+                        v.y = de.value("y", 0);
+                        v.z = de.value("z", 0);
+                        v.rot = de.value("rotation", 0);
+                        v.locked = de.value("lock", 0) != 0;
+                        std::vector<VmDoorIn>& l = doors_in[to];
+                        bool dup = false;
+                        for (const VmDoorIn& w : l) dup = dup || (w.from == v.from && w.x == v.x && w.y == v.y && w.z == v.z && w.rot == v.rot);
+                        if (!dup) l.push_back(v);
+                    }
+                }
+            }
+            const auto it = doors_in.find(rm);
+            return it == doors_in.end() ? std::vector<VmDoorIn>() : it->second;
+        };
+        auto roster_of = [&](const std::string& rm) -> std::shared_ptr<const Bytes> {
+            const int stage = rm.size() > 2 ? rm[2] - '0' : 0;
+            for (auto& sf : d.files)
+                if (stage >= 1 && stage <= 9 && sf.stem == strfmt("ST%d", stage) && upper(sf.name).find(".BIN") != std::string::npos) {
+                    Bytes ovl;
+                    if (!d.read_file(sf, ovl)) break;
+                    const std::vector<uint32_t> offs = roster_offsets(ovl, stage);
+                    if (!offs.empty()) return std::make_shared<const Bytes>(ovl.begin() + offs[0], ovl.begin() + offs[0] + 240);
+                    break;
+                }
+            return nullptr;
+        };
+        // 25.12.2026 (S193): roomvm <image> <ROOM>|all rides [v] - the rides of the room (rides.h): where the big pieces go while she
+        // stands, from which floor to which, the run that shows it; v - the sections of each at its ends and what is painted over
+        if (argc > 4 && std::string(argv[4]) == "rides") {
+            const bool more = argc > 5;
+            int nr = 0, nrun = 0, nroom = 0;
+            const auto t0 = std::chrono::steady_clock::now();
+            for (auto& f : d.files) {
+                if (f.cat != "rooms" || f.stream || (room != "ALL" && f.stem != room)) continue;
+                FileContent c;
+                ScriptImage im;
+                std::string e;
+                if (!analyze(d, f, c) || !c.is_room || !c.room.script_size || !script_decompose(c.blocks[c.room_block].data, c.room, im, e)) continue;
+                RideRoom rr;
+                rr.c = &c;
+                rr.im = &im;
+                rr.atoms = &im.atoms;
+                rr.doors = doors_into(f.stem);
+                rr.base.roster = roster_of(f.stem);
+                rr.base.block = std::make_shared<const Bytes>(c.blocks[c.room_block].data);
+                rr.base.figs = figs_of(c);
+                rr.floor = ride_floor;
+                int runs = 0;
+                const auto t1 = std::chrono::steady_clock::now();
+                const std::vector<RoomRide> v = room_rides(rr, &runs);
+                nrun += runs;
+                if (v.empty() && !runs) continue;
+                nroom++;
+                nr += (int)v.size();
+                std::cout << strfmt("%s: %d ride(s), %d runs, %d ms\n", f.stem.c_str(), (int)v.size(), runs,
+                                    (int)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t1).count());
+                std::cout << "   floors by the map:";
+                for (const VmDoorIn& q : rr.doors) std::cout << strfmt(" %03X %s", q.from, ride_floor(q.from).c_str());
+                std::cout << "\n";
+                for (const RoomRide& q : v) {
+                    std::string sl, mv, pk;
+                    for (int k : q.slots) sl += strfmt(" k%d", k);
+                    for (int a : q.movers) mv += strfmt(" %s(%d)", place(im.atoms[(size_t)a].old).c_str(), im.atoms[(size_t)a].sub);
+                    for (const auto& kv : q.opt.pick) pk += strfmt(" %s=%d", place(kv.first).c_str(), kv.second + 1);
+                    std::cout << strfmt("  %s%s%s%s: %s(%03X) -> %s(%03X), ticks %d..%d,%s, %d %d %d mm a tick, by%s, sub %d%s%s%s\n", q.talk ? "Story " : "", q.part ? "part " : "", q.back ? "back " : "", q.id.c_str(), q.from_name.c_str(), q.in,
+                                        q.to_name.c_str(), q.out, q.from, q.to, sl.c_str(), q.way[0], q.way[1], q.way[2], mv.c_str(), q.opt.start_sub,
+                                        pk.empty() ? "" : ", answers", pk.c_str(), q.story.empty() ? "" : (", story " + q.story).c_str());
+                    if (!more) continue;
+                    VmOptions o = q.opt;
+                    o.max_ticks = q.to + 60;
+                    o.big = ride_big_groups(c);
+                    const RoomTimeline t = room_timeline(c.room, im, im.atoms, o);
+                    for (int at : {std::max(0, q.from - 1), (q.from + q.to) / 2, std::min(t.end, q.to + 1)}) {
+                        const VmState s = t.at(at);
+                        const RidePainted p = ride_painted(c, s);
+                        std::string w;
+                        for (int k = 0; k < kVmSections; k++) {
+                            const VmSection& x = s.sec[k];
+                            if (!x.alive || !vm_section_drawn(s, k)) continue;
+                            const int off = (int)p.off[k].size();
+                            w += strfmt(" k%d:%06X y %d%s", k, x.gp, x.place[1], p.whole[k] ? " OVER" : off ? strfmt(" (%d over)", off).c_str() : "");
+                        }
+                        std::cout << strfmt("      t%d:%s\n", at, w.c_str());
+                    }
+                    std::string sc;   // what else goes on then: its scenes, its words
+                    for (const VmScene& z : t.scenes)
+                        if (z.from <= q.to && z.to >= q.from) sc += strfmt(" %s(sub %d, %s, %d..%d)", z.id.c_str(), z.sub, z.why.c_str(), z.from, z.to);
+                    for (const VmEvent& z : t.events)
+                        if ((z.kind == VmEvent::TEXT || z.op == 0x5F || z.op == 0x56) && z.tick >= q.from - 1 && z.tick <= q.to) sc += strfmt("\n        t%d %02X %s", z.tick, z.op, z.text.c_str());
+                    std::cout << strfmt("      scenes%s\n", sc.c_str());
+                    {   // the pieces put elsewhere in a tick, and the camera's cut nearest to it (ticks from the jump)
+                        std::map<int, int> jumps, by;   // a tick -> how many; the distance to the cut -> how many
+                        for (const VmGo& g : t.goes)
+                            if (std::abs(g.d[0]) + std::abs(g.d[1]) + std::abs(g.d[2]) > 1000 && g.tick >= q.from && g.tick <= q.to) jumps[g.tick]++;
+                        std::string w;
+                        for (const auto& [at, n] : jumps) {
+                            int best = 99;
+                            for (int z = std::max(1, at - 20); z <= at + 20 && z < (int)t.cams.size(); z++)
+                                if (vm_cam_cut(t, z) && std::abs(z - at) < std::abs(best)) best = z - at;
+                            by[best]++;
+                            if (jumps.size() <= 24) w += strfmt(" t%d x%d%s", at, n, best == 99 ? "" : strfmt("(cut %+d)", best).c_str());
+                        }
+                        std::cout << strfmt("      jumps %d:%s", (int)jumps.size(), w.c_str());
+                        for (const auto& [k, n] : by) std::cout << (k == 99 ? strfmt("; no cut near: %d", n) : strfmt("; cut at %+d: %d", k, n));
+                        std::cout << "\n";
+                    }
+                    {   // the big pieces a camera's own routine hides on the way (the game's merged room draws them still)
+                        const std::vector<char> big = ride_big_groups(c);
+                        std::map<int, std::array<int, 3>> hid;
+                        for (int at = q.from; at <= std::min(q.to, q.from + 2400); at += 5) {
+                            const VmState s = t.at(at);
+                            for (int k = 0; k < kVmSections; k++) {
+                                const VmSection& x = s.sec[k];
+                                if (!x.alive || x.gi < 0 || x.gi >= (int)big.size() || !big[(size_t)x.gi] || vm_section_drawn(s, k)) continue;
+                                auto& h = hid.emplace(k, std::array<int, 3>{0, 0, at}).first->second;
+                                h[vm_hid_by_camera(s, k) ? 0 : 1]++;
+                            }
+                        }
+                        for (const auto& [k, h] : hid) std::cout << strfmt("      hidden k%d: by a camera %d, by the script %d (of %d looks), first t%d\n", k, h[0], h[1], (std::min(q.to, q.from + 2400) - q.from) / 5 + 1, h[2]);
+                    }
+                    {   // two sections of one group made at one place and drawn at once: the view has that piece once
+                        int nd = 0, first = -1;
+                        std::string w;
+                        for (int at = q.from; at <= std::min(q.to, q.from + 1800); at += 3) {
+                            const VmState s = t.at(at);
+                            std::map<std::array<int, 7>, int> seen;
+                            for (int k = 0; k < kVmSections; k++) {
+                                const VmSection& x = s.sec[k];
+                                if (!vm_section_drawn(s, k)) continue;
+                                const auto it = seen.emplace(std::array<int, 7>{(int)x.gp, x.rest_place[0], x.rest_place[1], x.rest_place[2], x.rest_turn[0], x.rest_turn[1], x.rest_turn[2]}, k);
+                                if (it.second) continue;
+                                nd++;
+                                if (first < 0) {
+                                    first = at;
+                                    w = strfmt("k%d and k%d of %06X", it.first->second, k, x.gp);
+                                }
+                            }
+                        }
+                        if (nd) std::cout << strfmt("      the same piece twice: %d times, first t%d %s\n", nd, first, w.c_str());
+                    }
+                }
+            }
+            std::cout << strfmt("%d room(s) with moving big pieces, %d ride(s), %d runs, %d ms\n", nroom, nr, nrun,
+                                (int)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count());
+            return 0;
+        }
+        // 26.12.2026 (S202): roomvm <image> <ROOM>|all held <RoomBake> - what Page through holds against the script (App::scr_holds): the pieces
+        // his bake has as Always and a routine hides, their ticks; how many of the big pieces the run began with are still there, the new ones
+        if (argc > 5 && std::string(argv[4]) == "held") {
+            const std::string rb = argv[5];
+            struct Job { std::string stem; std::shared_ptr<FileContent> c; std::shared_ptr<ScriptImage> im; std::vector<uint32_t> al; std::map<uint32_t, std::string> kind; std::vector<int> subs; std::string out; };
+            std::vector<Job> jobs;
+            for (auto& f : d.files) {
+                if (f.cat != "rooms" || f.stream || (room != "ALL" && f.stem != room)) continue;
+                Bytes db, sb;
+                if (!read_file(u8path(rb + "/display/" + f.stem + ".json"), db)) continue;
+                const json D = json::parse(db.begin(), db.end(), nullptr, false);
+                Job j;
+                j.stem = f.stem;
+                std::set<uint32_t> al, nv;
+                if (D.is_object() && D.contains("pieces")) for (const json& p : D["pieces"]) {
+                    const std::string s = p.value("show", std::string());
+                    const uint32_t gp = (uint32_t)strtoul(p.value("gp", std::string("0")).c_str(), nullptr, 16) & 0x1FFFFFu;
+                    if (s == "always") al.insert(gp); else if (s == "never") nv.insert(gp);
+                }
+                for (uint32_t g : al) if (!nv.count(g)) j.al.push_back(g);
+                j.c = std::make_shared<FileContent>();
+                j.im = std::make_shared<ScriptImage>();
+                std::string e;
+                if (j.al.empty() || !analyze(d, f, *j.c) || !j.c->is_room || !j.c->room.script_size || !script_decompose(j.c->blocks[j.c->room_block].data, j.c->room, *j.im, e)) continue;
+                if (read_file(u8path(rb + "/story/" + f.stem + ".json"), sb)) {
+                    const json S = json::parse(sb.begin(), sb.end(), nullptr, false);
+                    if (S.is_object() && S.contains("groups")) for (auto it = S["groups"].begin(); it != S["groups"].end(); ++it) j.kind[(uint32_t)strtoul(it.key().c_str(), nullptr, 16) & 0x1FFFFFu] = it.value().value("kind", std::string());
+                }
+                Bytes sec;
+                std::vector<int> cams;
+                if (room_dyn_inputs(j.c->blocks[j.c->room_block].data, j.c->room, sec, cams)) {
+                    const RoomDyn y = room_dyn(sec, cams, j.c->room.stage);
+                    for (const auto& [sl, gs] : y.moved) for (const auto& [g, who] : gs) j.kind[g & 0x1FFFFFu] = "moves";
+                }
+                const std::vector<int> dir = script_dir_atoms(*j.im, j.im->atoms);
+                for (int s = 1; s < (int)dir.size(); s++) if (dir[s] >= 0) j.subs.push_back(s);
+                jobs.push_back(std::move(j));
+            }
+            std::atomic<size_t> next{0};
+            auto work = [&]() {
+                for (size_t n = next++; n < jobs.size(); n = next++) {
+                    Job& j = jobs[n];
+                    const std::vector<char> big = ride_big_groups(*j.c);
+                    const std::set<uint32_t> al(j.al.begin(), j.al.end());
+                    for (int s : j.subs) {
+                        VmOptions o;
+                        o.start_sub = s;
+                        o.room_start = true;
+                        o.max_ticks = 2600;
+                        o.model = true;
+                        o.model_groups = j.al;
+                        o.model_groups_on = true;
+                        const RoomTimeline t = room_timeline(j.c->room, *j.im, j.im->atoms, o);
+                        const VmState s0 = t.at(0);
+                        struct R { int from, to; uint32_t gp; bool cam; };
+                        std::map<int, R> cur;
+                        std::vector<std::pair<int, R>> all;
+                        for (int at = 1; at <= t.end; at += 6) {
+                            const VmState x = t.at(at);
+                            for (int k = 0; k < kVmSections; k++) {
+                                const VmSection& q = x.sec[k];
+                                const auto kd = j.kind.find(q.gp);
+                                const std::string w = kd == j.kind.end() ? std::string() : kd->second;
+                                const bool zero = !q.rest_place[0] && !q.rest_place[1] && !q.rest_place[2] && !q.rest_turn[0] && !q.rest_turn[1] && !q.rest_turn[2];
+                                const bool h = q.alive && !q.shown && q.type == 0 && q.parent_cat == 0 && al.count(q.gp) && (q.taken || (q.built && zero)) &&
+                                               (w.empty() || w == "static" || w == "camera" || w == "swap" || w == "gone" || w == "entry" || w == "flags");
+                                auto c0 = cur.find(k);
+                                if (h && c0 != cur.end() && c0->second.gp == q.gp) c0->second.to = at;
+                                else {
+                                    if (c0 != cur.end()) { all.push_back(*c0); cur.erase(c0); }
+                                    if (h) cur[k] = R{at, at, q.gp, vm_hid_by_camera(x, k)};
+                                }
+                            }
+                        }
+                        for (auto& c0 : cur) all.push_back(c0);
+                        for (const auto& [k, r] : all) {
+                            const VmState x = t.at((r.from + r.to) / 2);
+                            int had = 0, still = 0;
+                            std::string fresh;
+                            auto isbig = [&](const VmSection& q) { return q.type == 0 && q.gi >= 0 && q.gi < (int)big.size() && big[(size_t)q.gi]; };
+                            for (int z = 0; z < kVmSections; z++) {
+                                const bool b0 = vm_section_drawn(s0, z) && isbig(s0.sec[z]), b1 = vm_section_drawn(x, z) && isbig(x.sec[z]);
+                                had += b0;
+                                still += b0 && b1 && x.sec[z].gp == s0.sec[z].gp;
+                                if (b1 && (!b0 || x.sec[z].gp != s0.sec[z].gp)) fresh += strfmt(" k%d:%06X", z, x.sec[z].gp);
+                            }
+                            int runs = 0, shown = 0;   // the ticks of it looked at: all of the big pieces shown are on the run
+                            for (int at = r.from; at <= r.to; at += 6) {
+                                const VmState y = t.at(at), a = t.at(std::max(0, at - 2)), b = t.at(std::min(t.end, at + 2));
+                                int nb = 0, nm = 0;
+                                for (int z = 0; z < kVmSections; z++) {
+                                    const VmSection& q = y.sec[z];
+                                    if (!vm_section_drawn(y, z) || !isbig(q) || q.parent_cat != 0) continue;
+                                    nb++;
+                                    nm += memcmp(a.sec[z].place, b.sec[z].place, sizeof q.place) != 0;
+                                }
+                                shown++;
+                                runs += nb > 0 && nm == nb;
+                            }
+                            const auto kd = j.kind.find(r.gp);
+                            j.out += strfmt("HALL %.2f RUNS %d/%d ", ride_hall_taken(*j.c, s0, x), runs, shown);
+                            j.out += strfmt("%s sub %d t%d..%d k%d %06X %s by %s | big at the start %d, still %d, new:%s%s\n", j.stem.c_str(), s, r.from, r.to, k, r.gp, kd == j.kind.end() ? "-" : kd->second.c_str(),
+                                            r.cam ? "camera" : "event", had, still, fresh.empty() ? " -" : fresh.c_str(), had && !still && !fresh.empty() ? "  SWAPPED" : "");
+                        }
+                    }
+                }
+            };
+            std::vector<std::thread> th;
+            for (int q = 0; q < 6; q++) th.emplace_back(work);
+            for (auto& q : th) q.join();
+            for (const Job& j : jobs) std::cout << j.out;
+            std::cout << jobs.size() << " rooms\n";
+            return 0;
+        }
+        // 23.12.2026 (S188): roomvm <image> <ROOM>|all parts - how the script comes to each routine; the ones only a RESTART goes on
+        // as: the run that comes to them (room_sub_part), Regina in through the studio's door, the stage's roster
+        if (argc > 4 && std::string(argv[4]) == "parts") {   // parts inner: every routine only others start (a FORK too)
+            const bool inner = argc > 5 && std::string(argv[5]) == "inner";
+            int nr = 0, ng = 0, nf = 0, nrun = 0;
+            const auto t0 = std::chrono::steady_clock::now();
+            for (auto& f : d.files) {
+                if (f.cat != "rooms" || f.stream || (room != "ALL" && f.stem != room)) continue;
+                FileContent c;
+                if (!analyze(d, f, c) || !c.is_room || !c.room.script_size) continue;
+                ScriptImage im;
+                std::string e;
+                if (!script_decompose(c.blocks[c.room_block].data, c.room, im, e)) continue;
+                const VmWays w = room_ways(c.room, im, im.atoms);
+                const std::vector<int> dir = script_dir_atoms(im, im.atoms);
+                std::string lines;
+                for (int s = 1; s < (int)dir.size(); s++) {
+                    if (dir[s] < 0 || !(inner ? w.inner(s) : w.goes_on(s))) continue;
+                    ng++;
+                    VmOptions o;
+                    o.start_sub = s;
+                    o.roster = roster_of(f.stem);
+                    o.block = std::make_shared<const Bytes>(c.blocks[c.room_block].data);
+                    const std::vector<VmDoorIn> doors = doors_into(f.stem);
+                    const int di = vm_entry_pick(im.atoms, s, "", f.stem[2] - '0', doors);
+                    if (di >= 0) vm_enter(o, doors[di], c.room.cameras, 0);
+                    VmPart p;
+                    int runs = 0;
+                    const bool got = room_sub_part(c.room, im, im.atoms, o, p, 48, &runs);
+                    nrun += runs;
+                    nf += got ? 1 : 0;
+                    std::string from;
+                    if (w.restart.count(s))
+                        for (int q : w.restart.at(s)) from += strfmt(" %d", q);
+                    if (w.fork.count(s))
+                        for (int q : w.fork.at(s)) from += strfmt(" fork:%d", q);
+                    std::string how = "NOT FOUND";
+                    if (got) {
+                        VmOptions v = o;
+                        v.by = p.by;
+                        v.mash = p.mash;
+                        for (auto& kv : p.flags) v.flags[kv.first] = kv.second;
+                        const RoomTimeline tl = room_timeline(c.room, im, im.atoms, v);
+                        const auto it = tl.ran.find(s);
+                        const int sc = it != tl.ran.end() ? it->second.scene : -1;
+                        how = strfmt("in the run of %d%s%s: tick %d, task %d%s", p.by, p.story.empty() ? "" : (" with " + p.story).c_str(), p.mash ? "" : ", no presses",
+                                     tl.sub_tick, tl.sub_task, sc >= 0 ? strfmt(", in %s (%d-%d)", tl.scenes[sc].id.c_str(), tl.scenes[sc].from, tl.scenes[sc].to).c_str() : ", no scene open");
+                    }
+                    lines += strfmt("  routine %d (RESTART of%s, in from %s): %s; %d runs\n", s, from.c_str(), di >= 0 ? doors[di].stem.c_str() : "-", how.c_str(), runs);
+                }
+                if (lines.empty()) continue;
+                nr++;
+                std::cout << f.stem << "\n" << lines;
+            }
+            std::cout << strfmt("rooms %d, routines %d, found %d, runs %d, %.1f s\n", nr, ng, nf, nrun,
+                                std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+            return 0;
+        }
         if (room == "ALL") {
             const int ticks = argc > 4 ? std::max(1, atoi(argv[4])) : 900;
             // 21.11.2026 (S84): after the ticks - "list" (a line a run: its end, its scenes), answers=0 / gone=0 (VmOptions::answers,
             // gone_setters off: the run as before S84)
-            bool list = false, answers = true, gone = true;
+            bool list = false, answers = true, gone = true, figs = false, mash = true;   // (S188) figs=1: with the figures; mash=0
             for (int q = 5; q < argc; q++) {
                 const std::string s = argv[q];
                 if (s == "list") list = true;
                 else if (s == "answers=0") answers = false;
                 else if (s == "gone=0") gone = false;
+                else if (s == "figs=1") figs = true;
+                else if (s == "mash=0") mash = false;
             }
             int rooms = 0, runs = 0, crashes = 0, capped = 0, unknown = 0, other = 0, scenes = 0, unstarted = 0, ended = 0, forced = 0, atchecked = 0;
             long long evs = 0, tk = 0;
@@ -2224,6 +2849,7 @@ static int main_u8(int argc, char** argv) {
                 rooms++;
                 std::set<std::string> probs;
                 const std::vector<int> dir = script_dir_atoms(im, im.atoms);
+                const std::shared_ptr<const VmFigs> rf = figs ? figs_of(c) : nullptr;   // (S188)
                 for (int s = 0; s < (int)dir.size(); s++) {
                     if (dir[s] < 0) continue;
                     runs++;
@@ -2233,6 +2859,8 @@ static int main_u8(int argc, char** argv) {
                         o.max_ticks = ticks;
                         o.answers = answers;
                         o.gone_setters = gone;
+                        o.figs = rf;
+                        o.mash = mash;
                         const RoomTimeline t = room_timeline(c.room, im, im.atoms, o);
                         if (list) {
                             std::string sc;
@@ -2261,6 +2889,8 @@ static int main_u8(int argc, char** argv) {
                                            x.sec[k].place[0] == y.sec[k].place[0] && x.sec[k].place[1] == y.sec[k].place[1] && x.sec[k].place[2] == y.sec[k].place[2] &&
                                            x.sec[k].turn[1] == y.sec[k].turn[1];
                                 for (int k = 0; k < 3; k++) same = same && x.cam.eye[k] == y.cam.eye[k] && x.cam.target[k] == y.cam.target[k];
+                                for (int k = 0; k < kVmActors; k++)   // (S188) its place and its pose
+                                    same = same && !memcmp(x.act[k].pos, y.act[k].pos, sizeof x.act[k].pos) && x.act[k].yaw == y.act[k].yaw && x.act[k].ang == y.act[k].ang;
                                 for (int k = 0; k < kVmTasks; k++) same = same && x.task[k].state == y.task[k].state && x.task[k].atom == y.task[k].atom;
                                 if (!same) { probs.insert(strfmt("sub %d: at(%d) from a keyframe differs from the straight run", s, q)); break; }
                             }
@@ -2313,7 +2943,11 @@ static int main_u8(int argc, char** argv) {
         VmOptions o;
         std::vector<std::string> pos;
         std::string opts;
-        bool story = false, model = false;
+        // 23.12.2026 (S188) by=N: a run of routine N that comes to the sub (VmOptions::by); mash=0: no button presses (0x47); figs=0:
+        // no figures (no poses, no standing foot); path=N: actor N tick by tick - its place, facing, what it plays, its pelvis
+        bool story = false, model = false, roster = false, figs = true;
+        int path = -1;
+        std::string from;   // (S143)
         for (int q = 4; q < argc; q++) {
             const std::string s = argv[q];
             const size_t eq = s.find('=');
@@ -2338,6 +2972,13 @@ static int main_u8(int argc, char** argv) {
             else if (key == "story") { story = atoi(val.c_str()) != 0; opts += strfmt(" story %d", (int)story); }   // (S101)
             else if (key == "model") { model = atoi(val.c_str()) != 0; opts += strfmt(" model %d", (int)model); }   // (S102)
             else if (key == "door") { o.door_scene = val; opts += " door scene " + val; }   // (S122)
+            else if (key == "from") { from = upper(val); opts += " from " + from; }   // (S143)
+            else if (key == "by") { o.by = atoi(val.c_str()); opts += strfmt(" by %d", o.by); }   // (S188)
+            else if (key == "mash") { o.mash = atoi(val.c_str()) != 0; opts += strfmt(" mash %d", (int)o.mash); }
+            else if (key == "figs") { figs = atoi(val.c_str()) != 0; opts += strfmt(" figs %d", (int)figs); }
+            else if (key == "path") path = atoi(val.c_str());
+            else if (key == "roster") { roster = atoi(val.c_str()) != 0; opts += strfmt(" roster %d", (int)roster); }   // (S143)
+            else if (key == "followers") { o.followers = atoi(val.c_str()) != 0; opts += strfmt(" followers %d", (int)o.followers); }   // (S143)
             else pos.push_back(s);
         }
         const int sub = pos.size() > 0 ? atoi(pos[0].c_str()) : 0;
@@ -2351,6 +2992,35 @@ static int main_u8(int argc, char** argv) {
         if (!script_decompose(c.blocks[c.room_block].data, c.room, im, e)) { std::cerr << e << "\n"; return 1; }
         o.start_sub = sub;
         o.max_ticks = ticks;
+        // 15.12.2026 (S143) from=ST103 | auto: Regina comes in through that room's door (auto: the studio's, vm_entry_pick) - the
+        // doors of every room of the disc that lead here, the camera that holds her there (phase 0); roster=1 (and any from=): the
+        // stage's roster (its first version) and the room block, ROSTER_DINO as the game; followers=1: every FOLLOWER line puts its
+        // dinosaur in (as before S143)
+        if (figs) o.figs = figs_of(c);   // (S188)
+        if (!from.empty() || roster) {
+            o.roster = roster_of(room);
+            o.block = std::make_shared<const Bytes>(c.blocks[c.room_block].data);
+            opts += o.roster ? " - the stage's roster read" : " - no roster";
+        }
+        if (!from.empty()) {
+            const std::vector<VmDoorIn> doors = doors_into(room);
+            int di = -1;
+            if (from == "AUTO") di = vm_entry_pick(im.atoms, sub, o.door_scene, room[2] - '0', doors);
+            else
+                for (size_t q = 0; q < doors.size() && di < 0; q++)
+                    if (doors[q].stem == from) di = (int)q;
+            std::string dl;
+            for (size_t q = 0; q < doors.size(); q++)
+                dl += strfmt(" %s%s(%d %d %d%s)", (int)q == di ? "*" : "", doors[q].stem.c_str(), doors[q].x, doors[q].y, doors[q].z, doors[q].locked ? " locked" : "");
+            if (di >= 0) {
+                const int zr = vm_rec_at(c.room.cameras, doors[di].x, doors[di].z, std::clamp((int)std::lround(-doors[di].y / 425.0), 0, 255), 0);
+                vm_enter(o, doors[di], c.room.cameras, 0);
+                opts += strfmt(" - in from %s at %d %d %d turn %d, camera record %d%s", doors[di].stem.c_str(), doors[di].x, doors[di].y, doors[di].z,
+                               doors[di].rot, o.start_rec, zr < 0 ? " (none holds her there: the start's)" : "");
+            } else
+                opts += " - no such door in";
+            opts += "; doors in:" + (dl.empty() ? std::string(" none") : dl);
+        }
         std::string told;   // (S101) what story=1 set
         if (story && sub > 0) {
             std::string w;
@@ -2383,6 +3053,25 @@ static int main_u8(int argc, char** argv) {
         }
         for (const VmScene& s : t.scenes)
             std::cout << strfmt("  scene %s: task %d sub %d, ticks %d..%d (%s)\n", s.id.c_str(), s.task, s.sub, s.from, s.to, s.why.c_str());
+        {   // (S188) the routines it ran: how each began, in which scene; the button presses
+            std::string g;
+            for (const auto& kv : t.ran)
+                g += strfmt(" %d(%s t%d @%d%s)", kv.first, kv.second.how == 1 ? "fork" : kv.second.how == 5 ? "goes on" : kv.second.how == 15 ? "call" : "start",
+                            kv.second.task, kv.second.tick, kv.second.scene >= 0 ? (" " + t.scenes[kv.second.scene].id).c_str() : "");
+            std::cout << "  ran:" << g << "\n";
+            if (t.mash) std::cout << strfmt("  counts button presses: %s\n", o.mash ? "one every 2 ticks here" : "none here");
+        }
+        if (path >= 0 && path < kVmActors) {
+            std::string l;
+            for (int tk = 0; tk <= t.end; tk++) {
+                const VmState s = t.at(tk);
+                const VmActor& a = s.act[path];
+                std::string now = strfmt(" %.0f %.0f %.0f yaw %d play %d motion %X body %.0f %.0f %.0f%s", a.pos[0], a.pos[1], a.pos[2], a.yaw, a.play, (uint32_t)a.motion,
+                                         a.body[0], a.body[1], a.body[2], a.shown ? "" : " hidden");
+                if (now != l) std::cout << strfmt("path %d %4d%s\n", path, tk, now.c_str());
+                l = now;
+            }
+        }
         std::string ss;
         for (int s : room_scene_subs(im, im.atoms)) ss += strfmt(" %d", s);
         std::cout << "  scene subs (static):" << (ss.empty() ? " none" : ss) << "\n";
@@ -2444,10 +3133,17 @@ static int main_u8(int argc, char** argv) {
                 for (int k = 0; k < kVmSections; k++) {
                     const VmSection& x = s.sec[k];
                     if (!x.alive) continue;
-                    j += strfmt("%s{\"k\":%d,\"gp\":\"%06X\",\"shown\":%s,\"place\":[%d,%d,%d],\"turn\":[%d,%d,%d],\"parent\":%d,\"type\":%d}", first ? "" : ",", k, x.gp,
-                                x.shown && x.sort_mode < 4 ? "true" : "false", x.place[0], x.place[1], x.place[2], x.turn[0], x.turn[1], x.turn[2], x.parent, x.type);
+                    j += strfmt("%s{\"k\":%d,\"gp\":\"%06X\",\"shown\":%s,\"place\":[%d,%d,%d],\"turn\":[%d,%d,%d],\"parent\":%d,\"type\":%d,\"order\":%d}", first ? "" : ",", k, x.gp,
+                                x.shown && x.sort_mode < 4 ? "true" : "false", x.place[0], x.place[1], x.place[2], x.turn[0], x.turn[1], x.turn[2], x.parent, x.type, x.sort_slot);
                     first = false;
                 }
+                j += "],\"lamps\":[";   // 25.12.2026 (S193): the game's lamps that moved
+                bool lf = true;
+                for (size_t n = 0; n < s.lamps.size(); n++)
+                    if (s.lamps[n].moved) {
+                        j += strfmt("%s[%d,%d,%d,%d]", lf ? "" : ",", (int)n, s.lamps[n].pos[0], s.lamps[n].pos[1], s.lamps[n].pos[2]);
+                        lf = false;
+                    }
                 j += strfmt("],\"cam\":{\"rec\":%d,\"eye\":[%.0f,%.0f,%.0f],\"target\":[%.0f,%.0f,%.0f],\"scripted\":%s}}", s.cam.rec, s.cam.eye[0], s.cam.eye[1], s.cam.eye[2],
                             s.cam.target[0], s.cam.target[1], s.cam.target[2], s.cam.scripted ? "true" : "false");
             }

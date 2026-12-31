@@ -29,8 +29,20 @@ inline void put32(uint8_t* p, uint32_t v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(
 fs::path u8path(const std::string& s);
 std::string path_u8(const fs::path& p);
 bool read_file(const fs::path& p, Bytes& out);
-bool write_file(const fs::path& p, const void* data, size_t n);
-bool write_text(const fs::path& p, const std::string& s);
+// 22.12.2026 (S182): the whole file beside the old one (<name>.tmp), then into its place: a full disk or a failing one leaves the
+// old file as it was and gives false (it was cut to nothing first, and a write that failed at the end still gave true)
+enum : int {
+    WF_DISK = 1,    // down to the disk before it takes the old file's place (what the player saves: a power cut loses none of it)
+    WF_WHOLE = 2    // never into the file itself (another program would read half of it): held open there - false, the old one stays
+};
+bool write_file(const fs::path& p, const void* data, size_t n, int how = 0);
+bool write_text(const fs::path& p, const std::string& s, int how = 0);
+// 22.12.2026 (S182): a file that does not read put aside before a new one takes its place - <name>.bak (taken: .2.bak ...), nothing of
+// it lost; its new name ("" - no such file, or it could not be: then nothing may take its place)
+std::string put_aside(const fs::path& p);
+// 22.12.2026 (S182, the review): that file (its name as put_aside gave it) back in its place - the new one was not written
+bool put_back(const fs::path& p, const std::string& bak);
+bool remove_gone(const fs::path& p);   // deleted: true - it is not there now (false: another program holds it)
 std::string sha1_hex(const void* data, size_t n);
 std::string strfmt(const char* fmt, ...);
 std::string upper(std::string s);
@@ -64,8 +76,12 @@ public:
     std::vector<DiscFile> files;
     fs::path image_path;
     bool raw2352 = true;
-    bool dino_crisis = false;   // нашли SLUS_009.22 и /PSX/DATA/ST100.DAT
-    std::string exe_name;       // из SYSTEM.CNF
+    bool dino_crisis = false;   // its data files (ST100.DAT, CORE.DAT) - (S157) whatever the program's name
+    std::string exe_name;       // the boot program (SYSTEM.CNF)
+    // 16.12.2026 (S157): the game's version by its boot program's sha1, as the installer names them (usa11, eu_pal, jp, ru_vit,
+    // pt_br ...; none - one the installer does not know). v11: USA v1.1 - the program the studio reads tables from
+    std::string version_id, version_name;
+    bool v11 = false;
 private:
     void walk(uint32_t lba, uint32_t size, const std::string& prefix, int depth);
     FILE* fp_ = nullptr;
@@ -87,7 +103,8 @@ struct DatEntry {
 std::vector<DatEntry> parse_container(const Bytes& data);
 bool lzss_decode(const uint8_t* src, size_t n, Bytes& out);
 Bytes lzss_encode(const uint8_t* src, size_t n);   // оптимальный разбор, формат игры
-Bytes lzss_encode_min(const uint8_t* src, size_t n, size_t min_size);   // не короче min_size (литералами)
+Bytes lzss_encode_min(const uint8_t* src, size_t n, size_t min_size,
+                      const Bytes* best = nullptr);   // не короче min_size (литералами); (S155) best - lzss_encode тех же байтов
 // распакованные блоки (тип 7 — LZSS, тип 0 — как есть) по адресу назначения
 struct RamBlock { uint32_t dest = 0; int type = 0; int entry = 0; Bytes data; };
 std::vector<RamBlock> ram_blocks(const Bytes& file, const std::vector<DatEntry>& ents);
@@ -203,6 +220,7 @@ struct TriggerRec { uint8_t raw[20]; };
 struct GameString { uint32_t sub = 0, off = 0; std::vector<uint16_t> codes; std::string text; };
 struct RoomInfo {
     bool ok = false;
+    int stage = 0;                       // 25.12.2026 (S193): the stage of its name (ST60F - 6): whose code its mechanisms (op 0x58) are; 0 - not known
     uint32_t ptr[9] = {};
     std::vector<MeshGroup> groups;
     uint32_t mesh_end = 0;

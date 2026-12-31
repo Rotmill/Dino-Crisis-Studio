@@ -51,6 +51,7 @@ public:
     void export_library(const Library& lib);   // всё сразу (вместе со звуком)
     // 06.10.2026: one picture of a model, mesh or room into source\<rel_dir> under its crop name (the name the game knows it by)
     bool export_texture(const fs::path& rel_dir, const TexCrop& c);
+    int kept_textures = 0;   // 15.12.2026 (S140): export_texture's PNGs that were there already - kept (yours stay)
 
 private:
     Disc& d_;

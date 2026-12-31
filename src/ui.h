@@ -15,6 +15,7 @@
 #include <set>
 #include <thread>
 
+#include "ui_pick.h"
 #include "camcoll.h"
 #include "cheats.h"
 #include "convert.h"
@@ -24,6 +25,7 @@
 #include "library.h"
 #include "lights.h"
 #include "relight.h"
+#include "shade.h"
 #include "manip.h"
 #include "modcheck.h"
 #include "modelcheck.h"
@@ -39,6 +41,8 @@
 #include "roombake.h"
 #include "roomcalc.h"
 #include "room_vm.h"
+#include "dc_lampride.h"   // 25.12.2026 (S193)
+#include "rides.h"   // 25.12.2026 (S193)
 #include "scenario.h"
 #include "scn_scenes.h"
 #include "texts_csv.h"
@@ -93,6 +97,7 @@ struct Settings {
     int model_format = 0; // 08.10.2026: формат моделей выгрузки - 0 glTF, 1 FBX, 2 OBJ (ModelFormat)
     std::string anim_pack = "all";   // 08.10.2026: пакет анимаций при выгрузке модели персонажа (anim_packs.h)
     std::string work;     // 10.10.2026: the mod package the studio works in (a folder under mods; empty - mods itself)
+    std::string mode;     // 13.12.2026 (S124): the game mode the studio works in (its folder; empty - the game), over work
     std::string texts_csv;   // 31.10.2026: the last table of All texts (Export CSV and Import CSV start there)
     std::string bake;        // 06.11.2026: the RoomBake folder (export of the game, display of the studio; ui_rooms.cpp)
     std::string game;        // 11.11.2026 (S37n): the game Test in game starts - DinoCrisisME.exe or a .bat; "" - DinoCrisisME.exe by mods
@@ -127,6 +132,16 @@ struct Sel {
     bool operator!=(const Sel& o) const { return !(*this == o); }
 };
 
+// 15.12.2026 (S141): Library's one row of a model, a mesh or a room is the grid of its textures (K_PTEX, no texture picked) -
+// where a model is replaced and checked it stands for the part itself: K_MODEL a, K_MESH a - 10000; anything else as it is
+inline Sel grid_owner(const Sel& s) {
+    if (s.k != K_PTEX || s.b >= 0 || s.a < 0) return s;
+    return s.a >= 10000 ? Sel{s.f, K_MESH, s.a - 10000, -1} : Sel{s.f, K_MODEL, s.a, -1};
+}
+
+// 15.12.2026 (S142): the filters of All textures (Library > textures, ui_textures.cpp view_texlib)
+enum TlGroup { TL_CHARS, TL_WEAPONS, TL_ITEMS, TL_ROOMS, TL_DOORS, TL_SCREENS, TL_UI, TL_N };
+
 // 06.10.2026 (player: "I pick a folder like characters - I can export it, everything in it; I pick only a mesh in it - only it
 // goes out; all in that spirit"): what one export of a tree node takes
 struct ExportReq {
@@ -137,13 +152,17 @@ struct ExportReq {
     bool sounds_all = false;
     std::set<int> samples, songs;                        // catalog sound (Library::samples / songs)
     std::vector<std::pair<std::string, TexCrop>> textures;   // folder under source, picture
+    // 15.12.2026 (S144): pictures written under their own names - the folder under source, the file's name, the picture (an
+    // Interface picture of All textures: textures/ui/map, <id>.png - as its Export PNG); a PNG there already is kept
+    struct Named { std::string dir, name; TexCrop c; };
+    std::vector<Named> named;
     std::string room_part;                               // files are rooms: only this part (export.h ExportOptions)
     // 08.10.2026: models (actors) with just these motions - one motion, a set or a group picked in the tree; the other actors
     // take the animation pack chosen up top (Settings::anim_pack)
     std::map<int, std::vector<int>> actor_mots;
     std::string mots_tag;                                // their name in the file names (ASCII): the motion, set or group
     int count() const {
-        return (int)(files.size() + actors.size() + meshes.size() + scenes.size() + textures.size()) +
+        return (int)(files.size() + actors.size() + meshes.size() + scenes.size() + textures.size() + named.size()) +
                ((sounds_all || !samples.empty() || !songs.empty()) ? 1 : 0);
     }
 };
@@ -301,6 +320,12 @@ struct RoomEdit {
     // reflected light); look_orig - what the game takes with no lights.json of the mod (the RoomBake file's, else none)
     RoomLook look, look_orig;
     bool dirty_lights = false;
+    // 27.12.2026 (S204): the files its lights came from, as they were when read (App::lights_files); lights_at - looked at last;
+    // lights_next - the last number given to a lamp (RoomLight::uid); lights_clash - a number changed here and outside too (Save says so)
+    std::string lights_key;
+    double lights_at = -1;
+    int lights_next = 0;
+    bool lights_clash = false;
     // 10.11.2026 (S37): the polygons of the room mesh with their texture changed, by rec (polygon_uv.json; ui_polyuv.cpp)
     std::vector<PolyUV> polys;
     bool dirty_polys = false;
@@ -308,6 +333,10 @@ struct RoomEdit {
     std::string msg_seen;         // 01.11.2026 (review): the message the view's toast shows, since msg_t (ImGui time)
     double msg_t = 0;
     std::string msg_no;           // 01.11.2026 (review): the last refusal (say_no) - the toast shows it orange while msg is it
+    // 22.12.2026 (S182, the audit): a part (save_edit's number) whose file in the mod does not read, or not all of it - why ("": it
+    // reads): in orange over its page and as a toast when the room is read; its Save puts that file aside (.bak) first. The game's
+    // was shown without a word, and the next Save wrote it over the modder's file
+    std::string bad[10];
     bool script_newer = false;    // 01.11.2026 (review): script.txt of a newer Studio - read only (its text still edits)
     // 10.10.2026: the scenario view of the script (ui_scenario.cpp), rebuilt whenever `script` changes
     ScriptImage scn_im;               // the game's script, decomposed once
@@ -355,6 +384,7 @@ struct RoomEdit {
     std::vector<EditSnap> undo, redo;
     std::string hist_next;
     Kind hist_k = K_NONE;             // the room's editor shown last (a change is a step of it)
+    bool keep = false;                // 17.12.2026 (S166): lights pasted into it - it stays in memory (its Undo) while the studio is open
     bool unsaved() const {
         return loaded && (dirty_texts || dirty_enemies || dirty_items || dirty_script || dirty_pieces || dirty_cams || dirty_coll || dirty_steps ||
                           dirty_ccam || dirty_lights || dirty_polys);
@@ -362,10 +392,21 @@ struct RoomEdit {
 };
 // 01.11.2026 (review: "a refusal shows white"): a command that did nothing says why - the view's toast orange and longer
 inline void say_no(RoomEdit& E, const std::string& why) { E.msg = E.msg_no = why; E.msg_seen.clear(); }
+// (S182) the file of a part that does not read (RoomEdit::bad)
+inline void part_bad(RoomEdit& E, int what, const char* file, const std::string& why) {
+    E.bad[what] = std::string(file) + " of the mod does not read (" + (why.empty() ? std::string("not JSON") : why) + "): the game's is shown. Save keeps that file as " + file + ".bak";
+}
+// 16.12.2026 (S156): a double click as slow as Windows takes one (ImGui's own is 0.3 s): Camera collision's and Light sources'
+// Ctrl+double click on the room's polygons (ui_camcoll.cpp)
+float dbl_click_time();
+std::string char_title(const LibChar& c, const Library& lib);   // a person of the catalog as the tree names it, its model ("Costume 1") (ui_tree.cpp)
+std::string model_title(const LibActor& a);
 // the enemies as the placement panel has them: an enemy whose command the scenario changed stands where the scenario puts it
 // in E.enemies (the view shows it there) - here it has the panel's own values again (scn_mirror)
 json enemies_panel(const RoomEdit& E);
 std::string item_title(int id);   // an item's name as the editors show it (the marks of the disc's text as plain signs)
+const char* item_group_title(int g);   // (S187) item_group's names: Weapons, Ammo... (ui_edit.cpp)
+bool reset_dot(const std::string& tip);   // the arrow of a changed value at its right: true - pressed (ui_tables.cpp)
 int test_stage(const std::string& stem);   // 09.11.2026 (S26): a room's stage by its name ("ST10D" - 1); -1 - not a room's
 const char* scn_label(const char* en);   // 02.11.2026 (4.2 rest, F16): a Script line field's label in the UI's language (ui_scenario.cpp)
 // 01.11.2026 (review): the line over a part a newer Studio's script.txt keeps read only; what Reset to game... does to a part
@@ -391,7 +432,7 @@ std::string move_hint(bool height, bool turn, const char* more, const char* righ
 // the game's camera handlers (ui_cams.cpp) - what a record does, and its eye and target with Regina's feet at `reg`
 enum CamKind { CAMK_NONE, CAMK_FIXED, CAMK_FOLLOW, CAMK_TURN, CAMK_RAIL, CAMK_HOLD, CAMK_UNKNOWN };
 int cam_kind(const uint8_t* rec);
-bool cam_eval(const uint8_t* rec, const float reg[3], float eye[3], float tgt[3]);   // false: holds a view, or not decoded
+bool cam_eval(const uint8_t* rec, const float reg[3], float eye[3], float tgt[3], int* end = nullptr);   // false: holds a view, or not decoded (end: room_vm.h vm_cam_eval)
 void cam_hold_move(const uint8_t* rec, const float step[3], float eye[3], float tgt[3]);   // a holding one: her step moves it
 // one view of a camera of the game (App::game_cams): the records switching to it, Regina at the middle of its zones and the
 // view there - the view's drop-down, the Cameras page's list, its zones' tooltip and its right click name them alike
@@ -454,15 +495,33 @@ public:
     bool init(SDL_Window* win, int argc, char** argv);
     void frame();
     void shutdown();
+    // 22.12.2026 (S183, the audit: every start was anew - a small window in the middle of the first screen, "Pick something on the left"):
+    // the studio's window as it was left (main.cpp shows it; settings ui.window: left, top, right, bottom, maximized) and the last room
+    // (ui.last_room). out_of_sight - minimized, none of the views' own windows up; at_work - a build, a bake or a sound goes on
+    void window_show();
+    void window_note();
+    bool out_of_sight() const;
+    bool at_work();
+    bool win_shown_ = false;
     bool busy() const {
-        return job_ != nullptr || !do_export_.empty() || do_convert_ || (lib_job_ && !lib_.ready) || !do_export_folder_.empty() || do_export_pick_ ||
-               !do_hd_import_.empty() || !zip_req_dir_.empty() ||
+        return lxc_.on || !lxc_.req.empty() ||   // 17.12.2026 (S166): lights pasted (a tour's idle waits for it)
+               lmb_.on ||   // 16.12.2026 (S159): Light maps: all rooms (a run's end shot, a tour's idle wait for it)
+               (gb_ && !gb_->done.load()) ||   // 16.12.2026 (S161): the view's light map baking (the end shot, idle wait for it)
+               (gw_ && !gw_->done.load()) ||   // (S162) and a map for the game finishing behind the view's live light
+               !gb_left_.empty() ||   // 21.12.2026 (S177): the maps for the game left behind, still finishing
+               !shades_.empty() ||    // 26.12.2026 (S199): contact shadows baking, or not written yet
+               ((sel_.k == K_LIGHTS || ((sel_.k == K_SCRIPT || sel_.k == K_DISPLAY) && scene_lamps())) && ride_wait_) ||   // 25.12.2026 (S193): the room's
+               (ride_job_.valid() && ride_job_.wait_for(std::chrono::seconds(0)) != std::future_status::ready) ||          // rides looked for
+               job_ != nullptr || !do_export_.empty() || do_convert_ || (lib_job_ && !lib_.ready) || !do_export_folder_.empty() || do_export_pick_ ||
+               !do_hd_import_.empty() ||
                (do_test_ && test_room() != nullptr) ||   // 31.10.2026: --test-in-game waits for the doors of the rooms
                test_req_.f != nullptr || (test_here_on_ && test_room() != nullptr) ||   // 01.11.2026: a test waits for its build
                (view_mods_ && view_mod_pending_ && frame_no - view_mod_at_ <= 1) ||   // 31.10.2026: the 3D view still reads pictures of mods
                (view_mods_ && (mv_load_.waiting() > 0 || mv_gl_pending_)) ||   // 01.11.2026 (item 20): and models of mods
                (view_mods_ && mv_scanner_.busy()) ||   // 02.11.2026 (item 20, the rest): the folders of mods still looked at
                (sel_folder_ == kPageTexts && (!tx_loaded_ || !tx_import_req_.empty())) ||   // All texts: still reading
+               (sel_folder_ == kPageTexLib && !tl_ready_.load()) ||   // 15.12.2026 (S142): All textures still read
+               faces_reading() ||                                   // 25.12.2026 (S192): the faces still read, a face alive prepared
                (sel_folder_ == kPageMap && (map_want_ || map_busy_.load() || map_ready_.load() || !map_have_ || !map_drop_req_.empty())) ||   // 01.11.2026: the room map
                (sel_folder_ == kPageMap && map_3d_ && (map_lv_busy_.load() || (map_lv_want_ >= 0 && map_lv_.block != map_lv_want_))) ||   // 09.11.2026 (S33): a level built
                (!map_probe_.empty() && map_probe_step_ < 1000) ||   // 09.11.2026 (S27): --map-probe
@@ -472,6 +531,8 @@ public:
                (outline_probe_ >= 0 && outline_probe_step_ < 100) ||   // 02.11.2026 (4.2 rest, F11): --outline-probe
                (!history_probe_room_.empty() && history_probe_step_ < 100) || (multi_probe_ && multi_probe_step_ < 100) ||   // 02.11.2026 (4.2.15, 4.2.19)
                flag_probe_ == 1 ||                                // 02.11.2026 (4.2.16): --flagnames-probe
+               (lights_out_step_ >= 0 && lights_out_step_ < 100) ||   // 27.12.2026 (S204): DCME_PROBE_LIGHTS_OUT
+               (cams_glide_step_ >= 0 && cams_glide_step_ < 100) ||   // 29.12.2026 (S205): DCME_PROBE_CAM_GLIDE
                (tab_probe_ > 0 && tab_probe_ < 100) ||            // 02.11.2026 (4.2.18): --table-edit-probe
                (tab_merge_probe_ > 0 && tab_merge_probe_ < 100) || (tab_hist_probe_ > 0 && tab_hist_probe_ < 100) ||   // 02.11.2026 (4.2.18 rest)
                (units_probe_ > 0 && units_probe_ < 100) ||        // 02.11.2026 (4.2.22): --units-probe
@@ -521,6 +582,12 @@ public:
         (!ppoly_probe_.empty() && ppoly_probe_n_ >= 0) ||     // 05.12.2026 (S104): --piecepolys-probe
         (!pb_probe_.empty() && pb_probe_n_ >= 0) ||           // 09.12.2026 (S116): --packbake-probe
         (!emn_probe_.empty() && emn_n_ >= 0) ||               // 10.12.2026 (S118): --emnoise-probe
+        (!dbl_bake_.empty() && dbl_bake_n_ >= 0) ||           // 21.12.2026 (S180): --doubles-bake
+        (!lbody_list_.empty() && lbody_n_ >= 0) ||            // 21.12.2026 (S181): --late-body-list
+        (!modes_probe_.empty() && modes_probe_n_ >= 0) ||     // 13.12.2026 (S124): --modes-probe
+        (!mr_probe_.empty() && mr_probe_n_ >= 0) ||           // 13.12.2026 (S127): --mods-read-probe
+        (!ds_probe_.empty() && ds_probe_n_ >= 0) ||           // 14.12.2026 (S132): --dino-start-probe
+        (!qu_probe_.empty() && qu_probe_n_ >= 0) ||           // 14.12.2026 (S133): --queue-probe
         (!lift_probe_.empty() && lift_probe_n_ >= 0);         // 14.11.2026 (S60): --lift-probe
     }
     int idle_frames = 0;   // кадров подряд без работы (снимок — когда итог уже нарисован)
@@ -534,6 +601,7 @@ public:
     void on_drop(const char* path);
     void pop_render(bool shoot);   // 06.11.2026: the views' own windows drawn (main.cpp; --pop-probe: their pictures, pop.txt)
     int names_only(int argc, char** argv);   // --names: mods\names.txt без окна (сборка пакета игры, rebuild.ps1)
+    int lamp_walk(int argc, char** argv);    // 25.12.2026 (S197) --lamp-walk: checks, no window (ui_ride.cpp)
 
 private:
     SDL_Window* win_ = nullptr;
@@ -679,8 +747,6 @@ private:
     std::vector<EnemyLook> enemy_looks();
     void enemy_apply_look(Loaded& L, json& e, const EnemyLook& l, bool enemy, int variant);
     std::map<std::pair<const DiscFile*, uint32_t>, std::pair<bool, uint64_t>> look_cache_;   // (room, model) -> its look
-    bool names_done_ = false;                             // mods\names.txt записан в этом запуске
-    void write_names();
     int ext_set(Loaded& L, int lib_set);                 // индекс набора каталога в L.c.motion_sets (−1 — нет)
     const std::vector<TexCrop>& part_crops(Loaded& L, int part);
     // панели
@@ -777,9 +843,6 @@ private:
                                                                      // script changes)
     DzTitleCache sl_tcache_[3];                                      // 0 lights, 1 effects and sounds, 2 event shots (S22c)
     void room_pick_line(Loaded& L, const std::string& key);         // a line picked: the Script page with it, in sight
-    void room_pick_scene(Loaded& L, int ev);                        // (S22f) a scene picked: the Script page with its event and Timeline
-    bool scene_rows(Loaded& L, std::vector<DzRow>& out);            // (S22f) the events with camera shots: atom - the event, n - its keys
-    DzTitleCache scene_tcache_;
     bool drawer_page();                                              // a room's page with a view the drawer goes under
     void drawer_grip(float x, float y, float w, float gap, float dh, float lo, float hi);   // the drawer's top edge
     bool scn_drawer_on_ = false, drawer_hov_ = false, scn_drawer_edit_ = false;   // open; the mouse over it; its lines rebuilt the
@@ -850,6 +913,15 @@ private:
     int scn_into_back_ = -1;                                         // the Script view's Add to while another page's line goes in
     void room_add_menu(Loaded& L, int head, const float at[3], bool on_floor);   // head: 0 nothing, 1 a line, 2 "Add here"
     void room_add_items(Loaded& L, int kind, const float at[3], bool on_floor);  // the list of one kind (Room tab kinds 0-9)
+    // 22.12.2026 (S187, the audit 4.7: "one row Add on every page, one rule"): room_plus_items - the list of the Room tab's "+";
+    // room_add_row - a page's row Add with it (a floor and a wall, a footstep zone - as buttons), under its hint line. A click: at the
+    // floor the view looks at; the right click in the view: there. A door or a zone added from its own page is picked there again
+    // (scn_page_back_: the page that asked; scn_page_go_: its line is in, back there)
+    void room_plus_items(Loaded& L, int kind);
+    void room_add_row(Loaded& L, int kind);
+    void coll_add_row(Loaded& L, bool zones);
+    bool lights_fit_asked(Loaded& L, int id);   // the "+" of Light sources with polygons picked: fitted to them, as the page's Add
+    Kind scn_page_back_ = K_NONE, scn_page_go_ = K_NONE;
     void room_add_ask(Loaded& L, const RoomAdd& a);                  // its page does it (opened if another)
     bool room_add_due(const Loaded& L, Kind k);                      // a request for this page (an old one is dropped)
     void room_paste_item(Loaded& L, const float at[3], bool on_floor);   // Paste here of what another page pastes (ui_coll.cpp)
@@ -863,6 +935,12 @@ private:
     std::string ra_probe_, ra_log_;                                  // --room-add-probe <dir> (checks, S22d)
     int ra_probe_n_ = 0;
     void ra_probe();
+    std::string ds_probe_, ds_log_;                                  // 14.12.2026 (S132): --dino-start-probe <dir> (checks)
+    int ds_probe_n_ = 0;
+    void ds_probe();
+    std::string qu_probe_, qu_log_;                                  // 14.12.2026 (S133): --queue-probe <dir> (checks)
+    int qu_probe_n_ = 0;
+    void qu_probe();
     // 08.11.2026 (S22e, PLAN_43 S9): a click again on the same spot (under 3 px; the room, the view, its camera and the rooms' undo
     // steps as they were) picks the next thing there, "2 of 3 here: ..." in the toast. The Room view's pages (Actors ... Zones) take
     // every kind the view shows there, Script the lines of its event, Cameras its cameras, Collision and Footsteps their records
@@ -892,6 +970,8 @@ private:
     std::string start_filter_, start_open_;               // проверки без человека: --filter, --open characters,regina
     float look_[3] = {0, 0, 0};                           // --look x,z,half (mm): a room view fitted to that spot
     bool look_on_ = false;
+    float view_eye_[6] = {0, 0, 0, 0, 0, 0};            // 13.12.2026 (S125c): --view-eye - a room view from that eye to that spot
+    bool view_eye_on_ = false;                          // (mm of the room, Y down)
     float regina_req_[4] = {0, 0, 0, 0};                  // --view-regina x,y,z,degrees: View as Regina there (checks)
     bool regina_on_ = false;
     bool fmatch(std::initializer_list<std::string> parts) const;
@@ -911,18 +991,66 @@ private:
     const ExportReq* picked_req();                       // what "Export selected" takes now (nullptr - nothing)
     void start_export_req(const ExportReq& r);
     std::string tex_dir(const DiscFile* f, int part);    // where a picture of this model / mesh / room goes under source
-    void tree_char(int ci);                              // персонаж: модели, движения (один раз), текстуры (у владельца)
-    void tree_model(int ai, bool inline_model);
+    // (S192) the same of this texture of the file f, under its own name (convert_tex.h texture_home): textures/<FILE> when that name is not its
+    // own in the model's folder
+    std::string tex_home(const std::string& dir, const DiscFile* f, const TexCrop& c) const;
+    void tree_char(int ci);                              // (S141) one row: its model with its textures; under it models, motions
+    void tree_model(int ai);
     void tree_motions(const LibActor& on, const std::vector<int>& mots, const char* id, const char* en, const char* ru,
                       const ExportReq& req);   // req - what Export of the motions takes (the model that carries them / the scene)
-    void tree_tex_owned(const std::vector<LibTex>& tex, const std::string& owner);
     void tree_mesh(int i);
-    void tree_part_textures(const DiscFile* f, int part);
     // 31.10.2026 (player 10.10: "a texture folder picked - a grid of thumbnails on the right, one texture - it alone on the right;
     // the 3D view in the middle does not close", ui_textures.cpp): Sel{f, K_PTEX, part, -1} - the grid of the owner's textures
     // next to its 3D view, b >= 0 - one texture
-    std::vector<int> owned_crops(Loaded& L, const DiscFile* f, int part);   // the textures the tree shows under this part's owner
+    std::vector<int> owned_crops(Loaded& L, const DiscFile* f, int part);   // the textures of this part's grid (its owner's; S141: a room's twin's)
     void tex_panel(Loaded& L);
+    // 15.12.2026 (S142, the player: "all the textures to be looked at in one place, clicked, and nothing would take me anywhere: a
+    // library of the textures by filters - the characters, the rooms' textures, all the UI textures and so on"): Library > textures
+    // - All textures (ui_textures.cpp view_texlib): every texture of the game once (under its owner, Library::tex_owner, in
+    // Library's order), the items' and the screens' pictures, the Interface's; read in the background (texlib_start, ui_tree.cpp)
+    // the first time the page is up; a click picks one there (Replace... at the top takes it), nothing else changes
+    struct TlItem {
+        int group = TL_CHARS;            // its filter
+        std::string where, owner;        // its owner as Library names it (Regina, ST100, DOOR00...); Library::tex_owner's key ("" - a picture)
+        std::string label;               // the texture's file name, the picture's name
+        const DiscFile* f = nullptr;     // the file it is in (a texture: its owner's)
+        int part = -1;                   // a texture: the owner's part (a model; 10000 + a mesh); a picture: its index in f's images
+        std::string ui;                  // an Interface picture: its id
+        TexCrop c;                       // the picture (a screen's made smaller: the whole one is read when it is picked)
+        int w = 0, h = 0;                // its size in the game
+    };
+    std::vector<TlItem> tl_items_;
+    std::unique_ptr<std::thread> tl_job_;
+    std::atomic<bool> tl_ready_{false}, tl_stop_{false};
+    std::atomic<int> tl_done_{0}, tl_total_{0};
+    int tl_group_ = -1;                  // the filter (-1: all)
+    char tl_find_[64] = "";
+    int tl_pick_ = -1, tl_scroll_to_ = -1, tl_req_of_ = -2, rep_tl_ = -2;   // rep_tl_: the pick rep_refresh last looked at
+    bool tl_top_ = false, tl_start_done_ = false;
+    const DiscFile* tl_want_f_ = nullptr;   // (S147) texlib_show: the picture to pick when the list is read (its file, its index)
+    int tl_want_part_ = -1;
+    Sel tex_grid_keep_;                  // (S147) < Textures pressed on this grid: its one texture is not opened again
+    // 15.12.2026 (S144, the player: "make the gallery tiled after all, so there is no strip of tiny pictures; and switchable: a
+    // list, tiles"; "the tiles' size adjustable - a slider from x1, as now, up to x10"): 0 List (a row a picture: its owner, its
+    // name, its size), 1 Tiles (a grid across the page, its owner and its size under each); the size of each, x1 .. x10 (Tiles x1
+    // - S142's cell, 88 px; List x1 - a 44 px picture; the slider, Ctrl + wheel) - settings.json ui "tl_view", "tl_scale"
+    int tl_view_ = 1;
+    float tl_scale_[2] = {1, 1};
+    bool tl_view_read_ = false;
+    unsigned tl_big_ = 0;                // a picked screen's picture at its size
+    int tl_big_of_ = -1;
+    ExportReq tl_req_;                   // what the header's Export takes on the page: the one picked
+    void texlib_start();
+    void texlib_stop();
+    void view_texlib();
+    std::string texlib_title();
+    void texlib_show(const DiscFile* f, int part);   // (S147) All textures with that picture of an item or a screen picked
+    Sel texlib_sel();                    // what Replace... takes on the page (Sel(): none, or an Interface picture: iface_pic_picked)
+    // 15.12.2026 (S144, the player: "the right button on the textures row - export all the textures; all the weapons', all the
+    // items'"): what Export takes for these pictures (tl_items_ indices); the menu of the textures row of Library (g -1: all and
+    // each filter) and of a filter of the page (g: its own)
+    ExportReq tl_req_of(const std::vector<int>& idx, const std::string& label);
+    void texlib_export_menu(int g);
     struct TexPic { unsigned tex = 0; int w = 0, h = 0; bool changed = false; fs::file_time_type t{}; uint64_t checked = 0, used = 0; };
     std::map<std::string, TexPic> tex_pics_;   // GL pictures: "g" + hash - the game's, "m" + path - a PNG of the work folder
     const TexPic& tex_game_pic(const TexCrop& c);
@@ -937,8 +1065,9 @@ private:
     void view_mod_tex(Loaded& L);
     struct OwnerWin { std::string dir, name; };
     std::map<std::string, OwnerWin> owner_win_;
-    const OwnerWin* owner_win(const std::string& hash, int* budget);
-    bool view_mods_ = true;                    // the toggle in the corner of the 3D view
+    const OwnerWin* owner_win(const std::string& hash);
+    bool view_mods_ = true;                    // the toggle in the corner of the 3D view; (S187) the one of every page
+    void mods_switch(const char* tip = nullptr);   // (S187) its tick on a page with no view: a texture, the Interface (key M there too)
     std::string view_mod_key_;                 // what the windows were found for (file and parts)
     int view_mod_at_ = 0, view_mod_n_ = 0;     // when (frame), how many windows have a picture
     bool view_mod_pending_ = false;            // pictures or owners still to read (a frame budget ran out)
@@ -1025,7 +1154,6 @@ private:
     const FileContent* mods_native(const DiscFile& f);                   // the file of the game the game reads from mods (null - the disc's)
     void mods_media_probe_write();                                       // --mods-probe in a media view: <shot>.media.txt
     float tex_cell_ = 96;                      // a cell of the grid, px (Ctrl + wheel)
-    bool tex_show_mod_ = true;                 // one texture: the picture of mods when there is a changed one
     // 20.11.2026 (S79): whose texture sides the room's Textures set (Sides for) - "" the room's, "*" every cutscene's, else a
     // cutscene's id; of tex_scope_f_ (another room - the room's again)
     std::string tex_scope_;
@@ -1064,7 +1192,8 @@ private:
     // on the header - your file instead of the picked model, texture, screen or item picture, sample, song, speech or movie of
     // the game, put where the game takes it from the mod (ui_replace.cpp); Revert to game... puts it into the Recycle Bin
     struct RepTarget {
-        int kind = 0;                    // 0 none, 1 a model, 2 a texture, 3 a screen picture, 4 an item picture, 5 a sample, 6 a song, 7 speech (XA), 8 a movie
+        int kind = 0;                    // 0 none, 1 a model, 2 a texture, 3 a screen picture, 4 an item picture, 5 a sample, 6 a song, 7 speech (XA), 8 a movie,
+                                         // 9 a picture of the Interface's map screen (S140)
         fs::path dir;                    // its folder in the work package
         std::string name;                // the file there (a model: its id - the extension is the picked file's)
         std::string id, what;            // a model's id; what it is in words ("model", "texture" ...)
@@ -1077,6 +1206,7 @@ private:
     };
     RepTarget rep_;
     Sel rep_sel_;
+    std::string rep_folder_;             // (S140) the page key it was found for (an Interface picture: sel_folder_)
     int rep_at_ = -1000;                 // the frame rep_ was found in
     std::string rep_file_;               // the file waiting for the box (Create New Mod first)
     std::string rep_last_dir_;           // where the dialog opened last
@@ -1085,13 +1215,33 @@ private:
     void replace_button();
     void replace_start(const std::string& file, bool asked = false);   // the box first when no mod; empty file - the dialog
     bool replace_apply(const std::string& file);
+    bool replace_face(const std::string& file);   // 25.12.2026 (S191): a changed face_<id>.json (faces.h) into characters\<model>\ of the mod
     void replace_revert();
+    // 15.12.2026 (S140, the audit 15.12 Sh1): a file dropped on the window that is no disc image - a picture, a model, a WAV, an MP4
+    // (drop_kind: Replace's kinds 2, 1, 5, 8; (S191) 10 face contours; 0 another file): Replace... of what is picked with it; the disc is
+    // never closed by it
+    int drop_kind(const fs::path& p) const;
+    void drop_replace(const std::string& path, int dk);
     bool rep_bin(const fs::path& p);     // into the Recycle Bin (a probe: into its bin folder)
     // the models the game could take in dir but keep, then the files they (and more) named that no model left there names
     int rep_drop_models(const fs::path& dir, const std::string& id, const fs::path& keep, int& extra, std::string& err,
                         const std::vector<fs::path>& more = {});
-    void rep_after(bool build);          // the views look again; the build when the game needs it
+    void rep_after(bool build, bool tex = false);   // the views look again; the build when the game needs it (S146 tex: the index)
     std::string rep_note_;               // what Replace put there: said again with the build's result
+    // 15.12.2026 (S146, the audit 15.12 O2; the player: "yes, do B2"): textures\index.txt kept by the studio itself - asked for by
+    // Replace and Revert of a texture or an Interface picture (no Rebuild) and by the window taking the focus again (a PNG edited
+    // elsewhere); one run at a time in the background, never next to a job of the mod (convert_tex.h tex_index_update)
+    TexIndexCache tix_cache_;
+    std::unique_ptr<std::thread> tix_job_;
+    std::atomic<bool> tix_done_{false}, tix_stop_{false};
+    bool tix_want_ = false;
+    int tix_res_ = 0;
+    int convert_n_ = 0;                  // Rebuild mod's runs (--replace-probe: none after a texture)
+    std::string tix_said_;
+    void tix_ask() { tix_want_ = true; }
+    void tix_tick();                     // each frame: the run ended - said; one asked for - started when nothing else holds it
+    void tix_halt(bool reset);           // the run stopped (asked again after); reset: another image - nothing of it kept
+    bool tix_busy() const { return tix_want_ || tix_job_ != nullptr; }
     std::string rep_probe_, rep_log_;    // --replace-probe <dir> (with --select, --item, --mods <a temporary folder>)
     int rep_probe_step_ = 0, rep_probe_wait_ = 0, rep_probe_fail_ = 0;
     void replace_probe();
@@ -1124,7 +1274,6 @@ private:
     void retarget_probe();
     // 09.11.2026 (S24, D9 "the My mod panel - yes"): My mod on the header - what the work folder changes in the game, row by
     // row, each with Show and Revert..., next to Save, Test in game and Build .zip... (mymod.h, ui_mymod.cpp)
-    bool show_mymod_ = false;
     std::shared_ptr<const MmLook> mm_;                          // the rows shown (for mm_->root)
     std::shared_ptr<MmLook> mm_done_;                           // the look's result (its thread)
     std::shared_ptr<const MmCheck> mm_check_, mm_check_out_;    // the check the rows were made with; the look's
@@ -1137,13 +1286,12 @@ private:
     MmRow mm_ask_row_;                                          // Revert...: the row its box asks about
     bool mm_ask_open_ = false;
     int mm_looks_ = 0;                                          // the looks taken (the probe waits for the next)
-    void win_mymod();
+    void mm_changes();                          // the rows, in the window Mods (S187; was a window My mod)
     void mymod_tick();
     void mymod_stop();
     void mymod_after_job();                                     // a build's check is the look's; a look at once
     void mm_show(const MmRow& r);
     bool mm_revert(const MmRow& r, std::string& msg);
-    void pack_zip_ask(int wi);                                  // Build .zip... of a package (ui_packs.cpp)
     std::string mm_probe_, mm_log_;                             // --mymod-probe <dir> (with --mods <a temporary folder>)
     int mm_probe_step_ = 0, mm_probe_wait_ = 0, mm_probe_fail_ = 0, mm_probe_looks_ = 0;
     const DiscFile *mp_room_ = nullptr, *mp_song_ = nullptr, *mp_same_ = nullptr, *mp_other_ = nullptr;
@@ -1173,6 +1321,8 @@ private:
     std::string find_msg_;
     void find_field(float limit);                     // the header's field, up to x = limit (a button when there is no room)
     void win_find();
+    bool find_bar_ = false;                    // (S187) the top bar's field is on the screen: the window has none of its own
+    float find_bar_at_[2] = {0, 0};            // its lower left corner: the window opens under it
     void find_tick();
     void find_stop();
     void find_run();                                  // the hits of find_q_
@@ -1274,6 +1424,10 @@ private:
     // scn_back_ the bytes of the dragged line (atom scn_back_at_) at the drag's start - put back by Esc or a right press (F5)
     bool scenario_viewport(bool hovered, float img_x, float img_y);
     int scn_pt_ = 0, scn_back_at_ = -1;
+    // 23.12.2026 (S188): the line that holds an actor of the run where it is at the playhead (scenario_3d actor_line), its last answer:
+    // of that run, tick, actor and event
+    std::shared_ptr<const RoomTimeline> scn_al_tl_;
+    int scn_al_tick_ = -1, scn_al_k_ = -1, scn_al_ev_ = -1, scn_al_ = -1;
     std::string scn_pt_key_;
     Bytes scn_back_;
     bool scn_scroll_ = false;
@@ -1292,6 +1446,9 @@ private:
         std::set<int> mine;                             // atoms of the event and of the subroutines it starts (E.scn_atoms)
         std::map<int, int> kind;                        // an actor slot of a lane -> its kind (-1 unknown)
         bool began = true;                              // the subroutine began in the run
+        // 23.12.2026 (S188): the cutscene the event is a piece of (tl->scenes; -1 none: a routine that goes on or starts in the middle
+        // of it) - from, to and mine are that whole cutscene's
+        int piece = -1;
         double ms = 0;
     };
     ScnTl stl_;
@@ -1365,6 +1522,8 @@ private:
     bool scn_probe_ = false;
     float scn_probe_d_[2] = {0, 0}, scn_probe_t_[2] = {-1, -1}, scn_probe_t0_[2] = {-1, -1};
     std::string scn_probe_before_, scn_probe_key_;   // --scn-probe-key @XXXX: aim at the marker of that command (not picked)
+    int scn_probe_actor_ = -1;                          // 13.12.2026 (S125): --scn-probe-actor K - the drag probe takes actor K of the run
+    int scn_probe_marks_ = 0;                           // 13.12.2026 (S125): --scn-probe-marks 1|2 - Marks for a cutscene, Edit Mesh
     // правка комнаты (ui_edit.cpp)
     fs::path room_mods_dir(const DiscFile& f) const;
     void ensure_edit(Loaded& L);
@@ -1388,7 +1547,8 @@ private:
     void hist_flush();                         // what is not recorded yet (the picked room, All texts) - steps now
     void hist_drop_redo();
     // the step Undo / Redo takes (false: none; room null and texts false: a table's step - 02.11.2026, 4.2.18); serial - its number
-    bool hist_top(bool redo, Loaded*& room, bool& texts, std::string* what = nullptr, uint64_t* serial = nullptr);
+    // (S192) face: a step of the section Faces (room null, texts false)
+    bool hist_top(bool redo, Loaded*& room, bool& texts, std::string* what = nullptr, uint64_t* serial = nullptr, bool* face = nullptr);
     void hist_undo();
     void hist_redo();
     // 02.11.2026 (STUDIO_REVIEW_1101 4.2.19): the window of the one history (Edit > History..., Ctrl+H): its steps oldest at the
@@ -1400,7 +1560,8 @@ private:
     uint64_t hist_win_note_at_ = 0;
     void win_history();
     void hist_jump(uint64_t serial);
-    struct HistRow { uint64_t serial = 0; std::string what, room, tab; bool done = false; Loaded* L = nullptr; Kind k = K_FILE; int row = -1; };   // tab: a table's key, row: its first row (02.11.2026, 4.2.18 rest)
+    struct HistRow { uint64_t serial = 0; std::string what, room, tab, face; bool done = false; Loaded* L = nullptr; Kind k = K_FILE; int row = -1; };   // (S192) face: "<id>:<costume>"
+      // tab: a table's key, row: its first row (02.11.2026, 4.2.18 rest)
     std::vector<HistRow> hist_rows();          // every step of the one history by its number (L null: All texts)
     float history_probe_xy_[2] = {-1, -1};     // checks: the middle of the row the probe clicks (screen)
     void probe_feed();                         // the mouse and keys of --multi-probe and --history-probe (input_probe)
@@ -1450,21 +1611,42 @@ private:
     EditCan edit_can();                        // what the Edit menu can do in the editor shown
     void edit_menu();
     bool edit_menu_req_ = false;               // --edit-menu (checks): the Edit menu open for the shot
-    bool mods_menu_req_ = false;               // --mods-menu (checks, 08.11.2026 S17): the mods menu open for the shot
+    bool mods_menu_req_ = false;               // --mods-menu (checks, 08.11.2026 S17): the window Mods open for the shot (S187)
     int act_frame_ = -10;
     void act_ask(char c) { act_req_ = c; act_frame_ = frame_no; }
     bool view_hov_ = false, popup_was_ = false;   // the room view under the mouse this frame; a popup was open the frame before
+    // 22.12.2026 (S183, the audit: Esc closed none of the studio's windows - Game and folders, Mods, Cheats, Find in game, History...): Esc
+    // closes the window it is in. A field being typed in and a list open in it take Esc first; the view does not get that Esc.
+    // win_esc - right after the window's Begin; esc_tick - at the frame's start, by the windows drawn the frame before
+    struct EscWin { void* w; bool* open; };
+    std::vector<EscWin> esc_wins_;
+    void win_esc(bool& open);
+    // 22.12.2026 (S187, the review): a number or a name typed into a field goes into its thing letter by letter, and ImGui gives it once
+    // more in the frame the field is left - by then a press in the view had picked another lamp or actor, and the same field was that
+    // one's: it took what was typed for the first. A press outside a field being typed ends it before anything else of the frame
+    void typed_tick();
+    void esc_tick();
     std::string change_name(Loaded& L, const EditSnap& a, const EditSnap& b);   // what changed from a to b, in words
     int unsaved_rooms(std::string* names = nullptr);
+    // 22.12.2026 (S182): all Save saves and what is not saved of it - the rooms, All texts, the program's tables, the base of all
+    // rooms' light (it had a Save of its own only: changed and not saved, it went with the studio closed, nothing asked)
+    int unsaved_all(std::string* names = nullptr);
+    bool base_dirty();
     bool save_room(Loaded& L);                 // every changed part of the room, no build (false: one did not save)
     int save_all(bool build);                  // every room with changes (-1: one did not save), then one build
     void unsaved_popup();                      // quitting with changes: save / don't save / cancel
     void edit_view_refresh(Loaded& L);         // the view and the markers after the state of the edits changed under them
     void work_changed();                       // another package to work in: rooms without unsaved changes read from it
+    bool switch_stop(const fs::path& to);      // (S182) unsaved parts of rooms the package or mode at `to` has files of its own for: Save first (said; true)
     bool quit_ask_ = false;                    // the box opens (quitting, or ask_image_ waits)
     std::string ask_image_;                    // another disc image to open once the box is answered
     bool image_asked_ = false;                 // open_image: the box was answered
     int quit_after_save_ = 0;                  // 1: save once the running job is done, 2: quit once the build is done
+    // 22.12.2026 (S182): a light map for the game still baking when the studio closes: a window says so and waits (it was joined on
+    // closing, the window dead meanwhile); Close now - it is let go, its room's Light sources page bakes it the next time
+    bool quit_maps_ = false, quit_maps_drop_ = false;
+    void quit_now();
+    void quit_maps_popup();
     bool test_after_build_ = false;            // Test in game: the changes saved, the game once they are built
 public:
     void request_quit();                       // the window's close button (main.cpp)
@@ -1474,7 +1656,6 @@ private:
     unsigned tc_edit_ = 0;   // the text_cell in its field (ImGuiID)
     bool tc_focus_ = false;
     bool save_button(int n, const std::string& names);   // 08.11.2026 (S17): the header's Save of every change, plain while nothing is new
-    bool reset_button(const char* id, bool on, const std::string& what, const char* note = nullptr);   // Revert to game... - asks first; true: revert (note: the grey line, nullptr - "Undo brings it back.")
     // 01.11.2026 (review): the last message of a room editor over the bottom of its view (x, y: its bottom left); r - where it
     // is (x0, y0, x1, y1; all 0 - none); draw false - only that
     void view_toast(Loaded& L, float x, float y, float w, bool draw, float r[4]);
@@ -1494,6 +1675,14 @@ private:
     // 01.11.2026: the view through a camera of the game (the corner of a room view): its id (-1: the studio's own), the frame
     bool room_view_sel(const FileContent& c) const;    // the selection shows the room (its floor fits the view)
     void view_fit(const FileContent& c);               // double click, F with nothing picked: the room's floor, else all
+    // 15.12.2026 (S144, the player: "I set the view in the viewport; whatever I click next - Regina's costumes, the models of
+    // Weapons - it must not reset, its place and its turn"): the camera of the views of a model or a mesh (not a room's) - kept
+    // when the player leaves one (build_selection), put back on the next one (View3D::set_cam: the same view on a thing of about
+    // its size, scaled to another); a room fits its floor as before; F or a double click fits the view to what it shows (view_fit)
+    View3D::Cam obj_cam_;
+    bool obj_cam_ok_ = false, obj_built_ = false;      // obj_built_: the view built shows a model or a mesh
+    unsigned obj_cam_gen_ = ~0u;                       // the view (View3D::gen) it was put back on: a model of mods does not fit it
+    bool obj_view(const FileContent& c) const;         // sel_ shows a model or a mesh of c, not a room
     // the drop-down at x, y (screen), w wide; draw false (S98: Edit Mesh, whose panel picks the camera) - --view-cam N only
     void view_cam_corner(const FileContent& c, float x, float y, float w, bool draw = true);
     void view_look_corner(float x, float y, float w);   // (S37k) the room's look: Solid, No backs, X-ray, Wireframe
@@ -1530,7 +1719,7 @@ private:
     void game_cam_look(const GameCam& g);   // the view through it (a moving one: with her mark)
     // 02.12.2026 (S97): the camera of record r as the game runs it with Regina at R (null: where its view shows her, the middle of
     // its zones - at); a holding one with the view of the camera she comes in from, moved by her step. false: none to look through
-    bool room_cam_at(const FileContent& c, int r, const float* R, float e[3], float t[3], float* at = nullptr);
+    bool room_cam_at(const FileContent& c, int r, const float* R, float e[3], float t[3], float* at = nullptr, int* end = nullptr);
     // (S97) Play of Edit Mesh: Regina to and fro through the zones of the view of record cam_play_rec_ (cam_play_line), the view
     // through its camera after her (view_walk; the arrows or W A S D take her over)
     bool cam_play_ = false;
@@ -1564,7 +1753,8 @@ private:
     void cams_panel(Loaded& L);
     void cams_look(Loaded& L, int rec);                 // the view through that record's camera
     void cams_regina_set(Loaded& L, bool on);
-    void cams_regina_step(Loaded& L, bool apply = true);   // the camera of her zone (the game's rule); apply: looked through
+    // the camera of her zone (the game's rule); apply: looked through; (S205) walk: she walked there - a camera that goes over does
+    void cams_regina_step(Loaded& L, bool apply = true, bool walk = false);
     void cams_regina_look();                            // (S37o) the view through her camera (cams_reg_cam_)
     bool cams_regina_walk(Loaded& L, const FileContent& c);   // (S37o) the arrows walk and turn her
     // 11.11.2026 (S37u): the keys' walk of her place cams_reg_ (start: before her first move or turn; step: at each 50 mm of it);
@@ -1647,6 +1837,27 @@ private:
     float cams_reg_cam_[6] = {0, 0, 0, 0, 0, 0};
     bool cams_reg_cam_ok_ = false, cams_reg_eat_ = false;   // eat: a drag put back - the press stays hers until let go
     int cams_reg_cam_rec_ = -1;
+    // 29.12.2026 (S205, the player in ST10C: "the change from one camera to another is at once in the studio, and in the game it is an
+    // interpolation... if it interpolates there, let them interpolate, one going over into the other; if they change at once, then at
+    // once in the studio too"): a camera of the room whose record has the bit 0x40 (120 of the disc's 1008, in 42 rooms) does not cut
+    // as she walks into its zone: the eye and the target go from where they are to their places, each at its speed (vm_cam_glide), 30
+    // ticks a second - the rest cut, as before. cams_reg_to_ - their places by the record (a holding camera moves these on),
+    // cams_reg_cam_ - where they are; cams_reg_end_ - a 36's end; cams_reg_off_ - how far she took the target of a 34 or 35 with her
+    // (they come on at their record's place and hold as 32 and 33 from there)
+    struct CamGlide {
+        bool on = false, go[2] = {false, false};   // go: the eye, the target on its way (there: with its place at once)
+        int spd[2] = {0, 0}, acc[2] = {0, 0};
+        double at[6] = {0, 0, 0, 0, 0, 0};         // at the last tick
+        float part = 0;                            // of a tick gone since
+        float gone = 0;                            // the ticks since it came on (checks)
+    } cams_glide_;
+    float cams_reg_to_[6] = {0, 0, 0, 0, 0, 0}, cams_reg_off_[3] = {0, 0, 0};
+    int cams_reg_end_ = 0;
+    void cams_reg_put(const float e[3], const float t[3]);   // her camera there, at once
+    void cams_glide_start(const uint8_t* rec);               // a camera comes on: goes over or cuts
+    void cams_glide_run(const FileContent& c);               // each frame after her walk
+    void cams_glide_probe(Loaded& L);                        // DCME_PROBE_CAM_GLIDE (checks)
+    int cams_glide_step_ = -1;
     float cams_reg_yaw_ = 0;                            // (S37o) where she faces (radians; forward: sin, cos on x, z)
     float cams_reg_grab_[2] = {0, 0};                   // (S37o) a drag: her feet less the mouse's point on her floor at the press
     float cams_reg_back_[9] = {};                       // (S37o) a drag's start: her feet, her camera (Esc, a right press: back)
@@ -1704,22 +1915,299 @@ private:
     // numbers in the panel; Save to mods writes lights.json (the build puts the table back into the room, convert.cpp)
     void lights_load(Loaded& L);                        // RoomEdit::lights: the work folder's lights.json, else the game's
     bool lights_save(Loaded& L, const fs::path& dir);   // lights.json (as the game's: the file goes)
+    // 27.12.2026 (S204): the lights of a room in memory follow their file when it changes outside the studio (ui_history.cpp); at_once -
+    // now (a room picked, its lights about to be saved, baked or copied), else twice a second; lights_files: the files they are read from
+    void lights_poll(Loaded& L, bool at_once);
+    std::string lights_files(Loaded& L);
+    void lights_out_probe();                           // DCME_PROBE_LIGHTS_OUT (checks)
+    int lights_out_step_ = -1;
     void lights_lines(Loaded& L, std::vector<float>& lines);   // the picked one's reach, source and direction, posts to the floor
+    // 25.12.2026 (S193, the player of ST60F's lift: "there are lifts in the game that work by running these wall polygons round, hiding
+    // and showing them in time ... I placed the lights at the lamps drawn on the wall ... I want the lamps to ride with this scenery";
+    // "I must have a choice where to go, to the first floor, to the second, and the segments put in or taken away as the game's scripts
+    // do it. The same with the corridors"): the rides of a room on the Light sources page (ui_ride.cpp; rides.h) - its big pieces that go
+    // while she stands, found by running its script from every door with every answer: the list over the view, Play, the time, the floors
+    struct RideList {
+        std::string sig, script, err;                   // sig: the room, its script and its doors; script: the room and the script alone
+        std::vector<RoomRide> v;
+        std::vector<std::string> name;                  // "1F to B1", "Story: 1F to B3"
+        std::vector<ScriptAtom> atoms;                  // the script it was found in
+        std::vector<char> big, cams;                    // the groups that are big pieces; the slots a camera orders (ride_cam_sorts)
+        std::set<uint32_t> gps;                         // the groups that ride in some ride
+        int runs = 0;
+        double ms = 0;
+    };
+    struct RideCopy {                                   // a piece of the room at the place its CREATE gives it: a lamp hangs on one
+        int gi = -1, lead = -1, copies = 1;             // its group; its entry of RoomEdit::pieces; at how many places the room has it
+        int ring = 1, turn[4] = {0, 0, 0, 0};           // how many of its group are turned as it is: the sections of a ring; its turn, its motion
+        int all = 1;                                    // (S195) as many, the later versions' too
+        std::vector<int> as;                            // (S195) the copies of its piece made anew, or of the one it was made of, at this place (dc_lamp_anew)
+        uint32_t gp = 0;
+        int at[3] = {0, 0, 0};
+        bool late = false, turned = false, rides = false;   // a later version of the room; turned or animated; it goes in some ride
+        std::vector<int> tris;                          // its triangles in the view's list (view_tris_)
+        std::map<uint64_t, int> by;                     // ride_tri_key -> its triangle
+        float lo[3] = {0, 0, 0}, hi[3] = {0, 0, 0};     // its box from that place
+    };
+    struct RideAt {                                     // a big piece after a tick, as the game follows it (dc_lmst_ride_now)
+        int gi = -1, copy = -1, p[3] = {0, 0, 0};       // the place it stood at last (its light, its lamps are of that one); where it is
+        int made = -1;                                  // the place its CREATE gave it
+        uint8_t on = 0, way = 0, jumped = 0, fade = 20; // way: on its way; jumped: put to the ring's other end since
+        int lamp[3] = {0, 0, 0};                        // where the lamps of its place are then (dc_lamp_ring), fade - how lit: 0..20
+    };
+    struct RideLamp {                                   // where a lamp is now (its move, mm), how much of it is lit
+        float d[3] = {0, 0, 0}, lit = 1.f;
+        int in = 2;                                     // the piece it hangs on: 2 - there and drawn, 1 - there, not drawn, 0 - gone
+        int on = -1;                                    // (S195) the copy it hangs on now: its own, else that piece made anew
+    };
+    struct RideLit { int best = -1; std::map<uint64_t, int> top; };   // a riding group: its brightest place, each polygon's (copies)
+    struct RideGo {                                     // (S195) how a piece goes now: the copy whose place it is of (-1 no big piece), on its way
+        int home = -1, carries = 1;                     // (own - still in the light of that place), its lamps with it (ride_carries), off its place
+        bool way = false, own = false, away = false;
+        const RideLit* lit = nullptr;
+    };
+    std::map<int, std::set<int>> ride_vers_;            // a ring's group -> the groups that are versions of its section (the walls with a door)
+    std::shared_ptr<const RideList> ride_list_;
+    const DiscFile* ride_list_f_ = nullptr;
+    std::future<std::shared_ptr<const RideList>> ride_job_;
+    const DiscFile* ride_job_f_ = nullptr;
+    bool ride_wait_ = false;   // for the doors of the rooms (a run starts at one)
+    int ride_pick_ = -1;                                // the ride shown, -1 - the room as it stands
+    const DiscFile* ride_f_ = nullptr;                  // of that room
+    std::string ride_id_, ride_sig_;                    // its name for the script (RoomRide::id), the list it is of
+    bool ride_play_ = false;
+    double ride_t_ = 0;                                 // the playhead: a tick of the run
+    int ride_from_ = 0, ride_to_ = 0;                   // what of the run is shown
+    std::shared_ptr<const RoomTimeline> ride_tl_;
+    std::map<int, std::shared_ptr<const VmState>> ride_st_;      // the last states asked
+    std::map<int, std::shared_ptr<const RidePainted>> ride_pt_;  // what is painted over at a tick
+    std::map<int, std::vector<RideAt>> ride_track_;     // a slot -> its big piece, tick by tick
+    std::string ride_track_k_;
+    int ride_back_state_ = -1;                          // the state of the view and Dynamic before it
+    bool ride_back_dyn_ = true;
+    std::string ride_copy_k_;                           // the view's mesh and the list ride_copy_ is of
+    std::vector<RideCopy> ride_copy_;                   // [0] - the room's body no CREATE names
+    std::vector<int> ride_tri_;                         // each triangle's copy, -1 none
+    std::map<int64_t, int> ride_of_at_;                 // a CREATE (VmSection::at) -> its copy
+    std::vector<std::array<float, 9>> ride_base_;       // pick_tris_'s places as room_mesh set them
+    unsigned ride_base_gen_ = 0;
+    std::vector<DcLampPoly> ride_poly_;                 // the polygons of the light map (dc_lampride.h)
+    std::string ride_poly_k_;
+    std::map<int, RideLit> ride_lit_;
+    std::string ride_lit_k_;
+    std::vector<int> ride_ids_;                         // (S195) gb_poly_ with what a piece made anew takes of the former one (ride_lend)
+    std::vector<int> ride_own_;                         // each lamp's copy (-1: it hangs on nothing)
+    std::vector<char> ride_over_;                       // (S207) 1 - a light over its piece (ride_over_of)
+    std::string ride_own_k_;                            // the lamps and the mesh it is of
+    std::vector<RideLamp> ride_lamp_;                   // each lamp of the room now
+    std::vector<float> ride_xf_;                        // the moves of the sections drawn now (12 floats: set_moves)
+    std::vector<int> ride_at_xf_;                       // a copy -> its move there (-1 at its place, -2 not drawn)
+    std::string ride_shown_;                            // what of it the view has
+    std::vector<float> ride_row_;                       // (S194) the lamps' row the view has now (relight_live_row's, their way home in it)
+    std::vector<uint8_t> ride_stands_;                  // each triangle: 1 - it stands while they ride, its light goes after them; empty - all at home
+    int ride_hot_ = -1;                                 // the piece under the mouse in Hangs on: outlined
+    float ride_x0_ = 0, ride_y0_ = 0;                   // the view's corner (the checks' dump)
+    std::vector<RoomLight> ride_was_;                   // the lamps at a drag's start, where they stand
+    std::vector<int> ride_was_own_;
+    bool ride_on(const Loaded& L) const { return ride_pick_ >= 0 && ride_tl_ && ride_f_ == L.c.file; }
+    bool ride_here(const Loaded& L) const { return ride_list_ && ride_list_f_ == L.c.file && !ride_list_->v.empty(); }
+    bool ride_fresh(Loaded& L);                         // the room has rides (the list is there; else it is being found: false)
+    void ride_set(Loaded& L, int pick);                 // a ride picked, -1 - the room as it stands
+    void ride_leave();
+    std::shared_ptr<const VmState> ride_state(int tick);
+    void ride_copies(Loaded& L);
+    void ride_track(Loaded& L);
+    void ride_light(Loaded& L);
+    void ride_polys(Loaded& L);
+    int ride_piece(Loaded& L, const RoomLight& l, bool rule = false);     // the copy a lamp hangs on, where it stands; rule: by the rule alone
+    void ride_bind(Loaded& L);                          // ride_own_: what each lamp hangs on
+    std::vector<int> ride_hang(Loaded& L, bool shown = false);   // ride_own_ as it is now, empty - a room with no rides; shown - the lamps are where the view has them
+    void ride_frame(Loaded& L);                         // each frame of the page: the pieces and the lamps where they are now
+    void ride_lamps(Loaded& L);                         // ride_lamp_ now
+    void ride_bar(Loaded& L, ImVec2 p, ImVec2 sz);       // the list, Play, the floors and the time over the view
+    ImVec2 ride_bar_size(Loaded& L, float room);        // in one row or two, 0 - the room has no rides
+    void ride_lamp_ui(Loaded& L, const std::vector<int>& G);   // the lamp panel's Hangs on, On every section
+    std::string ride_copy_name(const RideCopy& c) const;
+    std::vector<int> ride_mates(const std::vector<RoomLight>& V, const std::vector<int>& own, int i) const;   // the same lamp on the ring's other sections
+    void ride_follow(Loaded& L, const std::vector<RoomLight>& was, const std::vector<int>& own, const std::vector<int>& moved);
+    int ride_every(Loaded& L, const std::vector<int>& G, bool on, std::string* why = nullptr);   // on - on each section of its ring, off - alone
+    // where they are now (shown - where the view has them in a ride, null - where they stand); was, own - before it: they keep to their ring
+    void ride_drop(Loaded& L, const std::vector<int>& G, const std::vector<RoomLight>* shown, const std::vector<RoomLight>* was, const std::vector<int>* own);
+    bool ride_is(int c) const { return c > 0 && c < (int)ride_copy_.size() && ride_copy_[(size_t)c].rides; }
+    int ride_near(const RoomLight& l, const std::vector<DcLampPoly>& P, int gi, float& far_) const;   // the nearest of the group gi, -1 - of what stands
+    void ride_pin(Loaded& L, int i, int c);             // the lamp i goes on hanging on the copy c
+    int ride_take(Loaded& L, const std::vector<char>& del);   // the marked lamps deleted, the picked ones stay picked
+    void ride_done(Loaded& L, const std::vector<int>& G, const std::vector<RoomLight>& was, const std::vector<int>& own, const std::vector<RoomLight>* shown);
+    void ride_settle(Loaded& L, const std::vector<int>& G, const std::vector<int>& own);         // it came to hang on a ring: on every section
+    struct RideNew { int i = -1, shown = 0, src = -1; };   // a light added since the last frame; shown - its place is where the view shows it; a copy of src
+    std::vector<RideNew> ride_new_;
+    const DiscFile* ride_new_f_ = nullptr;
+    int ride_new_at_ = 0;                               // the frame it was added in
+    std::vector<RoomLight> ride_pan_was_;               // the panel's change under way: the lamps before it, what each hung on, the ones changed
+    std::vector<int> ride_pan_own_;
+    std::set<int> ride_pan_g_;
+    const DiscFile* ride_pan_f_ = nullptr;
+    int ride_pan_at_ = 0;
+    bool ride_adding(const DiscFile* f) const {         // not all of it done yet
+        return (!ride_new_.empty() && ride_new_f_ == f && frame_no - ride_new_at_ <= 3) || (!ride_pan_g_.empty() && ride_pan_f_ == f && frame_no - ride_pan_at_ <= 3);
+    }
+    void ride_new(Loaded& L);
+    void ride_panel(Loaded& L, const std::vector<RoomLight>& was, const std::vector<int>& own);   // what the panel changed goes to the ring's others
+    void ride_mark(ImDrawList* dl, float x0, float y0);
+    // 1 - it goes with the light it was baked with, 0 - only at its place, -1 - not there either
+    static int ride_carries(const std::vector<RoomLight>& V, const std::vector<int>& own, const std::vector<RideLamp>& at, const std::vector<RideCopy>& copy, const RideCopy& C);
+    std::string ride_out(const Loaded& L) const;        // a digit a light: 1 - it is out on the way; "" - no ride is shown
+    void ride_probe(Loaded& L);                         // checks: DCME_RIDE_DUMP=<file>
+    // what the page and a scene share: the copies out of the script's pieces, how many places each has and which are versions of a
+    // ring's section, the track of the big pieces of a run, what a lamp hangs on, where the lamps are at a tick (a, f of the way to b)
+    static void ride_lay(const json& pieces, const RideList* list, std::vector<RideCopy>& copy, std::vector<int>& lead, std::map<int, int>& zero,
+                         std::map<int64_t, int>& of_at);
+    static bool ride_alike(const RideCopy& a, const RideCopy& b);
+    static bool ride_twins(const RideCopy& a, const RideCopy& b);
+    // (S195) the polygons of a piece made anew whose group is not baked: those of the former piece at the same corners (id - each
+    // triangle's polygon, tri - its corner and edges); the light of the riding groups; how a section goes; the polygon its triangle takes
+    // (from - the copy it was baked at, -1 - its own place); the lamps' row with the lamps where they are (false - all at home)
+    static void ride_lend(const std::vector<RideCopy>& copy, const std::vector<std::array<float, 9>>& tri, const View3D::GameLight& G, std::vector<int>& id);
+    static void ride_light_of(const std::vector<RideCopy>& copy, const std::vector<int>& id, const View3D::GameLight& G, std::map<int, RideLit>& out);
+    static RideGo ride_go(const std::vector<RoomLight>& V, const std::vector<int>& own, const std::vector<RideLamp>& at, const std::vector<RideCopy>& copy,
+                          const std::map<int, std::vector<RideAt>>& track, const std::map<int, RideLit>& lit, int c0, int slot, int tick);
+    static int ride_take_light(const std::vector<RideCopy>& copy, const std::vector<int>& id, const View3D::GameLight& G, int c0, uint64_t key, int own, const RideGo& S,
+                               int live, int& from);
+    static bool ride_row(const std::vector<RoomLight>& V, const std::vector<RideLamp>& at, std::vector<float>& row);
+    static void ride_count(std::vector<RideCopy>& copy, const std::vector<std::array<float, 9>>& tri, std::map<int, std::set<int>>& vers);
+    static void ride_track_of(const FileContent& f, const std::vector<char>& cams, const RoomTimeline& T, int nt, const std::vector<RideCopy>& copy,
+                              const std::map<int, std::set<int>>& vers, const std::map<int64_t, int>& of_at, std::map<int, std::vector<RideAt>>& out);
+    static int ride_piece_of(const RoomLight& l, bool rule, const std::vector<RideCopy>& copy, const std::vector<DcLampPoly>& poly);
+    // 29.12.2026 (S207, the game's rule of that day: gpu_vk_lampride.inl, LrBulb::over): a lamp is out while its piece is hidden, for it is
+    // drawn on that piece. One hung on it by hand with nothing of it within DC_LAMP_REACH is a light OVER the piece (the two over the boat of
+    // ST60C, 3 m over her head): it goes along and burns on where the piece is while the script hides it (the scene of her death there)
+    static bool ride_over_of(const RoomLight& l, int own, const std::vector<DcLampPoly>& poly);
+    static void ride_lamps_of(const std::vector<RoomLight>& V, const std::vector<int>& own, const std::vector<char>& over, const std::vector<RideCopy>& copy,
+                              const std::map<int, std::vector<RideAt>>& track, const VmState& s, const RidePainted* paint, int a, int b, float f, std::vector<RideLamp>& out);
+    // 25.12.2026 (S193, the player: "to be able to show the lamps, their shapes and the other marks during the cutscene ... when a lift
+    // moves or the location goes ... so that I can see with my eyes where the lamps are, how they move, what becomes of them"): Lamps
+    // beside Models on the timelines - the room's lights over both views at the playhead, riding with the walls they hang on
+    struct RideSet {                                    // of the run a page plays: made of the room's data, not of what the view holds
+        std::string key, own_k, track_k, now_k, map_k, glow_k;
+        std::vector<int> poly_tri;                      // (S197) each of poly's triangle in T
+        std::vector<MTri> T;                            // (S195) the room's triangles where their CREATEs put them (its copies' tris), their corner and edges,
+        std::vector<std::array<float, 9>> tri;          // their polygons of the map scm_ (map_k) and flags, the light of the riding groups
+        std::vector<int> id;
+        std::vector<uint8_t> flag;
+        std::map<int, RideLit> lit;
+        std::vector<RideCopy> copy;
+        std::map<int, std::set<int>> vers;
+        std::map<int64_t, int> of_at;
+        std::vector<DcLampPoly> poly;
+        std::vector<int> own;
+        std::vector<char> over;                         // (S207)
+        std::map<int, std::vector<RideAt>> track;
+        std::vector<RideLamp> lamp;
+        RidePainted paint;                              // (S195) what another version is painted over at the tick
+    };
+    RideSet ride_scn_;
+    void ride_room(Loaded& L, RideSet& R);
+    // 25.12.2026 (S195, the player on ST60F's Timeline with My light on: "the light goes out half way ... how do I turn it back on? I set the
+    // light in ST60F"): the box My light did nothing there, both views drew the game's painted light. Now a scene is lit by the room's light
+    // map as a ride of the Light sources page is: each piece with its own light where the script has it, the lamps where they are then
+    struct SceneMap {
+        std::string key, sky_k;                         // the map it is ("" - none), the moon and the fixtures are of that one
+        View3D::GameLight g;                            // its light
+        std::vector<float> v12;                         // each polygon's corners as it was baked, its record of the room
+        std::vector<uint32_t> rec;
+        float tau = 48.f;
+        bool quick = false;                             // the live light
+        RoomLook look;
+    };
+    SceneMap scm_;
+    std::string scm_bad_;                               // a map file that could not be read
+    bool scm_no_ = false;                               // he has lights in the room and no map of them is baked
+    bool scene_map(Loaded& L);
+    struct SceneLit {                                   // of the scene's mesh at the tick (disp_mesh_)
+        std::string key;
+        std::vector<int> poly, lof;
+        std::vector<uint8_t> flag, stands;
+        std::vector<float> ld, row;
+    };
+    SceneLit scl_;
+    std::string scl_up_[2], scl_at_[2];                 // what each view has: the map, the mesh and the tick (0 the studio's view, 1 the camera's)
+    bool scene_light(Loaded& L, View3D& v, int w);      // false - the scene stays in the game's light
+    const std::vector<RideLamp>* scene_lamps_at(Loaded& L);
+    bool scene_lamps() const;                           // the switch (settings.json "ui": {"timeline": {"lamps": 1}})
+    void scene_lamps_put(bool on);
+    void scene_lamps_box(const char* id);
+    const std::vector<RideLamp>* scene_lamps_now(Loaded& L);   // each light at the playhead of the run shown, null - none shown
+    void scene_lamps_lines(Loaded* L, View3D& v);       // their shapes into a view before it is drawn (or none)
+    void scene_lamps_bulbs(Loaded& L, const View3D& v, float x0, float y0, float w, float h);   // their marks over it
+    // the room's lamps where they are now, while it lives (their numbers in RoomEdit are where they stand)
+    struct RideShift {
+        App& a;
+        Loaded& L;
+        std::vector<std::array<int, 3>> d;
+        bool on = false;
+        RideShift(App& a_, Loaded& l) : a(a_), L(l) { put(); }
+        ~RideShift() { off(); }
+        void put();
+        void off();
+    };
     void lights_marks(Loaded& L, int hov, const float* col, const float* hcol, std::vector<float>& lines);   // another page's view
-    void lights_bulbs(Loaded& L, float x0, float y0, float w, float h, bool own);   // the bulbs over the view (own: its page)
+    void lights_bulbs(Loaded& L, float x0, float y0, float w, float h, bool own, const View3D* view = nullptr,
+                      const std::vector<RideLamp>* at = nullptr);   // the bulbs over the view (own: its page; at: where a scene has them, S193)
+    void lights_at_lines(Loaded& L, const std::vector<RideLamp>& at, std::vector<float>& lines);   // (S193) their shapes there
     bool lights_viewport(const FileContent& c, bool hovered, float img_x, float img_y, float w, float h);   // true - took the mouse
     void lights_panel(Loaded& L);
+    void lights_one_panel(Loaded& L);                   // (S184) the picked lamp's numbers, several - what they share
+    void lights_emis_section(Loaded& L);                // the room's emissive areas
     void lights_menu(Loaded& L);                        // the right button's items: the picked one's Delete, Duplicate
     void lights_add_items(Loaded& L, const float at[3]);   // the Room tab's "+" and other pages' menus: Point, Spot, Ambient, Directional
-    bool lights_add(Loaded& L, int type, const float at[3]);   // a light of that type at the point, picked
+    bool lights_add(Loaded& L, int type, const float at[3]);   // a light of that type at the point, picked (S145: 100 + n - template n)
+    bool lights_fit(Loaded& L, int t);   // (S156) template t fitted to the room's polygons picked with Ctrl in the view: added, picked
+    bool lights_fit_type(Loaded& L, int type);   // (S179) the Add row's light (LT_*) fitted to them as a template is: added, picked
+    // (S156) the view's object of the room's polygons seeds (9 floats a triangle, as the view has them), each triangle once: what
+    // Camera collision's Ctrl+double click takes (ui_camcoll.cpp); none - why: 1 the room's floor, wall or ceiling, 2 joined over 4 m
+    // 22.12.2026 (S185, ui_pick.cpp): one pick of the room's polygons for every page - the last page that changed its pick gives it here
+    // (the polygons' keys, a number that grows), the others take it when they are on; ppick_disp_, ppick_room_ - the number Edit Mesh and
+    // the two pages with a pick of triangles (Light sources, Camera collision) have; ppick_rn_ - how many polygons those two show
+    struct PolyPick {
+        const DiscFile* f = nullptr;
+        std::set<PolyKey> keys;
+        unsigned gen = 0;
+    } ppick_;
+    unsigned ppick_n_ = 0, ppick_disp_ = 0, ppick_room_ = 0;
+    int ppick_rn_ = 0;
+    std::set<PolyKey> ppick_seen_;   // Edit Mesh's pick as given or taken last
+    std::vector<RoomPickTri> room_object(Loaded& L, const std::vector<RoomPickTri>& seeds, int& why);   // (S156) why: 1 the room's shell, 2 over 4 m
+    void room_tri_keys(Loaded& L, std::vector<PolyKey>& out);
+    std::set<PolyKey> room_pick_keys(Loaded& L, int* others = nullptr);
+    void room_pick_sync(Loaded& L);
+    void disp_pick_sync(Loaded& L);
+    bool room_pick_object(Loaded& L, std::vector<RoomPickTri>& s);
+    void room_box_pick(Loaded& L, float x0, float y0, float x1, float y1, bool add);
+    struct MeshHit;   // (below)
+    bool room_pick_mouse(Loaded& L, bool hov, bool busy, float x0, float y0, MeshHit& h, bool& on);
     void lights_rows(Loaded& L, std::vector<DzRow>& out);
     void lights_mark_pts(Loaded& L, std::vector<float>& out);   // id, x, y, z of each bulb (a click picks it)
     std::string lights_title(Loaded& L, int i);         // "Lamp 3", "Ambient light", "Directional 1", "New point light 2"
     void lights_probes(Loaded& L);                      // --lights-probe <dir> (checks)
     void look_probes(Loaded& L);                        // (S38h) --look-probe <dir> (the room's looks, shots)
     void lights_lit(Loaded& L);                         // (S36) the view lit by the table the lights make (View3D::LitTable)
-    bool lights_lit_ = true;                            // (S36) the page's Lit
-    int lights_lit_mode_ = 0;                           // Lit: 0 as in the game (S37j), 1 every lamp adds its light, 2 as the PS1 lights Regina
+    bool lights_lit_ = true;                            // (S36) the page's Lit (off: the studio's own shading; since S130 the checks' only)
+    int lights_lit_mode_ = -1;                          // Lit: 0 as in the game (S37j), 1 every lamp adds its light, 2 as the PS1 lights Regina;
+                                                        // (S123) 3 Original (the painted light, the game now), 5 Unlit (each polygon's own
+                                                        // colour); 14.12.2026 (S130): 6 My light + original (the painted light and what the
+                                                        // lamps add over it); -1 not picked yet (light_view); 1, 2 the checks' only; 4 gone
+    // 14.12.2026 (S130, the player: "a light switch in the view, like Dynamic and the drop-down Show, to see it on every page: Unlit,
+    // my light, my light and the original light shown at once, just the original light, and that's all"): the Light list over the
+    // view (light_list, on state_corner's bar) - one pick for every page of a room. Not picked yet: the Lights page My light, the
+    // other pages Original (the room as the game draws it now)
+    int light_view() const { return lights_lit_mode_ >= 0 ? lights_lit_mode_ : sel_.k == K_LIGHTS ? 0 : 3; }
+    const char* light_view_name() const;               // "My light", "Original", ... (the checks' own views: their own names)
+    void light_list(float w);
+    // 14.12.2026 (S138, the player: "just a tick to switch My light and Original ... a tick of its own, because now it is awkward
+    // to open it and click every time"): the box My light before the Light list (light_list); its rect for the checks
+    // (mylight_feed: DCME_PROBE_MYLIGHT_CLICKS clicks it with ImGui's mouse)
+    float mylight_box_[4] = {0, 0, 0, 0};
+    void mylight_feed();
     int lights_sel_ = -1;                               // the picked light (its place in RoomEdit::lights)
     // 10.11.2026 (S37c, the player: "pick several lamps at once ... their shared parameters, the same ones set to several"):
     // two or more picked (Ctrl+click a bulb or a row, Shift+click a row, Ctrl+A); lights_sel_ is one of them - the arrows' one
@@ -1750,8 +2238,17 @@ private:
     // made); the page starts from that file when the mod has no lights.json of the room; its state as the collision's (R8)
     fs::path lights_bake_file(Loaded& L, bool out = false);   // RoomBake\lights\STxxx.json; (S116) a public studio's: the package's
                                                         // bake\lights, else RoomBake's; out: the one Bake lights writes ("" - no folder, no table)
-    void lights_bake_press(Loaded& L);                  // written as the studio's (the disc's table too), E.msg says what
-    void lights_bake_row(Loaded& L);                    // the button and the state, under the hint line
+    bool lights_bake_write(Loaded& L);                  // written as the studio's (the disc's table too), E.msg says what
+    // 22.12.2026 (S182, the audit's "Light sources: three buttons that bake into one", his "I agree with all of it"): Bake lights -
+    // the lights put where the game reads them (the base of all rooms when changed, RoomBake's copy, the mod's lights.json), their
+    // light map baked, the build; Bake all lights - every room with lights of its own the same way. One line says how the map stands
+    bool lights_store(Loaded& L, bool& mod);            // before the map: false - not written, E.msg says why; mod: the mod's file written
+    void lights_bake_press(Loaded& L);                  // Bake lights
+    void lights_bake_all();                             // Bake all lights: the batch starts (lmb_)
+    bool lights_keep_ = false;                          // lights_save writes the mod's file though the lights are as RoomBake's
+    std::string lights_base_sha1();                     // the base's file as it is now ("" - none)
+    std::string lk_sha_key_, lk_sha_;
+    void lights_bake_row(Loaded& L);                    // the buttons and the state of the map, under the hint line
     void lights_bake_read(Loaded& L);                   // the file read again when it changes (lb_*)
     std::string lights_bake_state(Loaded& L);           // Not baked, Baked, Baked, changed since, Auto-types[, changed since], Baked, not taken
     std::string lb_file_, lb_err_;
@@ -1760,13 +2257,172 @@ private:
     std::vector<RoomLight> lb_list_;                    // its lights
     RoomLook lb_look_;                                  // (S38h) its look
     std::string lb_made_;                               // (S37j) its made_by: auto-light, the studio's, auto-types
+    // 13.12.2026 (S123, the player: "the defaults for all the rooms at once ... the base, then I go room by room"): the base of
+    // every room's look - a number a room does not set itself is the base's (his studio: RoomBake\lights\_base.json; a public one:
+    // the package's rooms\_lights_base.json); the panel's All rooms edits it, Save writes it
+    fs::path lights_base_file();                        // where it is saved: "" - no folder for it
+    fs::path lights_base_in();                          // (S182) the one the game takes: a game mode with none of its own - the mod's under it, else RoomBake's
+    void lights_base_read();                            // the file read again when it changes (the panel's edits stay)
+    bool lights_base_save(std::string& err);            // none set: the file goes
+    // 17.12.2026 (S165, the player: "pick some light source in some room and make a new template of it ... it is added to the
+    // templates, then I take it from the templates and use it in any room"): his own templates (his studio:
+    // RoomBake\lights\_templates.json; a public one: the package's rooms\_lights_templates.json) after the built-in ones
+    fs::path lights_tpl_file();                         // "" - no folder for it
+    void lights_tpl_read();                             // the file read again when it changes (twice a second at most)
+    bool lights_tpl_write(std::string& err);            // all of them into the file
+    bool lights_tpl_make(Loaded& L, const RoomLight& l, const std::string& name, std::string& err);   // one of the light (a name there: replaced)
+    void lights_tpl_popups(Loaded& L);                  // the windows: a new one's name, Rename, Delete
+    RoomLook look_eff(const RoomLook& k);               // k with the base's numbers where it sets none
+    bool look_table(RoomLook& k, const RelightJob& dj);   // (S184) the numbers: this room's and all rooms' in one table
+    RoomLook lk_base_, lk_base_file_;                   // the panel's base, the file's
+    std::string lk_base_path_, lk_base_err_;
+    fs::file_time_type lk_base_t_{};
+    bool lk_base_have_ = false;
+    double lk_base_at_ = -1.0;                          // when the file was looked at (twice a second at most)
     // 10.11.2026 (S37j, the player: "you need to move the correct lighting into the studio completely, so that it shows the same
     // as the game shows it now"): Lit "As in the game" - the room's light map baked as the game bakes it (relight.h: the ambient,
     // the directional lights, the lamps with the walls' shadows, the spots, two bounces, the materials' tone) on a thread of its
     // own, the moon of a room with sky, the glowing fixtures' light; the painted light where the game has no light file to bake
     void lights_game(Loaded& L);                        // each frame of Lit "As in the game": the view's light when anything changed
+    void lights_emissive(Loaded& L, View3D& v, const RoomLook& look, const std::vector<MTri>& VT, bool disp, unsigned vgen);
     int lights_game_src(Loaded& L);                     // what the game bakes: 1 auto-light, 2 the studio's bake, 3 the mod's lights.json, 0 none
-    void lights_game_stop();                            // the bakes cancelled and joined (shutdown)
+    bool lights_named(Loaded& L);                       // (S187) the names of its lamps are kept: the room has lights of the player's
+    void lights_game_stop();                            // the bakes joined (shutdown): a map for the game finished and written, unless quit_maps_drop_
+    void lights_game_reset();                           // (S182) another disc image: the bakes let go, nothing kept of the old one's rooms
+    int lights_maps_busy(std::string* rooms = nullptr, double* secs = nullptr, bool* light = nullptr);   // (S182) maps for the game still baking; light - (S199) a light map among them, not the contact shadows alone
+    // 16.12.2026 (S159): the room's light map ready for the game, beside the lights it is baked from (relight.h lightmap_write): the
+    // map the view shows when its lights are the saved ones; every room with lights at once (Light maps: all rooms)
+    // the room's map beside the lights file the game reads; (S182) own false: a game mode's room with no lights of its own - the ones
+    // under the mode and their map, only read
+    fs::path lightmap_file(const DiscFile& f, fs::path* lights = nullptr, bool* own = nullptr);
+    // lightmap_keep: after GameBake (S162)
+    void lightmap_batch_tick();                         // each frame: the batch's next room
+    // 22.12.2026 (S182): how the room's light map stands for the game - by its file's keys (the lights' and the base's), and by the
+    // bake's signature when the view has the whole room; not by what the view happens to show
+    enum { LMS_NONE, LMS_READY, LMS_BAKING, LMS_NOT, LMS_LIGHTS, LMS_BASE, LMS_ROOM, LMS_SHADE };   // no lights of its own, ready, baking, no map, of other lights, of another base, the room changed; (S199) the map ready, its contact shadows not
+    int lightmap_state(Loaded& L);
+    std::string lms_key_;                               // the files lightmap_state looked at last, what it found
+    bool lms_have_ = false, lms_lights_ = false, lms_base_ = false;
+    uint32_t lms_sig_ = 0;
+    // (S182, the review: with a state picked or Dynamic off a map of the room as it was before an edit was "ready"): whether the map
+    // is of the room itself is seen only with all of it in the view - what was seen last, for the room's step (its history) and files
+    struct LmSeen {
+        uint64_t serial = 0;
+        double t = -1;
+        std::string key;
+        bool ok = false;
+        uint64_t geo = 0;                               // (S199) its polygons' own key for the contact shadows (shade_geo); 0 - none of them has any
+    };
+    std::map<const DiscFile*, LmSeen> lms_seen_;
+    bool lms_checked_ = false;                          // lightmap_state's answer of the room shown is of such a look
+    std::string lms_rekey_;                             // the files whose key was written anew last (once)
+    std::set<const DiscFile*> lm_asked_;                // rooms whose missing map was asked for on their page (once a run)
+    struct LmKeep {
+        std::string file_key;                           // the lights file looked at: its path, time, size, the bake's signature
+        std::string lights_sha1, base_sha1;             // that file's SHA-1, the base's ("none")
+        bool same = false;                              // the view's lights are the file's
+        std::string written;                            // the key the map there has (written or found)
+        bool failed = false;                            // that key's map not written (said once)
+        std::string sig;                                // the bake (GameBake::sig) the map there is of: the page says "ready"
+    };
+    std::map<std::string, LmKeep> lm_keep_;             // by the map's path
+    bool lightmap_rename(const DiscFile& f, const fs::path& mf, const fs::path& lf, const std::string& base, uint32_t msig);   // (S182)
+    bool lightmap_named(const DiscFile& f, const fs::path& mf, const LightMapKey& have, const LmKeep& K, uint32_t msig);
+    void lightmap_twin(const DiscFile& f, const fs::path& mf, const std::vector<RoomLight>& lights, const RoomLook& look);   // RoomBake's copy of it
+    const DiscFile* lm_last_room_ = nullptr;            // the room lightmap_keep settled last (the batch waits for it):
+    int lm_last_res_ = 0;                               //   1 written, 2 there already, -1 not written (lm_last_err_), -2 not saved
+    std::string lm_last_err_;
+    struct LmBatch {
+        bool on = false;
+        std::vector<const DiscFile*> rooms;             // the rooms with lights of their own
+        size_t i = 0;
+        int phase = 0;                                  // 0 show the room, 1 wait for its map
+        double t0 = 0;
+        int written = 0, kept = 0, none = 0, failed = 0;
+        int shades = 0;                                 // (S199) rooms whose contact shadows were baked
+        std::vector<std::string> fails;
+        Sel back;                                       // the page before it, the view's light
+        bool lit_back = true;
+        int mode_back = -1;
+        bool mod = false;                               // (S182) a mod's lights.json was written: the build at the end
+        std::string states;                             // (S182, checks) DCME_MAP_STATES: a line a room
+        std::string done;                               // the last batch's line
+    };
+    LmBatch lmb_;
+    // 17.12.2026 (S166, the player: "copy from any one room onto any other room - I just point, Ctrl+C, Ctrl+V ... and a floor
+    // onto a floor at once, all the matching rooms; a room that is not there is just not copied"): ui_map.cpp lights_copy_keys,
+    // lights_copy_window; ui_lights.cpp lights_copy_tick
+    struct LxCopyPair {
+        const DiscFile* from = nullptr;
+        const DiscFile* to = nullptr;
+        bool snap = false;                              // the source's lights as copied (Ctrl+C on a room), else as it has them then
+        std::vector<RoomLight> v, disc;                 // its lights; its table's lamps (a record kept where the target's is the same lamp)
+        RoomLook look;
+    };
+    struct LxCopyRun {
+        bool on = false;
+        std::vector<LxCopyPair> pairs;
+        size_t i = 0;
+        int phase = 0;                                  // 0 the target shown, 1 its lights set and baked, 2 its map awaited
+        double t0 = 0;
+        int copied = 0, failed = 0;
+        std::vector<std::string> fails;
+        bool lit_back = true;
+        int mode_back = -1;
+        std::string done;                               // the last paste's line (the map's bar)
+        std::string req;                                // --lights-copy "ST10E>ST114;ST303>ST703" (the checks)
+        bool mod = false;                               // (S182) a mod's lights.json was written: the build at the end
+    };
+    struct LxClip {                                     // Ctrl+C on the map
+        int kind = 0;                                   // 0 nothing, 1 a room's lights (as they were then), 2 a floor's rooms
+        std::string name;                               // the room ("ST303") or the floor ("Floor 3")
+        int block = -1;                                 // the floor's block (map_blocks_)
+        LxCopyPair snap;                                // the room's lights
+        std::string what;                               // whose they are
+    };
+    LxCopyRun lxc_;
+    LxClip lxc_clip_;
+    std::string lxc_line_;                              // the map's line after a refusal
+    bool lxc_open_ = false;                             // the floor's window asked
+    int lxc_from_blk_ = -1, lxc_to_blk_ = -1;           // its floors (map_blocks_)
+    std::map<std::string, bool> lxc_pick_;              // "ST303>ST703" ticked or not by hand (else its default)
+    std::map<std::string, int> lxc_n_;                  // a room's own lights as saved, counted once a window (-1 none)
+    std::string lxc_ctx_;                               // the right click: its room ("" - a floor's name, plate or button)
+    int lxc_ctx_blk_ = -1;                              // its floor
+    int lxc_bar_hov_ = -1;                              // the floor's button under the mouse (the map's bar)
+    std::string lxc_paste_;                             // Ctrl+V on a room: the room the question is about
+    bool lxc_paste_open_ = false;
+    bool lxc_same_ = false;                             // (S197) the room asked about is the one copied (the map's measure, or its walls)
+    std::map<std::pair<std::string, std::string>, float> map_same_;   // the same rooms, both ways: how sure (map_layout)
+    std::string map_same_log_;                          // the plans measured (--map-probe)
+    bool lights_own_saved(const DiscFile& f, std::vector<RoomLight>* v, RoomLook* look, std::string* where);   // its mod's or Bake lights'
+    bool lights_room_now(const DiscFile& f, LxCopyPair& p, std::string* what);   // as its Light sources page has them now
+    bool map_same_room(const std::string& a, const std::string& b) const;   // the same plan, or bounds and camera zones
+    float map_same_rank(const std::string& a, const std::string& b) const;   // how sure (0: not the same)
+    void lights_copy_keys(int room, int blk);           // Ctrl+C / Ctrl+V on the map: the room, else the floor under the mouse
+    void lights_clip_room(const std::string& stem);
+    void lights_clip_floor(int blk);
+    void lights_paste_at(const std::string& stem, int blk);
+    void lights_copy_window();                          // the right click's menu, the room's question, the floor's window
+    void lights_copy_start(const std::vector<LxCopyPair>& pairs);
+    void lights_copy_tick();                            // each frame: the next room
+    // 16.12.2026 (S161, the player: "do not recompute the light map each time I switch a light source on or off ... let it all be
+    // recomputed on Bake lights, for the particular room"): the view's map baked when asked (Bake lights, Bake this room, the batch)
+    // or read from its file (the room shown with no map of its mesh: the one beside its saved lights, when of these very lights)
+    void lights_bake_go(Loaded& L);                     // this room's map now: read or baked (the view's light on)
+    RelightJob lights_job(const std::vector<RoomLight>& lights, const RoomLook& look, int room, int src);   // as GameBake's
+    LmKeep* lightmap_k(Loaded& L, const std::vector<RoomLight>& lights, const RoomLook& look, const std::string& bsig, fs::path& mf);
+    LmKeep* lightmap_k(const DiscFile& f, const std::vector<RoomLight>& lights, const RoomLook& look, const std::string& bsig, fs::path& mf);   // (S177)
+    bool lightmap_load(Loaded& L, const std::vector<RoomLight>& lights, const RoomLook& look, const RelightJob& J, const std::string& sig,
+                       const std::array<std::string, 2>& was);
+    bool gb_go_ = false;                                // asked to bake the map of gb_go_room_
+    // 22.12.2026 (S182): the map for the game is of the whole room: a state picked over the view or Dynamic off - all of it for the
+    // bake's start (gb_whole_: state_corner), then the view as it was
+    bool gb_whole_ = false, gb_back_on_ = false, gb_back_dyn_ = true;
+    std::map<const DiscFile*, int> gb_back_states_;     // the state each such room had (a batch: all of them, back at its end)
+    const DiscFile* gb_go_room_ = nullptr;
+    std::string gb_tried_;                              // the bake whose map file was looked at for this mesh (not again)
+    bool gb_loaded_ = false;                            // the view's map was read from its file (not baked here)
     struct GameBake {                                   // a bake of the room's light map on its thread
         std::thread th;
         std::atomic<int> cancel{0}, done{0};
@@ -1774,25 +2430,118 @@ private:
         RelightMap map;
         bool ok = false;
         std::string sig;                                // what it bakes
+        std::array<std::string, 2> sig_was;             // (S182) the same as the studio up to S181 signed it (a map file so signed is of it)
+        std::string base_sha1;                          // (S182) the base of all rooms it took, as its file had it; base_ok - as saved
+        bool base_ok = true;
+        double t0 = 0;                                  // (S182) when it started
+        uint64_t mesh = 0;                              // (S161) the view's mesh it bakes (its map is that mesh's)
+        bool taken = false;                             // (S161) its map went into the view's light (once)
+        std::vector<RoomLight> lights;                  // (S161) the lights and the look it bakes (lightmap_keep: of the saved ones?)
+        RoomLook look;
+        int src = 0;
+        bool quick = false;                             // (S162) the view's live light (48 mm, 16 rays): shown, never written
+        // 21.12.2026 (S177): a map for the game asked on the Light sources page - its room and each polygon's record as the game sees
+        // it, known when it starts (lightmap_ids): left before it ends (another room or page), it finishes behind the view and is
+        // written beside the room's saved lights (lightmap_left)
+        const DiscFile* file = nullptr;
+        std::vector<LightMapPoly> ids;
+        bool ids_ok = false;
+        bool left_tried = false;                        // lightmap_left looked at it (once)
     };
     std::unique_ptr<GameBake> gb_;                      // the newest bake (running or done)
+    // 16.12.2026 (S162): a map for the game (Bake lights, Bake this room) still baking when the view moved on to its live light (a lamp
+    // changed): it finishes and is written beside its lights when they are the saved ones - not shown
+    std::unique_ptr<GameBake> gw_;
+    void gb_retire(bool keep);                          // gb_ makes room for another bake: a map for the game into gw_ (keep), else cancelled
+    // the bake b's map written beside its lights when they are the saved ones: its numbers m, its light E, T (the view's when it shows
+    // it, else the bake's own)
+    void lightmap_keep(Loaded& L, const GameBake& b, const RelightMap& m, const std::vector<uint16_t>& E, const std::vector<float>& T,
+                       const std::vector<MTri>& VT);
     std::vector<std::unique_ptr<GameBake>> gb_old_;     // cancelled ones finishing (joined when done)
+    // 26.12.2026 (S199, shade.h): the room's contact shadows, baked whenever its map for the game is asked (Save, Bake lights, Bake all
+    // lights, a paste) of the same polygons - a thread of their own, half a second or so; beside the light map when done. They do not
+    // depend on the lamps: of the polygons there already - nothing is baked
+    struct ShadeBake {
+        std::thread th;
+        std::atomic<int> cancel{0}, done{0};
+        const DiscFile* file = nullptr;
+        RelightJob job;                                 // the room, its v12, meta, sn
+        std::vector<LightMapPoly> ids;
+        uint64_t geo = 0;
+        Bytes out;
+        ShadeInfo info;
+        bool ok = false;
+        double t0 = 0;
+    };
+    std::vector<std::unique_ptr<ShadeBake>> shades_;    // baking, or done and not written yet
+    void shade_go(Loaded& L, const std::vector<MTri>& VT);   // the room shown: its shadows baked unless the file there is of these polygons
+    void shade_tick();                                  // each frame: the ones that ended - written
+    bool shade_busy(const DiscFile* f) const;
+    uint64_t shade_want();                              // shade_geo of the view's polygons (once a mesh); 0 - it has no shadows: no file wanted
+    uint64_t shade_there(const fs::path& p);            // shade_key of the file there (once a file)
+    bool shade_ready(const DiscFile& f, const fs::path& mf);   // under lightmap_state: the file beside the map mf is of the room's polygons
+    void shade_twin(const DiscFile& f, const fs::path& mf);    // RoomBake's copy, as lightmap_twin's
+    fs::path lights_twin(const DiscFile& f, const fs::path& mf, const std::vector<RoomLight>& lights, const RoomLook& look, Bytes* b = nullptr);   // RoomBake's map of these very lights ("" - none)
+    uint64_t shade_mesh_ = 0, shade_geo_ = 0, shade_have_ = 0;
+    std::string shade_stamp_;
+    std::set<uint64_t> shade_none_;                     // rooms whose bake gave nothing to write (their keys)
+    // 21.12.2026 (S177, the game session for the player: ten rooms with his lights and no light map): a map for the game is not lost
+    // when the view leaves it before its bake ends, and Save asks for the map of the lights it wrote
+    std::vector<std::unique_ptr<GameBake>> gb_left_;    // maps for the game left behind: finishing, then written (lightmap_left_tick)
+    std::set<const DiscFile*> lm_want_;                 // rooms whose lights Save wrote: their map asked when their Light sources page shows
+    double gb_seen_t_ = -1;                             // when lights_game came to its maps last (the tick writes the newest bake while it does not)
+    void gb_leave(std::unique_ptr<GameBake>& p);        // a bake making room: a map for the game into gb_left_, else cancelled
+    void lightmap_ids(Loaded& L, const RelightJob& J, const std::vector<MTri>& VT, std::vector<LightMapPoly>& id);   // each polygon's record
+    void lightmap_left(GameBake& b);                    // b's map from its own arrays and records, beside its room's saved lights
+    void lightmap_left_tick();                          // each frame: the left maps that ended - written
     std::vector<MTri> view_tris_;                       // room_mesh's triangles (the view's list) and the view's set_mesh then
     unsigned view_gen_ = ~0u;
     unsigned gb_view_gen_ = ~0u;                        // the view's mesh lights_game last looked at
-    uint64_t gb_mesh_ = 0;                              // what the triangles, their kinds and marks, the video memory hash to
+    // 21.12.2026 (S178, the player: "a separate option showing which polygons will not go into the bake, which objects are dynamic
+    // and which are not, and a way to pick polygons and make them dynamic"): Show the bake on the Light sources page (the view's
+    // outlines and the counts) and his dynamic polygons (RoomLook::dyn, lights.json "dynamic")
+    uint64_t gb_dyn_sig_ = 0;                           // his dynamic polygons lights_game last marked the view's mesh by
+    bool bake_show_ = false;                            // Show the bake: on
+    int bake_cnt_[7] = {};                              // its counts (polygons): baked, yours, later, moving with this map, the sky (S190), moving, coming and going (S182), out
+    void bake_out_flags(Loaded& L, const std::vector<MTri>& VT, std::vector<uint8_t>& why);   // each view triangle: why out of the bake
+    std::map<int, uint32_t> late_body_groups(Loaded& L);   // (S181) the room's body no command of its first state creates (gi -> group)
+    void bake_outlines(Loaded& L);                      // Show the bake: the view's outlines (its counts in bake_cnt_)
+    void bake_row(Loaded& L);                           // the counts of Show the bake, the player's own polygons out of the bake
+    void bake_poly_buttons(Loaded& L);                  // (S184) the picked polygons: Do not bake, Bake
+    int lx_dyn_set(Loaded& L, bool on, int* not_room);  // the polygons picked in the view: dynamic (on) or baked again; how many changed
+    uint64_t gb_mesh_ = 0;                              // what the room's triangles (S182: no enemies, no items' boxes), their marks, the video memory hash to
+    uint64_t gb_list_ = 0;                              // (S182) the view's whole list: its polygons numbered again when it changes; as S181 took the mesh
     std::vector<int> gb_poly_;                          // relight_model of that mesh: each triangle's polygon, its RL_* flags
     std::vector<uint8_t> gb_flag_;
+    std::vector<uint8_t> gb_live_;                      // (S194) by the polygon's number - 1: out of the bake but there (his Do not bake): a lamp may hang on it
     RelightJob gb_model_;                               // its polygons (the lights go in per bake)
+    std::vector<uint32_t> gb_rec_;                      // (S195) their records of the room (0x100000 + the offset; 0 - none)
+    struct LitOf { const DiscFile* f = nullptr; std::vector<RoomLight> lights; RoomLook look; };
+    LitOf gb_of_;                                       // (S195) what the map in gb_light_ was baked of
     std::vector<GlowFixture> gb_fix_;                   // relight_fixtures of that mesh
     std::string gb_want_;                               // the bake the page wants now (its signature), since when
+    std::array<std::string, 2> gb_want_was_;            // (S182) as S181 signed it
+    const DiscFile* gb_want_f_ = nullptr;               // (S182) its room; whole - the view has all of it
+    bool gb_want_whole_ = false;
+    std::string gb_tint_key_, gb_tint_;                 // (S182) the room's tone file: looked at, its SHA-1
     double gb_want_t_ = 0;
     std::string gb_shown_;                              // what the view shows: the map's signature ("" - the painted light)
     std::string gb_mapsig_;                             // the map gb_light_ holds: its bake's signature, the mesh it is of
     uint64_t gb_mapmesh_ = 0;
+    bool gb_mapquick_ = false;                          // (S162) it is the live light (not the map for the game)
     RelightMap gb_map_;                                 // its numbers (its arrays went into gb_light_)
     std::string gb_skysig_;                             // the moon and the fixtures the view has
     View3D::GameLight gb_light_;                        // what the view has
+    std::vector<uint8_t> gb_emoff_;                     // (S137) each triangle of the view: the areas of its texture it does not glow with
+    uint64_t gb_emsig_ = 0;                             // (S137) what they were made of
+    // 17.12.2026 (S167): each polygon of the view's bake - its emissive areas (glow_class: 1 taken out, 2 one glows on it), what that
+    // was made of, how many are taken out and the bake's signature of them ("" - none)
+    std::vector<uint8_t> gb_nt_;
+    uint64_t gb_ntsig_ = 0;
+    int gb_ntn_ = 0;
+    std::string gb_ntkey_;
+    uint64_t gb_twomesh_ = 0;                           // (S201) the mesh gb_two_ is of: its two-sided surfaces' tones joined (relight_two_tone)
+    bool gb_two_ = false;
     std::string gb_status_;                             // the line under Lit
     // 10.11.2026 (S37c, the player: "the rooms I fixed and baked - a mark of them", the lights too; the main session: "by this
     // key the studio can show which rooms the player has gone through"): what the player baked into RoomBake by the studio
@@ -1948,9 +2697,9 @@ private:
     // 03.12.2026 (S99, Edit Mesh's split: the studio's view beside the camera's, down to 160 px, had the bar past its right edge,
     // its Show list over the panel): room - the width it has (its lists narrower first, then the next item on a row below);
     // bar_ - where state_bar_w put its items from its corner (the state list, Dynamic, Show, Fix; w 0: not on it) and its height,
-    // state_corner draws them there
+    // state_corner draws them there. 14.12.2026 (S130): and Light (light_list) - on the bar of every room's view, before Fix
     float state_bar_w(Loaded& L, float room = 1e9f);
-    struct StateBarAt { float x[4] = {}, y[4] = {}, w[4] = {}, h = 0; };
+    struct StateBarAt { float x[5] = {}, y[5] = {}, w[5] = {}, h = 0; };   // the state list, Dynamic, Show, Light (S138: My light and the list), Fix
     StateBarAt bar_;
     // (S50, the player: "see, know and switch on and off all the dynamic geometry, what will move in the scene; edit only the
     // static, what never changes in the game") - off: the pieces the game changes are not drawn in the room views.
@@ -1960,11 +2709,15 @@ private:
     int disp_pick_at_ = 0;         // 05.12.2026 (S104): the frame of a placed piece's Pick its polygons (Pieces)
     void piece_pick_polys(Loaded& L, const std::string& from);   // Edit Mesh with the polygons of its copy picked
     std::string piece_kind(Loaded& L, const json& p);   // static, camera (static too), moves, story, swap, gone, event, entry, item
+    std::string piece_told(Loaded& L, const json& p);   // (S200) the same by the story file and the slot alone (piece_kind adds what the script moves)
     std::string group_dyn_word(Loaded& L, uint32_t gp);   // (S51) the word of a group the game changes, "" - static
     void pieces_view_off(Loaded& L, json& all);         // "off" on what the view leaves out: the state / the scene's step, Dynamic off
     std::set<uint32_t> groups_here(Loaded& L);          // (S52) the groups of the pieces the state / the scene's step has (not Dynamic)
     void pieces_every_entry(Loaded& L);                 // the player's new pieces out of the start's branches (RoomEdit::new_in_branch)
     static bool kind_dynamic(const std::string& k) { return !k.empty() && k != "static" && k != "camera"; }
+    // 22.12.2026 (S182): a kind the game changes while Regina is in the room: moves, story, swap, gone, event (its light is not baked);
+    // entry - which one stands there is decided before she comes in and stays (ST106's and ST406's own walls and floor): baked
+    static bool kind_in_play(const std::string& k) { return kind_dynamic(k) && k != "entry" && k != "item"; }
     static std::string kind_words(const std::string& k);   // "moves: an animation plays on it" (ui_rooms.cpp)
     // 01.11.2026 (STUDIO_REVIEW_1101 4.1): flying in a room view - the right button held (fly_hold_) with W A S D, Q / E; a
     // flight in this hold (fly_used_) opens no menu when the button is let go. The view of the ME camera over Regina's
@@ -2036,6 +2789,12 @@ private:
         // cutscene puts the 3D door and safe in; why is it not marked dynamic?"): the slots an event shows (SHOW 3 k = 1 of an
         // event routine, the story file's slot ops); a piece there that no state of the room leaves shown is "event"
         std::set<int> ev_show_slots;
+        // 26.12.2026 (S203): the pieces of the room's start that come and go with the story (roombake.h room_start_goes), slot -> groups
+        std::map<int, std::set<uint32_t>> goes;
+        bool goes_at(int slot, uint32_t gp) const {
+            const auto it = goes.find(slot);
+            return it != goes.end() && it->second.count(gp & 0x1FFFFFu) > 0;
+        }
     };
     // (S53) the word "event" of a piece of the disc's script by ev_show_slots and the states as last walked (none - "")
     static std::string piece_ev_show(const Loaded& L, const StoryNow& s, const json& p);
@@ -2049,6 +2808,7 @@ private:
     // ticks in a row, or the room built anew found its slot shown by a camera's shot), or at the room's zero with its group in
     // the room build at the tick's flags. A run without the model (VmState::model false): held
     bool scr_holds(Loaded& L, const VmState& st, int k);
+    bool scr_hall(Loaded& L, const VmState& st);   // 26.12.2026 (S202): the scene has put another hall in the room's place (rides.h ride_hall_taken)
     std::map<const DiscFile*, StoryNow> story_;
     const StoryNow& story_of(Loaded& L);
     static uint32_t story_tag_color(const std::string& lab);   // the Story column's colours; 0 - the list's own
@@ -2060,10 +2820,9 @@ private:
     bool orig_baked_play() const;                        // (S103) a room camera in play under the bake: no console cut
     float game_near_mm(Loaded& L, int cam);              // (S103, the review) the near plane through camera cam: H/2 of its shot
     std::set<PolyKey> disp_sel_;                         // picked polygons
+    std::set<PolyKey> disp_sel_was_;                     // (S185) before the last click: a double click with Ctrl adds its object to them
     uint32_t disp_gsel_ = 0;                             // the group picked in the list (0 - none)
-    bool disp_only_ = false, disp_hl_ = true, disp_ghost_ = false, disp_all_rules_ = false;
-    bool disp_acts_only_ = false;                        // Rules of the game: only those the sweep found acting here
-    std::set<std::string> disp_rule_open_;               // Rules of the game: the rules whose settings (the catalog's `of`) are open
+    bool disp_only_ = false, disp_hl_ = true, disp_ghost_ = false;
     bool disp_dbl_ = false;                              // a double click: its release picks nothing
     const View3D* disp_dbl_view_ = nullptr;              // (S98) the view it was in: only its release ends it (two views on Edit Mesh)
     PolyKey disp_face_;                                  // the face of the last double click: its piece's Pull / Push goes along it
@@ -2085,6 +2844,7 @@ private:
     // near those (boxes within 3 mm, polygons within 50 mm), none over 1.2 m (the floor, a wall, a desk), the whole within
     // 2.5 m; a part over 1.2 m picked - itself alone; of what the view draws (and the seeds). Alt+click, Object. parts: how many
     std::set<PolyKey> disp_object_of(const std::set<PolyKey>& seeds, int* parts = nullptr);
+    std::set<PolyKey> disp_group_of(const PolyKey& k) const;   // (S185)
     void disp_delete(RoomEdit& E, json& M);             // (S38b) Del, Edit > Delete: the picked hidden (Hide - in the game too)
     // 11.11.2026 (S38d, the player: "...or duplicate it, and move it where I want, and how I want"): the picked polygons as a piece
     // of their own (script_edit.h PieceFrom) - beside them (Duplicate, Ctrl+D) or at their place, they hidden (Make piece: it turns),
@@ -2120,6 +2880,7 @@ private:
     std::vector<MTri> disp_mesh_sm_;                     // 09.12.2026 (S113): disp_mesh_ as the views draw it - the bake's smoothed
                                                          // colours (smooth_fx; empty: none smoothed, disp_mesh_ itself)
     std::vector<uint8_t> disp_mesh_cat_;                 // each one's: 0 drawn, 1 hidden, 2 cut, 3 of Other pieces
+    unsigned disp_view_gen_ = ~0u;                       // 14.12.2026 (S130): the view's mesh number disp_refresh set (lights_game)
     std::vector<int> disp_unset_;
     std::vector<int> disp_keep_out_;                     // (S102) out of the room's set, drawn by his Keep (the probe counts them apart)
     bool disp_other_ = false;
@@ -2136,7 +2897,11 @@ private:
     PolyKey disp_twin_hov_;                              // the row of At this place under the mouse (outlined)
     std::map<PolyKey, int> disp_res_;                    // why a polygon is not drawn (0 - drawn; ui_rooms.cpp R_*)
     std::map<PolyKey, std::string> disp_dec_of_;         // the rule that hides it
-    std::set<PolyKey> disp_back_;                        // drawn, but moved behind a twin (twin_lose, Twin winner)
+    std::set<PolyKey> disp_back_;                        // drawn, but moved behind a twin (twin_lose)
+    std::map<PolyKey, PolyKey> disp_doubles_;                // 21.12.2026 (S180): the doubles Hide doubles takes out -> the one over each
+    std::map<std::string, int> dbl_solid_;               // (S180) a polygon's texture and UV of a room -> doubles_solid (dbl_solid)
+    int dbl_solid(Loaded& L, const std::vector<const MTri*>& t);
+    int bake_doubles(Loaded& L, json& f, std::string* note = nullptr);   // (S180) the bake's marks of the doubles: the doubles out
     std::vector<PolyKey> disp_twins_at(int i);           // the polygon of disp_all_[i] and those at its place
     bool disp_twin_pair(const PolyKey& a, const PolyKey& b);   // a and b at one place
     void disp_twin_choose(RoomEdit& E, json& M, int row);       // row drawn there, the others hidden; -1 - their marks go
@@ -2148,6 +2913,12 @@ private:
     void disp_cam_cut(RoomEdit& E, const std::vector<int>& recs, int cam_no, int how);   // 1 Hide here, 0 Draw here although cut, -1 as the room (their side here too)
     void disp_cam_hide(RoomEdit& E, const std::vector<int>& recs, int cam_no);           // Hide here; again, all of them hidden here - off
     void disp_cam_side(RoomEdit& E, const std::vector<int>& recs, int cam_no);           // Two-sided here, again One-sided here, again Two-sided
+    void disp_cam_keep(RoomEdit& E, const std::vector<int>& recs, int cam_no);           // (S186) drawn here although cut; again, all of them - off
+    // 22.12.2026 (S186, the audit: "one row of actions on the picked, one Hide with a place: everywhere, this camera, this shot"): Where the
+    // row of the Marks (Hide, Keep, Two-sided, Clear marks; Del) holds - 0 everywhere, 1 the camera Original looks through, 2 the
+    // cutscene's shot at the playhead (disp_where_tick_: from the tick on, not all of it); the cutscene - scr_scene_marks_
+    int disp_where_ = 0;
+    bool disp_where_tick_ = false;
     std::string disp_why_text(const PolyKey& k);         // drawn, or why not
     std::string tw_probe_, tw_log_;                      // --twin-probe <dir> (checks): Page through, Show all, a click, the choice
     int tw_probe_n_ = 0;
@@ -2213,7 +2984,7 @@ private:
     // front, by whom
     struct DispMoveBy { float along = 0; std::set<std::string> by; };
     std::map<PolyKey, DispMoveBy> disp_move_by_;
-    // 12.11.2026 (S45): a twin that loses, at its place - drawn behind by depth (the rules' twin_lose, behind a Twin winner): by
+    // 12.11.2026 (S45): a twin that loses, at its place - drawn behind by depth (the rules' twin_lose): by
     // whom; disp_zb_ - all of them now (View3D::TriFx::zback)
     std::map<PolyKey, std::set<std::string>> disp_zb_by_;
     std::set<PolyKey> disp_zb_;
@@ -2226,11 +2997,8 @@ private:
     int disp_lhide_n_ = 0, disp_lback_n_ = 0, disp_lhide_off_ = 0;
     bool disp_layers_on_ = false;
     std::map<std::string, std::pair<int, std::string>> disp_rule_n_;   // rule -> its decisions in the room, their act
-    char disp_rfind_[32] = {};
     double disp_t_ = -1;                                 // the files looked at last (ImGui time)
     std::string disp_probe_;                             // --disp-probe <json> (checks): Original, a mark, a cut, the bake written there
-    std::string rules_probe_, rules_log_;                // --rules-probe <txt> (checks): the lists of Rules of the game, by stages
-    int rules_probe_n_ = 0;
     int disp_probe_n_ = 0;
     std::string disp_view_key(Loaded& L);
     void disp_outlines();
@@ -2311,11 +3079,17 @@ private:
     std::string emn_probe_, emn_log_;                    // --emnoise-probe <dir> (checks, S118): every room saved - its edits against the base
     int emn_n_ = 0, emn_room_ = 0, emn_fail_ = 0;
     void emnoise_probe(Loaded& L);
+    std::string dbl_bake_;                               // 21.12.2026 (S180): --doubles-bake <dir> - the doubles into every bake
+    int dbl_bake_n_ = 0;
+    bool dbl_dry_ = false;                               // --doubles-dry: none written
+    void doubles_bake_all(Loaded& L);
+    std::string lbody_list_;                             // 21.12.2026 (S181): --late-body-list <dir> - every room's body of a later state
+    int lbody_n_ = 0;
+    void late_body_list_all(Loaded& L);
     void disp_open(Loaded& L);
     void disp_panel(Loaded& L);
     bool disp_viewport(Loaded& L, bool hovered, float img_x, float img_y, View3D* view = nullptr);   // true - took the mouse; view: the scene's (R6)
     void disp_refresh(Loaded& L, bool keep_view);
-    bool bake_dir_ask();   // 08.11.2026 (S17): the RoomBake folder asked when there is none (a room's display saved)
     std::map<std::string, std::string> disp_game_rules();   // every rule's value in the game: the export's, else the catalog's
     // 06.11.2026 (plan room_display 4.6, DC_ROOM_CALC v1 of the main session; roomcalc.h; player: "these are the ones the
     // studio must show the fixes act on. In the studio"): what the game does to each polygon of the room - a copy of the dev
@@ -2330,7 +3104,10 @@ private:
     std::vector<CalcSave> calc_saves_;                   // the room's saves, newest first
     std::string calc_saves_st_;
     std::string calc_pick_;                              // the save chosen (UTF-8 path; "" - the newest)
-    bool calc_on_ = true, calc_draw_ = true;             // ask the game; leave out what it does not draw
+    // 15.12.2026 (S140, the player: "remove these sections, nothing extra in the studio"): off - What the game does is not
+    // on Edit Mesh (dev_panels: for the checks only; Rules of the game gone, S183); Save keeps the decisions the room's bake holds (S93)
+    bool calc_on_ = false, calc_draw_ = false;           // ask the game; leave out what it does not draw
+    bool dev_panels() const;
     // 08.11.2026: ask the game with the bake as Save would make it now (off: the rules only, as with no bake) - its folder
     // calc/bake/<FNV of the bake> (DC_ROOM_BAKE_DIR of the request), the doc it was made of, why there is none
     bool calc_bake_ = true;   // 08.11.2026 (S16, player: "With the bake by default - yes")
@@ -2420,6 +3197,8 @@ private:
         std::vector<char> major;
         int tick = -1;                                  // the state below is of this tick
         VmState st;
+        int hall_tick = -1;                             // 26.12.2026 (S202): another hall stands in the room's place at this tick (scr_hall)
+        bool hall = false;
         // 07.11.2026 (player: "in every cutscene there are shots and flights of the camera - split it into them; which camera,
         // which shot"): the shots of the run - a new one where the script cuts its camera, gives it back, takes it or jumps it,
         // or the room's camera changes; both ends in; the script's camera or the room's (rec - its record); at - the command
@@ -2436,6 +3215,9 @@ private:
         };
         std::vector<Shot> shots;
         int n_scripted = 0;                             // shots of the script's camera
+        std::vector<char> cams;                         // 25.12.2026 (S195): the slots a camera's own routine orders (ride_cam_sorts)
+        std::map<int, RidePainted> paint;               // what is painted over at a tick (scr_painted); of the marks' hides paint_h
+        size_t paint_h = 0;
     };
     ScrRun scr_;
     static void scr_shots_of(const RoomTimeline& tl, std::vector<ScrRun::Shot>& out, int& n_scripted);   // the shots of a run
@@ -2453,6 +3235,8 @@ private:
             uint64_t look = 0;                          // (S31) its looks from its first tick to its last, hashed
             std::vector<std::pair<std::string, int>> twins;   // (S31) the cutscenes that look as it (a copy in the script), their starts
             std::vector<int> by;                        // (S31) the routines that run it too
+            std::vector<int> parts;                     // (S188) its pieces: routines that go on or start in the middle of it
+            std::vector<std::pair<std::string, int>> takes;   // (S188) the ids of its commands that take it, their ticks from its first
             std::string story;                          // 03.12.2026 (S101): the story flags its run sets (room_sub_moment), "" none
             bool other = false;                         // (S101) another run of a cutscene listed before it (the same id, not as
                                                         // long): the game keeps one entry of the bake for both
@@ -2489,14 +3273,47 @@ private:
         // 10.12.2026 (S122): a door scene behind story flags (ST10A sub 16: 9/7 and 0/34) - its id -> the flags its run set (the
         // ones the plain run tested, one, then two at once) and their text; Page through runs it with them
         std::map<std::string, std::pair<std::vector<int>, std::string>> door_flags;
+        // 23.12.2026 (S188, the player in ST404: "there is one main cutscene there... and all of it is split into several separate
+        // pieces. It all plays wrongly"): a routine that others go on as (RESTART) or start (FORK) in the middle of a cutscene - its
+        // run is theirs, as the game plays it: the routine that run starts with (by; VmOptions::by), the flags it sets over the
+        // state's, the button presses (mash; false - none: the other end of the scene), at - the start whose door Regina comes in by;
+        // item - the item it is a piece of (it has none of its own; -1 - it has, or the list needs none), story - the flags' words
+        struct Part {
+            int by = -1, at = -1, item = -1;
+            std::map<int, bool> flags;
+            bool mash = true;
+            std::string story;
+        };
+        std::map<int, Part> part;
+        int pieces = 0;                                 // (S188) the routines that are pieces of an item: named in its tip
+        const Part* part_of(int s) const {
+            const auto it = part.find(s);
+            return it == part.end() ? nullptr : &it->second;
+        }
     };
     std::shared_ptr<const ScrCensus> scr_cen_;
+    // 23.12.2026 (S188): the figures of the room the runs pose their actors by, as the game does (room_vm.h vm_figs): made once a room
+    std::shared_ptr<const VmFigs> scr_figs(Loaded& L);
+    std::shared_ptr<const VmFigs> scr_figs_;
+    std::string scr_figs_k_;
+    // (S188) the census's sig without the script (Page through takes a routine's run from the census just before an edit too)
+    const ScrCensus::Part* scr_part(Loaded& L, int sub);   // the piece `sub` is in the census of the room as it is; none - by itself
+    // (S188) a run that counts button presses (0x47; she hangs over an edge, a raptor holds her): the end picked - 1 pressed in time,
+    // 0 not pressed, -1 the studio's (in time; a piece only the other end has - not); of that room and start only
+    int scr_mash_ = -1;
+    const DiscFile* scr_mash_f_ = nullptr;
+    int scr_mash_sub_ = -1;
+    void scr_mash_ui(Loaded& L);                             // the row Ending
+    // (S188) an edit kept under the id of a piece (made when the piece was an item by itself): to its cutscene, as the game plays it
+    void scr_edits_home(Loaded& L);
     std::future<std::shared_ptr<const ScrCensus>> scr_cen_job_;
     bool scr_census(Loaded& L);                         // true - scr_cen_ is of the script as it is now (else counting, or none)
     std::string scr_want_scene_;                        // the cutscene the list picked: its index found in the next run
     void scr_pick(int sub, const std::string& scene_id);   // what runs (0 - the room start), its cutscene by its id ("" - its own)
     float scr_list_r_[4] = {0, 0, 0, 0};                // the list of what runs on the screen, closed (--shot-probe clicks it)
     bool scr_on_ = false;                               // Page through: the view shows the room at the tick
+    bool scn_paged_ = false;                            // 13.12.2026 (S125): scr_on_ is the Script page's (its Timeline on)
+    bool scr_open_once_ = false;                        // 13.12.2026 (S125b): Edit Mesh's Script section opens once (from the Script page)
     int scr_start_ = 0;                                 // 0 - the room start, else the sub (after the room start)
     // 10.12.2026 (S122): the door scene the list picked (a FOLLOWER line's id, ScrCensus::Scene::door) - the run of its routine
     // plays it; of that room and routine only (another start - none). scr_door_cam: the view through its camera (the line's eye
@@ -2505,6 +3322,20 @@ private:
     const DiscFile* scr_door_f_ = nullptr;
     int scr_door_sub_ = -1;
     bool scr_door_cam(Loaded& L, bool from_view);
+    // 15.12.2026 (S143, the player: "in the cutscenes the characters stand not where they should, the cameras behave not as in the
+    // game"; "apply these fixes to all the rooms, globally"): the door Regina comes in through in the runs (Page through, the list
+    // of cutscenes), picked in Comes in from - "" the studio's (vm_entry_pick: the room the run compares "came from" with, else the
+    // first open door), "-" none (the room's zero, as before S143), else the door's key; of that room only
+    std::string scr_from_;
+    const DiscFile* scr_from_f_ = nullptr;
+    std::vector<VmDoorIn> scr_doors(Loaded& L);              // the doors into the room (door_ins_; none while they are read)
+    int scr_from_pick(Loaded& L, const std::vector<VmDoorIn>& doors);   // -2 the studio's, -1 none, else the door picked
+    int scr_entry(Loaded& L, const std::vector<VmDoorIn>& doors, int sub, const std::string& door);   // a run's door (-1 none)
+    std::string scr_auto_k_;                                 // vm_entry_pick of the script as it is (read again on a change)
+    int scr_auto_ = -1;
+    std::map<int, std::shared_ptr<const Bytes>> scr_roster_;   // a stage -> its roster as the game reads it (null: none)
+    std::shared_ptr<const Bytes> scr_roster(int stage);
+    void scr_entry_ui(Loaded& L);                            // the row Comes in from
     int scr_tick_ = 0;
     int scr_ext_ = 30;                                  // ticks a wait the game's code releases stands
     // 13.11.2026 (S54, Go on): the flags the player let the game's code set where the run stood waiting on the game (bank * 1000
@@ -2585,6 +3416,12 @@ private:
     bool scr_group_state(const VmScene& sc, const json& g, int tick, int ch = 0) const;   // hidden (ch 1: one-sided) at the tick
     void scr_group_set(RoomEdit& E, json& D, int g, int from, int to, bool on, int ch = 0);   // its state from - to (to -1: on); ch 1 - one-sided
     int scr_group_for_sel(json& D, bool make);          // the group of the picked polygons (the same set), else a new one; -1 none
+    // (S186) the picked in the cutscene's shot at the playhead: scr_shot_now - the shot (-1: the playhead is in no cutscene), scr_shot_has - what
+    // their group has at the tick (hidden, one-sided; others - how many of them another group hides there), scr_shot_act - what 0 Hide,
+    // 1 One-sided (on: 1, 0, -1 the other of what it is), 2 both off; tick - from the playhead to its next change, else all the shot
+    int scr_shot_now(const VmScene** sc = nullptr) const;
+    void scr_shot_has(json& D, bool& hid, bool& one, int& others);
+    void scr_shot_act(RoomEdit& E, int what, int on, bool tick);
     void tl_transport(const char* id, int t0, int t1, int run_end, const std::vector<int>& stops, int to, bool shots);   // (S69) the one transport of the two timelines
     void scr_timeline(Loaded& L, json& D);              // (S37v) at the bottom as the Script's Timeline: the transport, Shots, the lanes, the groups
     void scr_overlay(Loaded& L, float img_x, float img_y, const ImVec2& r0, const ImVec2& r1);   // (S37v) Display's view: the actors at the tick
@@ -2671,6 +3508,7 @@ private:
     void sp_probe(Loaded& L);
     bool scr_fresh(Loaded& L);                          // run again when the script, the start or the flags changed; false - none
     const VmState* scr_state(int tick);                 // the state at a tick (the last one asked is kept)
+    const RidePainted* scr_painted(Loaded& L, int tick, const std::vector<uint64_t>& gone);   // (S195) what another version of its place is painted over there
     // Page through on: the room at the tick and scr_gone_; false - off. 07.11.2026: hid - what the script hides at the tick, where it stands
     bool scr_view(Loaded& L, std::vector<MTri>& tris, std::vector<MTri>* hid = nullptr, std::vector<uint8_t>* dyn = nullptr);
     // 13.11.2026 (S57): the pieces of picked polygons and of other rooms - their CREATE as VmSection::at has it (a new command
@@ -2680,6 +3518,9 @@ private:
     std::vector<const json*> scr_scene_now(const json& D);   // the bake's scene entries in force at the tick
     void scr_panel(Loaded& L);                          // the Script section of Display
     void scr_body(Loaded& L);                           // its body: in the panel or in a window of its own (07.11.2026)
+    void scr_shot_ui(Loaded& L, bool page);             // 13.12.2026 (S125): the shot at the playhead - its cut shape, its polygons
+    bool scn_page_run(Loaded& L);                       // 13.12.2026 (S125): the Script page's Timeline on - the run pages through
+    void scn_marks_probe(Loaded& L);                    // 13.12.2026 (S125): --scn-probe-marks (checks)
     bool scr_scene_view(Loaded& L, float w, float h);   // R6: the game's camera at the tick; false - nothing drawn
     json* scr_scene_entry(json& D, bool make);          // the bake's scenes[] entry of the picked scene
     void scr_probe(Loaded& L);
@@ -2700,7 +3541,9 @@ private:
     // the studio (win_own); not on the page - hidden until it is. title - its window's name; begun - its window begun (cat_end
     // ends it); owned - the OS window made the studio's own
     enum { kPopFree = 0, kPopScene = 1, kPopPanel = 2, kPopCat = 3 };
-    enum { kCatScript = 0, kCatCalc, kCatCut, kCatMarks, kCatPieces, kCatRules, kCatCams, kCatN };   // (S99) kCatCams: Edit Mesh's Cameras
+    enum { kCatScript = 0, kCatCalc, kCatCut, kCatMarks, kCatPieces, kCatCams, kCatPoly, kCatEmis, kCatN };   // (S99) kCatCams: Edit Mesh's
+                                                                                                                         // Cameras; (S140) kCatPoly, kCatEmis:
+                                                                                                                         // Polygon texture, Emissive
     static constexpr int kPopTl = kPopCat + kCatN;      // 08.11.2026 (S22f): the Script's Timeline (a panel's kind)
     static constexpr int kPopN = kPopTl + 1;
     struct PopWin {
@@ -2727,6 +3570,12 @@ private:
     // begun; true - draw its body now, cat_end after it
     bool cat_begin(int c, const std::string& label, int flags);
     void cat_end(int c);
+    // 15.12.2026 (S140): a texture editor's section (Polygon texture, Emissive) at the top of a room page's panel - cat_begin with Close
+    // left of its Pop out, its body in a box of a list's height (its bottom edge drags; in its own window the rest of it). true - draw
+    // the body (tool_end after it); front - just opened (open, the panel at its top); closed - Close clicked
+    struct ToolBox { float x = 0, y = 0, w = 0, h = 0; };
+    bool tool_begin(int c, const char* label, const char* key, bool front, bool& closed, ToolBox& box);
+    void tool_end(int c, const char* key, const ToolBox& box);
     void panel_pop_button();                            // Pop out / Back of Display's whole panel (its first row)
     // where a list is drawn (list_h): 0 the studio's panel, 1 the panel in a window of its own, 2 a section in a window of its own
     int list_ctx_ = 0, list_ctx_was_ = 0;
@@ -2776,10 +3625,6 @@ private:
     void scene_shape_put(int k);
     const char* scene_shape_name(int k) const;
     float scene_shape_aspect(int k, float w, float h) const;
-    // 13.11.2026 (S56, the player: "a checkbox to mark a problem room, so it shows red on the map"): the rooms marked Problem
-    // (Display's header; the studio's settings, ui "problem_rooms": "204", ...) - their plates red on the Map
-    bool room_problem(const std::string& st) const;
-    void room_problem_put(const std::string& st, bool on);
     float scene_pic_[4] = {0, 0, 0, 0};                 // the camera's view last drawn: its picture's width and height, its box's
     // 06.11.2026: the room's own triangles, pieces at their places (no boxes, no enemies); (S38d) foreign - and the pieces of other
     // rooms and of picked polygons (Display draws them, no polygons of this room's mesh: group 0xFFFF)
@@ -2818,7 +3663,7 @@ private:
     // (12.11.2026, S45: zb - View3D::TriFx::zback: behind by depth - at the same distance the other one is met first)
     // (S47: opq - Opaque, MTri::opq: its texels 0000 black - a click stops on them)
     // (S52: mv - View3D::TriFx::mv, the game's depth step of its move: room_mesh draws it so)
-    struct PickTri { float a[3], e1[3], e2[3]; uint16_t tpage, clut, group; uint8_t uv[6], semi, kind, part; int owner; uint32_t rec; uint8_t two, zb, opq, one; float mv[3]; };
+    struct PickTri { float a[3], e1[3], e2[3]; uint16_t tpage, clut, group; uint8_t uv[6], semi, kind, part; int owner; uint32_t rec; uint8_t two, zb, opq, one, late, shmv, comes; float mv[3]; };   // (S174) late: its piece is a later version of the room (pick_fill); (S176) shmv: its group moves in a room the game draws with this room's map; (S182) comes: the game moves it, shows it or takes it away while Regina is in the room (kind_in_play)
     struct MeshHit {
         bool ok = false;
         const DiscFile* f = nullptr;
@@ -2839,6 +3684,7 @@ private:
     unsigned pick_gen_ = 0;                                     // 02.11.2026 (4.2 rest, F11): pick_fill made them again
     const DiscFile* pick_f_ = nullptr;
     int pick_mesh_ = -1;
+    std::string pick_shmv_;   // 21.12.2026 (S176): the rooms drawn with this room's map that some of its pieces move in (pick_fill)
     void pick_fill(Loaded& L, const std::vector<MTri>& tris, const std::vector<int>& src, size_t n_room, size_t n_box, const json& all,
                    const std::vector<View3D::TriFx>* fx = nullptr,     // fx: as set_mesh drew them (Display)
                    const std::vector<int>* enemy_of = nullptr);        // 08.11.2026: the enemy of each triangle after the boxes
@@ -2953,10 +3799,7 @@ private:
         float turn_deg = 0;
         float canvas[4] = {0, 0, 0, 0};    // the texture on the screen (x, y, w, h), the last frame (--poly-probe's wheel)
         float opq_rect[4] = {0, 0, 0, 0};  // (S47) Opaque's box on the screen (x0, y0, x1, y1), the last frame; 0 - not seen (the probe)
-        // 10.11.2026 (S37k, the player: "this very window - so that it can be made bigger. And opened over the whole window"):
-        // Maximize (or a double click on its title) - over the studio's window; again - back to its place and size then
-        bool max = false, rest_now = false;
-        float rest[4] = {0, 0, 0, 0};
+        // (S140) S37k's Maximize and the double click on its title: its section's Pop out now (a window of its own, tool_begin)
         float strip = 0.24f;               // the strip of textures: its share of the window's height (the splitter under it)
         // 10.11.2026 (S37k, the player: "I picked several polygons - let them all come into Polygon texture as one UV, a piece as
         // I picked it... move, scale and Fit them all at once as one polygon, so that they do not fall apart"): the polygons taken
@@ -2968,11 +3811,12 @@ private:
         };
         std::vector<More> more;
         std::string note;                  // + Around's result
-        bool flip = false;                 // (the --poly-probe) Maximize / Restore as its button does
+        bool flip = false;                 // (the --poly-probe) its section's Pop out / Back (S140; was Maximize / Restore)
         // 11.11.2026 (S37m, the player: "I can pick polygons and it shows in this open editor... the polygons I picked join
         // together and are cut out"): on the Display page its piece is the view's pick (poly_pick_sync) - one pick for both
         bool none = false;                 // nothing picked: the window waits for a pick
         bool sync_on = false;              // the piece taken from the view's pick
+        bool own = false;                  // (S185) opened on what the pick cannot have (an item's model): it stays till the pick changes
         std::set<PolyKey> sync_sel;        // the pick it was taken from
     };
     PolyWin poly_;
@@ -2983,6 +3827,44 @@ private:
     void win_poly();
     void poly_tick();
     void poly_outline(float x0, float y0, float w, float h);   // view_3d: the polygon outlined over the image
+    // 14.12.2026 (S129, the player: "pick a texture, draw on it a rectangle, or one with smoothed corners up to an oval, a 2D capsule;
+    // all inside the shape lights the texture, as an emissive - the texture itself"): Emissive (ui_lights.cpp win_emis) - the room's
+    // textures in a strip, the picked one large: a drag draws an area, its handles size it, a drag inside moves it; the room look's
+    // TexGlow list (lights.json "emissive"), its Undo steps and Save as the look's numbers
+    struct EmisWin {
+        bool open = false, front = false;
+        const DiscFile* f = nullptr;
+        int part = -1, crop = -1;          // the texture: part_crops(part) and its place there
+        int pick = -1;                     // the area picked: its place among the room's (look.glow)
+        int drag = 0;                      // 0 none, 1 drawing a new one, 2 moving the picked one, 3..10 one of its handles
+        float grab[2] = {0, 0};            // where the drag began (the page's texels)
+        float rect0[4] = {0, 0, 0, 0};     // the picked one's box then
+        bool added = false;                // the drag's new area is in the list
+        float zoom = 1, at[2] = {0, 0};    // as Polygon texture's: the wheel zooms at the mouse, the middle button pans
+        bool zoom_at = false, pan = false;
+        float zt[2] = {0, 0}, zm[2] = {0, 0};
+        int zoom_crop[4] = {-1, -1, -1, -1};
+        float strip = 0.24f;               // the strip of textures: its share of the window's height
+        float canvas[4] = {0, 0, 0, 0};    // the texture on the screen (x, y, w, h), the last frame (the probe)
+        float view[3] = {0, 0, 1};         // the texture's corner on the screen, a texel's size (px), the last frame
+        std::string note;                  // why nothing was added (the limits)
+        bool autopick = false;             // (S137) opened, another texture clicked: its first area picked (its numbers at hand)
+    };
+    EmisWin emis_;
+    std::vector<std::pair<int, int>> emis_crops(Loaded& L);             // the room's textures (part, crop), each once
+    void emis_open(const DiscFile* f, int part, int crop);              // the window on that texture (-1: the first of the room's)
+    void win_emis();
+    bool emis_top_ = false;   // 22.12.2026 (S183): Emissive was opened after Polygon texture - it stands above it
+    bool emis_set(Loaded& L, const std::vector<TexGlow>& g, const char* step);   // the room look's areas; false: nothing changed
+    // 14.12.2026 (S137, the player: "pick right in the room the lamps that glow, the others not"); 22.12.2026 (S187): the polygons of
+    // the room with their textures (all), those of them picked (the one pick, any page's); emis_picked - the picked ones, looked at anew
+    // when the pick changes and once a second
+    void emis_polys(Loaded& L, std::vector<GlowPolyTex>* all, std::vector<GlowPolyTex>* picked);
+    const std::vector<GlowPolyTex>& emis_picked(Loaded& L);
+    std::vector<GlowPolyTex> emis_pk_;
+    const DiscFile* emis_pk_f_ = nullptr;
+    unsigned emis_pk_gen_ = 0;
+    double emis_pk_t_ = -10.0;
     bool poly_game(Loaded& L, uint32_t rec, int n, PolyUV& p);   // the record as the room's file has it
     PolyUV poly_now(Loaded& L, uint32_t rec, int n);              // with the edit, else the game's
     bool poly_set(Loaded& L, const PolyUV& p, const char* step);  // false: nothing changed
@@ -2995,6 +3877,7 @@ private:
     bool poly_focus();                                             // Show of a piece: the view to all of it; false: none drawn
     bool view_focus_polys();                                       // (S37z) F: the view close to the picked polygons; false: none
     bool poly_disp(const DiscFile* f) const;   // (S37m) the Display page's own view of f and its pick: the window's piece is that pick
+    bool poly_room(const DiscFile* f) const;   // (S185) the same of Light sources and Camera collision
     void poly_pick_sync(Loaded& L);            // (S37m) the window's piece from the view's pick, once the pick changed
     void poly_pick_put();                      // (S37m) the window's piece into the view's pick (+ Around, Only the first)
     void polys_load(Loaded& L);
@@ -3046,10 +3929,12 @@ private:
     bool add_menu_mark_ = false;                       // --add-menu-mark: as a right click on the picked mark
     std::string add_find_req_;
     std::vector<std::string> add_recent_[2];
-    std::string add_why(Loaded& L, int what, bool now = false, std::string* brief = nullptr);
+    // 14.12.2026 (S133): queue - the one added is a dinosaur the creature queue takes (placement.h enemy_rec_queueable): over the
+    // room's 10 actor slots it waits in the queue
+    std::string add_why(Loaded& L, int what, bool now = false, std::string* brief = nullptr, bool queue = false);
     // 02.11.2026 (4.2.15): how many of n new records of what (0 enemies, 1 items) the room takes now; brief - the limit that
-    // stops the rest (ui_limits.cpp)
-    int add_fit(Loaded& L, int what, int n, std::string* brief = nullptr);
+    // stops the rest (ui_limits.cpp). 14.12.2026 (S133): nq of the n are dinosaurs the creature queue takes
+    int add_fit(Loaded& L, int what, int n, std::string* brief = nullptr, int nq = 0);
     // 01.11.2026 (STUDIO_REVIEW_1101 4.1): the room's limits as the build counts them with the edits (ui_limits.cpp) - the strip
     // along the bottom of a room editor's view, add_why
     struct RoomLimits {
@@ -3063,6 +3948,12 @@ private:
         struct Holder { int slot = -1, en = -1; std::string key, title; };
         std::vector<Holder> holders;
         std::set<int> model_slots;                          // 08.11.2026 (item 25): the model slots taken (a new piece takes a free one)
+        // 14.12.2026 (S133): the creature queue over the 10 slots (placement.h kQueueMax) - its records (queue) and their holders
+        // in the order they come in; the new records without a slot of their own: the free slots 0..9 they find, the dinosaurs
+        // the queue takes and the rest (PlacementCtx::q_*); qfixed - the queue's records that are not such new dinosaurs
+        int queue = 0, qfree = 0, qdino = 0, qppl = 0, qfixed = 0;
+        std::vector<Holder> qholders;
+        int fit(int n, int nq, bool* queue_lim = nullptr) const;   // how many of n new enemies (nq dinosaurs of them) the room takes
     };
     void slot_pick(Loaded& L, const RoomLimits::Holder& h);   // the holder picked: in this editor when it shows it, else in its own
     bool scn_show_line(Loaded& L, const std::string& key);    // the Script view: the line of a key picked in its event (false: none)
@@ -3163,12 +4054,13 @@ private:
     void view_table(const FileContent& c);
     json table_;   // таблица для K_EXE_* и K_ROSTER
     void win_errors();
-    // 10.10.2026: mod packages (ui_packs.cpp) - on, off, order, the one the studio works in, new, zip in and out
+    // 10.10.2026: mod packages (ui_packs.cpp) - on, off, order, the one the studio works in, a new one
     PackSet packs_;
     bool show_packs_ = false;
-    std::string packs_msg_, ask_replace_zip_, ask_replace_dir_;
-    char new_pack_name_[128] = {0};
-    void win_packs();
+    std::string packs_msg_;
+    std::string packs_sig_;                     // (S187e) the mods as packs_rescan read them (mods_sig), looked at again once a second
+    Uint32 packs_look_ = 0;
+    void win_mods();                            // 22.12.2026 (S187): Mods - was the Mod menu, Mod packages and My mod
     void packs_rescan();
     void packs_order_changed();
     // 08.11.2026 (review item 24, pack_merge.h): rooms that two or more packages change, merged by records into mods\_merged -
@@ -3176,12 +4068,72 @@ private:
     // while the merged package is there and on); merge_pending_: asked while another job ran
     MergePlan merge_plan_;
     bool job_is_merge_ = false, merge_pending_ = false;
+    std::vector<fs::path> convert_pending_;    // 22.12.2026 (S182): folders whose build was asked while another job ran: once that job ends (the first Save of a new mod with Merged rooms on was never built)
     void start_merge();
     std::string packs_probe_, packs_log_;   // --packs-probe <dir> (with --mods): the window, Merge rooms, the window again
     int packs_probe_n_ = 0;
     void packs_probe();
-    fs::path work_root() const;            // where Convert all and the room editors write: mods or the package
-    std::string work_label() const;        // "mods" / "mods: <package>"
+    fs::path work_root() const;            // where Convert all and the room editors write: mods or the package (S124: or the mode)
+    fs::path work_pack() const;            // (S182) the same with no game mode: the package, else mods
+    std::string work_label() const;        // "mods" / "mods: <package>" / "mode: <title>"
+    // 13.12.2026 (S124, game modes - WORKS\WORK_2026-12-13_MODES\MODES_SPEC.md; the player: "so that through the studio I could
+    // use all of the studio's functions to make a new mode"): the mode the studio works in is its work folder (work_root) - every
+    // editor writes into it, its bakes go into it (bakes_in_mod), the views show the game as it is in the mode (packs.cpp
+    // mods_layers). A file of a room the mode has not got is read from the layers under it (room_file), and that is the room "as
+    // in the game" for its editors (room_under_file): the mode keeps only what it changes. ui_modes.cpp
+    fs::path modes_root();                 // his studio: DevMod\modes beside his mods; a public one: mods (a mode is a package there)
+    bool mode_on() const { return !mode_dir_.empty(); }
+    fs::path mode_dir_;                    // the mode worked in (set_.mode whose mod.json has the block); "" - the game
+    ModeInfo mode_;                        // its block
+    std::vector<fs::path> mode_under_rooms_;   // the rooms folders of the layers under it, the top one first
+    void mode_apply();                     // set_.mode -> mode_dir_, mode_, the layers' view, the build's layers under the mode
+    void mode_set(const fs::path& dir);    // work in this mode ("" - the game): the rooms read again, the mode's rooms built
+    fs::path room_file(const DiscFile& f, const char* name) const;        // the room's file the game reads: the work folder's; in a mode the first under it
+    fs::path room_under_file(const DiscFile& f, const char* name) const;  // in a mode: the room's file in the layers under it ("" none)
+    std::vector<fs::path> room_dirs(const DiscFile& f) const;             // the room's folders: the work folder's, in a mode the ones under it after
+    void room_patch_copy(const DiscFile& f, const fs::path& to) const;    // the room's .json and .txt as the game has them into to (a copy's build)
+    std::string room_patch_key(const DiscFile& f) const;                  // what of the room's files such a build reads
+    bool show_modes_ = false;              // the Game modes window
+    int modes_sel_ = -1;
+    std::vector<std::pair<fs::path, ModeInfo>> modes_list_;
+    ModeInfo modes_edit_;
+    std::string modes_msg_, modes_new_title_;
+    int modes_new_base_ = 1;               // New mode's base: 1 Normal, 0 Easy
+    bool modes_new_open_ = false;
+    // 14.12.2026 (S131, the player: "can a game mode be deleted? such a function is needed"): Game modes' Delete... - asked first
+    // (modes_del_dir_ the mode; _ask_ opens the question at the window's level, _open_ while it is open); modes_delete - the mode's
+    // folder into the Recycle Bin, whole (his: modes\<id>; a public studio's: its package in mods), the studio working in it back to
+    // the game first; a folder that is not a mode of the list, or a job running - nothing deleted. false: why in msg
+    fs::path modes_del_dir_;
+    bool modes_del_ask_ = false, modes_del_open_ = false;
+    bool modes_delete(const fs::path& dir, std::string& msg);
+    void modes_scan();
+    void modes_window();
+    void mode_new_place(const std::string& title, std::string& id, fs::path& dir);   // a new mode's free id and folder
+    bool mode_make(const std::string& title, bool normal, std::string& msg);         // New mode: made, then worked in
+    // 13.12.2026 (S128, MODES_SPEC 0.6 and 2; the game's answer to S124: "a mode with rooms or texts writes disc (usa11 now), else
+    // the game shows it on any version of the disc, and a DAT of USA v1.1 lies on another disc"): a mode with a built file of the
+    // disc (a room's DAT, the program's texts other\SLUS_009.22...) gets the version of the studio's disc in its "disc" - USA v1.1:
+    // usa11 (the one the studio can name); another disc: not written, said in note. After a build in the mode and Game modes' Save
+    std::string mode_disc_file(const fs::path& dir);                              // its first file of the disc ("rooms\ST10D.DAT"), "" none
+    bool mode_disc_set(const fs::path& dir, ModeInfo& m, std::string& note);      // true: usa11 added to m.disc
+    std::string mode_disc_after_build();                                          // the mode worked in after its build: its block, what was done
+    bool modes_save(fs::path dir, ModeInfo& e, std::string& msg);                 // Game modes' Save of the block picked (dir a copy: mode_dir_ changes)
+    int modes_probe_n_ = 0;
+    // (S124, MODES_SPEC 3, 9; S2, S4) the mode's start - start.json: the room, where in it, the bag, the weapons and the flags of
+    // Test in game state that are set - and its NEW GAME in the test's game (DC_TEST_MODE alone). 13.12.2026 (S126, MODES_SPEC 3:
+    // the game goes into the room only with "at"): the place and the door's scene always written (scene 0: a place clicked);
+    // mode_start_from_state - Test in game state's Write into the mode's start: a start with its place keeps it, one without (none
+    // yet: the room open; an old file) enters its room through a door that leads into it; no door - false, why in msg (write
+    // false: msg - what a click would do)
+    bool mode_start_write(const std::string& room, const int* at, int scene, std::string& msg);
+    bool mode_start_get(std::string& room, int* at, bool& has_at, int* scene = nullptr);   // what the start has now (false: none)
+    bool mode_start_from_state(const DiscFile* open, std::string& msg, bool write);
+    void mode_start_clear();
+    std::string mode_start_note();         // "ST106 at (1200, 0, -300), bag 3, weapons 2, flags 1" / "" none
+    void mode_new_game();
+    std::string modes_probe_;              // --modes-probe <log> (with --shot): the game modes' check (ui_modes.cpp)
+    void modes_probe();
     // 07.12.2026 (S108): the folders of mods the textures and the 3D view take pictures from, the first that has one wins - the
     // package worked in, then the game's layers turned over: the other packages that are on (Texture Packs among them), then the
     // own files of mods (ui_packs.cpp). Looked at again only when something changed: tl_at_ = 0 (Mod packages, an HD import, the
@@ -3202,6 +4154,7 @@ private:
     std::vector<CheatStep> cheats_undo_;
     bool cheats_batch_ = false, cheats_undoing_ = false;   // batch: Reset all is one step
     double cheats_poll_at_ = -1, cheats_write_at_ = -100;
+    bool cheats_mode_ = false;                 // 13.12.2026 (S124): the window writes the game mode's mode.cfg (worked in one), not the game's file
     int cheats_writes_ = 0;                    // files written (checks)
     std::string cheats_err_;                   // the last write that failed: why
     std::string cheats_game_arg_;              // --cheats-game <folder> (checks): taken for the game's folder; never the player's game
@@ -3211,6 +4164,7 @@ private:
     fs::path cheats_candidate() const;         // the folder Test in game takes for the game's (mods_root().parent_path())
     void cheats_sync(bool now);                // the game, its file and caps found again; read again when their date changed
     void cheats_set(int i, float v, bool snap);   // what a control does: the value into its range, written by the tick
+    void cheats_row_set(int i, float v, bool snap);   // 14.12.2026 (S131): a row's control, as the game's row - its end's key with it
     void cheats_write_tick(double now, bool held);   // a change written at once; a slider held: at most 4 times a second
     void cheats_flush();                       // a change not written yet: now
     void cheats_reset_all();
@@ -3220,7 +4174,10 @@ private:
     void cheats_probe_tick();
     // 12.11.2026 (S41, the player: "a preset of settings, cheats - for the game"): the Preset row of the Cheats window - the
     // cheats, the game's settings (dc_user.cfg) and its controls saved under a name, loaded back in one step (cheats.h CheatPreset)
+    // (13.12.2026, S126: in Cheats' This mode a preset's cheats and settings go into the mode's mode.cfg - never the controls nor
+    // the settings all modes share; Save there takes the mode's)
     fs::path presets_dir() const;              // %APPDATA%\DinoCrisisME_Studio\presets; --presets-probe: its own
+    fs::path presets_at_;                      // (S126) --modes-probe: its presets' folder (his %APPDATA% never written)
     std::vector<std::string> presets_;         // the names in the folder (read when the list opens, after a change)
     bool presets_read_ = false;
     std::string preset_sel_;                   // the one picked in the list
@@ -3245,6 +4202,7 @@ private:
     void presets_probe();
     // 10.10.2026: Test in game (ui_test.cpp) - the game from the newest quicksave, through a door into the picked room
     std::map<std::string, DoorIn> door_in_;   // room stem -> a door that leads into it (all rooms, built in a thread)
+    std::map<std::string, std::vector<DoorIn>> door_ins_;   // (S143) room stem -> every door that leads into it (once each, the disc's order)
     std::mutex door_in_mu_;
     std::atomic<bool> door_in_ready_{false};
     std::unique_ptr<std::thread> door_in_job_;
@@ -3493,7 +4451,7 @@ private:
     bool do_test_ = false;                 // --test-in-game (checks)
     // 01.11.2026: a test asked - its room taken then (the pick may change while it is built); here: Regina at the point (her
     // feet, game mm) facing at[3] (4096), no door. It waits for its build (test_after_build_), through a door for the map too
-    struct TestReq { const DiscFile* f = nullptr; bool here = false; int at[4] = {0, 0, 0, 0}; };
+    struct TestReq { const DiscFile* f = nullptr; bool here = false; int at[4] = {0, 0, 0, 0}; bool newgame = false; };   // (S124) newgame: the game mode's NEW GAME
     TestReq test_req_;
     void test_ask(const TestReq& r);       // the changes saved (and built), then the game
     void test_run(const TestReq& r);       // the game now
@@ -3506,6 +4464,7 @@ private:
     bool mod_open_ = false;                // the box opens this frame
     bool mod_skip_ = false;                // Save without a mod pressed: not asked again until the studio is closed
     int mod_after_ = MOD_NONE;
+    int mod_later_ = MOD_NONE;                                  // (S182) Test and Replace after a new mod was named: once the running job ends
     TestReq mod_test_;                     // MOD_TEST: the test asked
     std::string mod_image_, mod_msg_;      // MOD_IMAGE: the image to open once saved; what the box says (an error)
     char mod_name_[128] = {0};
@@ -3532,6 +4491,35 @@ private:
     // And the line of a page: 0 Display, 1 Light sources (the new light of Test in game too), 2 Collision
     int game_bake_state(std::string* tip = nullptr);
     void game_reads_line(int page);
+    // 13.12.2026 (S127, GitHub issue 39: Rebuild mod "put no textures into textures\" - the studio's mods folder was
+    // <game>\mods\HD, the game reads packages only right in <game>\mods): does the game of Game and folders read the studio's
+    // mods folder (ui_test.cpp). st: 0 it does; 1 packages it does not read - deeper than its mods folder (Move puts them right
+    // into it); 2 it reads another folder; 3 no game beside the folder. Looked at again every 5 s. game_mods_dir: the folder the
+    // game reads (DC_MODS_DIR of the studio or of its .bat - named - else mods beside it); game_reads_dir: does it read that folder
+    // of the mod (itself, or a package right in it); mods_pick: the folder Choose... takes for the one picked; mods_set: the studio
+    // on another mods folder; mods_read_move: Move (or Work in it) of Game and folders
+    struct ModsRead {
+        int st = 0;
+        bool reads = true;               // the game reads what the studio saves into (the mods folder, or the package worked in)
+        bool inside = false;             // the studio's mods folder lies inside the game's
+        bool self = false;               // st 1: the studio's mods folder is a package itself, deeper than the game's mods folder
+        bool fix = false;                // Move (st 1), or Work in it (st 2, inside): one click in Game and folders
+        fs::path game_mods;              // the folder the game reads (empty: no game known)
+        std::vector<fs::path> deep;      // st 1: the packages it does not read, to go right into game_mods
+        std::string line, tip, say;      // a short line (menus, status), why and what to do (tooltips), the report's line
+    };
+    const ModsRead& mods_read();
+    fs::path game_mods_dir(bool* named = nullptr) const;
+    bool game_reads_dir(const fs::path& w);
+    std::string mods_pick(const std::string& picked, std::string& work);
+    void mods_set(const std::string& dir, const std::string& work);
+    void mods_read_move();
+    ModsRead mods_read_;
+    std::string mods_read_key_;
+    double mods_read_at_ = -10;
+    std::string mr_probe_;               // --mods-read-probe <log> (checks, with --shot)
+    int mr_probe_n_ = 0;
+    void mods_read_probe();
     std::string test_no_qs();              // no quicksave of the game yet: what to do
     bool choose_game();
     void folders_open();                   // the window, in front
@@ -3584,13 +4572,59 @@ private:
     // 21.11.2026: the section Interface (ui_iface.cpp, iface_map.h), stage 1 - the inventory's map screen: its key in sel_folder_
     // (an element - "page:ui:map/<id>"), the tree's root, the page, its title
     static constexpr const char* kPageIfaceMap = "page:ui:map";
+    static constexpr const char* kPageIfaceIcons = "page:ui:icons";   // 16.12.2026 (S150): the items' icons (an icon - ".../<id>")
     std::shared_ptr<struct IfaceView> iface_;
     void tree_iface();
     void view_iface_map();
+    void view_iface_icons();                // (S150) the items' icons
+    void iface_flush();                       // 22.12.2026 (S187): the map's pictures painted in a colour, into the mod once the mouse is up
+    void iface_unpaint(const std::string& set);   // the game's pictures of the set again ("" - of every set painted)
+    std::string iface_page_of(const std::string& id) const;   // (S150) the page of a picture: page:ui:icons/<id> or page:ui:map/<id>
+    bool iface_is_icon(const std::string& id) const;           // (S150) an item icon (its files: textures\ui\icons)
     std::string iface_title();
+    // 15.12.2026 (S140, the audit 15.12 O4): its map pictures in the header's Replace... and Revert (ui_replace.cpp kind 9); their
+    // Export PNG into source\textures\ui\map, as every Export of the studio
+    std::string iface_pic_picked() const;   // the map picture or (S150) the icon picked ("" - none)
+    fs::path iface_pic_file(const fs::path& root, const std::string& id, int* w = nullptr, int* h = nullptr) const;
+    bool iface_game_pixels(const std::string& id, int& w, int& h, std::vector<uint32_t>& px);
+    void iface_reread();                    // the work folder's pictures read again (a Replace or a Revert wrote them)
+    fs::path iface_export_dir() const;      // source\textures\ui\map
+    // 25.12.2026 (S192, the player: "a separate section in the studio, our editor of the faces there"): the section Faces (ui_faces.cpp) -
+    // the faces the mod moves, each with its picture and the contours over it. Its keys in sel_folder_: the page of them all, a face -
+    // "page:faces/<id>:<costume>"
+    static constexpr const char* kPageFaces = "page:faces";
+    std::shared_ptr<struct FacesView> faces_;
+    ExportReq faces_req_;                    // the face's texture (Export selected)
+    void faces_start();                      // the faces of this disc: read on a thread the first time the section is opened
+    void faces_stop();                       // another image, the end
+    bool faces_reading() const;
+    bool faces_page() const;                 // the section's page is shown
+    int faces_cur() const;                   // the face shown, -1 - none
+    Sel faces_sel() const;                   // its texture as the grid picks one: Replace..., a PNG dropped on the window
+    void faces_show(const std::string& id, int costume);
+    std::string faces_title();
+    const ExportReq* faces_req();
+    void faces_poll(bool now);               // the face files of mods read again when they changed
+    void faces_taken(const std::string& id); // a face file dropped on the window went into the mod
+    void faces_mark();                       // a change of contours begins ... faces_done: it is a step of the one history
+    void faces_done(const std::string& what, const std::string& merge = std::string());
+    uint64_t faces_top(bool redo, std::string* what = nullptr) const;   // the number of the step Undo / Redo would take (0 - none)
+    void faces_step(bool undo);
+    void faces_drop_redo();
+    void faces_rows(std::vector<HistRow>& out) const;
+    bool faces_can(EditCan& c) const;
+    int faces_unsaved(std::string* names = nullptr) const;
+    int faces_save(std::string& bad);        // into characters\<model>\face_<id>.json of the work folder: how many
+    void faces_bake();                       // (S196) the button Bake: the same, and the face alive at once
+    const TexPic* faces_mod_pic(int i, int* budget, std::string* path);
+    void tree_faces();
+    void view_faces();
+    void view_faces_all();
+    void view_face(int i);
     // 31.10.2026: All texts (ui_texts.cpp) - every text of the game on one page (rooms, the program), the editor of the picked
     // one, Export CSV / Import CSV, Save to mods (texts.json of the rooms and of the program, then Convert all)
     static constexpr const char* kPageTexts = "page:texts";   // its key in sel_folder_ (the tree node)
+    static constexpr const char* kPageTexLib = "page:textures";   // (S142) All textures
     std::vector<TextRow> tx_rows_;             // rooms by name, then the program
     std::vector<std::string> tx_saved_;        // the text of each row as the work folder holds it
     // 16.11.2026 (S71, the audit's B14: a room's texts had two editors - its own sheet and All texts with the room's filter, and
@@ -3608,6 +4642,8 @@ private:
     std::atomic<bool> tx_ready_{false};
     std::atomic<int> tx_done_{0}, tx_total_{0};
     bool tx_loaded_ = false, tx_changed_only_ = false, tx_codes_ = false;
+    std::vector<uint8_t> tx_kind_;             // (S148) each row's kind (ui_texts.cpp TXK_*): from its game's text and its place
+    int tx_kind_sel_ = -1;                     // (S148) the kind the page shows (-1: all)
     fs::path tx_work_;                         // the folder the texts were read from
     int tx_pick_ = -1;                         // the picked row
     bool tx_scroll_ = false;                   // show the picked row in the table
@@ -3630,6 +4666,12 @@ private:
     void texts_reset();                        // another image: read again
     bool texts_ready();                        // the rows are there (false - still reading)
     void texts_reload();                       // the texts.json of the work folder again
+    // 22.12.2026 (S182): the folder worked in read again under the rows changed here and not saved (they stay; every other row is
+    // the folder's), and texts_fresh - whichever of the two it takes
+    void texts_rebase();
+    void texts_fresh();
+    void texts_broken_line(const std::vector<std::string>& broken);
+    const std::vector<fs::path>* texts_under() const;   // a game mode: the rooms folders of the layers under it (none: nullptr)
     bool texts_dirty() const;
     void view_all_texts();
     bool texts_save(bool build = true);        // 01.11.2026: false - not saved; build - then Convert all
@@ -3674,7 +4716,7 @@ private:
         std::vector<uint32_t> voff;            // the roster's variants: their offsets in the overlay
         std::vector<char> empty;               // the roster: the game's record is empty (shown with More columns)
         fs::path work;                         // the folder `saved` was read from
-        std::string err, msg;                  // err: its json does not read (Save leaves the file as it is)
+        std::string err, msg;                  // err: its json does not read (Save puts the file aside as .bak)
         double hist_t = -1;
         std::string hist_next;                 // the name of the next step (Reset to game)
     };
@@ -3709,6 +4751,14 @@ private:
     void tables_history(bool force);           // a settled change of a table - a step (force: settled or not)
     void tables_step(bool undo);
     void tables_show(const std::string& key, int row);
+    // 22.12.2026 (S187, the audit 4.8): an item's card at the right of tables - Items: its picture, its icon, its texts, the rooms
+    // with it - each the way there; item_show - the way back from All textures and Item icons
+    int tab_item_ = -1;
+    void item_card(int id, int icon, int name_text, int about_text);
+    void item_show(int id);
+    std::map<int, std::pair<const DiscFile*, int>> item_pics_;   // an item's picture: its file, its place in it
+    std::string item_pics_of_;                                   // the image they were read from
+    unsigned iface_icon_tex(int n, int* w, int* h);              // the icon n of the inventory's lists (the mod's while Mods shows them)
     int tables_unsaved(std::string* names = nullptr) const;
     bool tables_dirty() const { return tables_unsaved() > 0; }
     bool tab_unsaved(const std::string& key) const;
@@ -3723,8 +4773,7 @@ private:
     bool choose_base();
     bool choose_mods();
     void start_export(const DiscFile* only);
-    void start_export_item(char kind, int i);   // 'c' — персонаж (все модели), 'a' — модель каталога, 'm' — меш каталога
-    void start_convert();
+    void start_convert(const fs::path& dir = fs::path());   // dir: that folder (none - the package worked in)
     // 31.10.2026: an HD texture pack into the work folder (hd_import.h), then Convert all - the game shows it at once. The
     // button over the texture grid, a folder dropped on the window, --hd-import <pack> (checks). 07.12.2026 (S108): into the
     // package Texture Packs (packs.h tex_packs_ready); hd_tp_was_ - how it was before (back so when nothing is written),
@@ -3736,17 +4785,10 @@ private:
     std::string hd_pack_;                      // the last pack (Replace the kept ones)
     std::deque<std::string> do_hd_import_;     // --hd-import, packs dropped: once the catalog is there, one per job (S108)
     void start_hd_import(const std::string& pack, bool replace);
-    // 31.10.2026: the mod check (modcheck.h) after Convert all and the HD import, and before a package goes into a zip: the
-    // report under theirs; the zip goes without the game's own files and junk (a box in the packages window)
+    void hd_pack_items();   // 15.12.2026 (S140): A folder... and An archive... of an HD pack (the grid's button and the Mod menu)
+    // 31.10.2026: the mod check (modcheck.h) after Convert all and the HD import: the report under theirs
     CheckReport chk_;
-    bool job_is_check_ = false;
-    std::string zip_dir_, zip_out_;            // the package and the zip it goes into after the check
-    bool zip_check_open_ = false;              // the check is done: the packages window opens its box
-    bool zip_drop_game_ = true, zip_drop_junk_ = true;
-    std::string zip_req_dir_, zip_req_out_;    // --zip-check <package> <zip> (checking runs)
-    void start_zip_check(const std::string& dir, const std::string& zip);
     void run_mod_check(const fs::path& root, const fs::path& src);   // in the job's thread
-    void zip_check_popup();                                          // in the packages window
     fs::path source_root() const { return u8path(set_.base) / "source"; }
     fs::path mods_root() const { return set_.mods.empty() ? u8path(set_.base) / "mods" : u8path(set_.mods); }
 };
@@ -3760,7 +4802,8 @@ std::string pick_game_dialog(SDL_Window* w, const std::string& start);          
 std::string pick_replace_dialog(SDL_Window* w, int kind, const std::string& start);   // 08.11.2026 (S23): Replace... (RepTarget kind)
 bool tour_dialog(std::string& out);   // 16.11.2026 (S75): in a tour (DCME_TOUR, checks) the script's answer instead of a file dialog
 void open_in_explorer(const fs::path& p);
-bool to_recycle_bin(const fs::path& p);   // 08.11.2026 (S23): false - still there
+bool to_recycle_bin(const fs::path& p, bool nuke_warning = false);   // 08.11.2026 (S23): false - still there; (S131) a folder too,
+                                                                    // nuke_warning: Windows asks before deleting for good what cannot go there
 // 08.11.2026 (S23): a WAV as the game reads it (PCM 8/16/24 bit, float 32, 1-8 channels; ui_mods_media.cpp)
 bool mods_wav_read(const fs::path& p, std::vector<int16_t>& pcm, int& ch, int& rate, std::string& err);
 

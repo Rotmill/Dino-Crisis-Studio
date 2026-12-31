@@ -575,38 +575,63 @@ void App::coll_load(Loaded& L) {
     E.steps_orig.clear();
     for (const TriggerRec& t : r.triggers) E.steps_orig.insert(E.steps_orig.end(), t.raw, t.raw + kZone);
     E.steps = E.steps_orig;
-    // collision.json, footsteps.json (the old name triggers.json) of the work folder: as the build makes them
-    const fs::path md = room_mods_dir(*L.c.file);
-    json j;
-    std::string err;
-    if (r.coll.ok && read_json(md / "collision.json", j)) {
-        Collision c = r.coll;
-        if (collision_from_json(j, c, err)) E.coll = build_collision(c);   // not readable: the game's (Convert all says why)
-    }
-    if (r.trig_off && (read_json(md / "footsteps.json", j) || read_json(md / "triggers.json", j))) {
-        try {
-            const json& tr = j.count("zones") ? j.at("zones") : j.at("triggers");
-            Bytes b;
-            for (size_t i = 0; i < tr.size(); i++) {
-                const Bytes z = footstep_rec_from_json(tr[i], i < r.triggers.size() ? r.triggers[i].raw : nullptr);
-                b.insert(b.end(), z.begin(), z.end());
+    // collision.json, footsteps.json (the old name triggers.json) of the work folder: as the build makes them. 13.12.2026 (S124): a
+    // game mode - the game's files under it first, the room "as in the game" there
+    // 22.12.2026 (S182): own - the work folder's: a file of it that does not read says so (RoomEdit::bad)
+    auto lay = [&](const fs::path& md, Bytes& coll, Bytes& steps, bool own = false) {
+        json j;
+        std::string err;
+        std::error_code ec;
+        if (md.empty()) return;
+        if (r.coll.ok && fs::is_regular_file(md / "collision.json", ec)) {
+            Collision c = r.coll;
+            if (read_json(md / "collision.json", j) && collision_from_json(j, c, err)) coll = build_collision(c);   // not readable: the game's (Convert all says why)
+            else if (own) part_bad(E, 5, "collision.json", err);
+        }
+        const bool old_name = !fs::is_regular_file(md / "footsteps.json", ec);
+        const fs::path sf = md / (old_name ? "triggers.json" : "footsteps.json");
+        if (r.trig_off && fs::is_regular_file(sf, ec) && !read_json(sf, j)) {
+            if (own) part_bad(E, 6, old_name ? "triggers.json" : "footsteps.json", std::string());
+        } else if (r.trig_off && fs::is_regular_file(sf, ec)) {
+            try {
+                const json& tr = j.count("zones") ? j.at("zones") : j.at("triggers");
+                Bytes b;
+                for (size_t i = 0; i < tr.size(); i++) {
+                    const Bytes z = footstep_rec_from_json(tr[i], i < r.triggers.size() ? r.triggers[i].raw : nullptr);
+                    b.insert(b.end(), z.begin(), z.end());
+                }
+                steps = std::move(b);
+            } catch (...) {
+                if (own) part_bad(E, 6, old_name ? "triggers.json" : "footsteps.json", std::string());
             }
-            E.steps = std::move(b);
-        } catch (...) {}
+        }
+    };
+    E.bad[5].clear();
+    E.bad[6].clear();
+    if (mode_on()) {
+        const fs::path uc = room_under_file(*L.c.file, "collision.json");
+        const fs::path us = room_under_file(*L.c.file, "footsteps.json");
+        const fs::path ut = room_under_file(*L.c.file, "triggers.json");
+        Bytes dummy;
+        if (!uc.empty()) lay(uc.parent_path(), E.coll_orig, dummy);
+        dummy.clear();
+        if (!us.empty() || !ut.empty()) lay((!us.empty() ? us : ut).parent_path(), dummy, E.steps_orig);
+        E.coll = E.coll_orig;
+        E.steps = E.steps_orig;
     }
+    lay(room_mods_dir(*L.c.file), E.coll, E.steps, true);
 }
 
 bool App::coll_save(Loaded& L, const fs::path& dir, bool steps) {
     RoomEdit& E = L.ed;
-    std::error_code ec;
     if (!steps) {
-        if (E.coll == E.coll_orig) { fs::remove(dir / "collision.json", ec); return true; }   // as in the game: the file leaves mods
+        if (E.coll == E.coll_orig) return remove_gone(dir / "collision.json");   // as in the game: the file leaves mods
         Collision c;
         if (!coll_of(E.coll, c)) return false;
-        return write_text(dir / "collision.json", room_collision_json(L.c.file->stem, c).dump(1));
+        return write_text(dir / "collision.json", room_collision_json(L.c.file->stem, c).dump(1), WF_DISK);
     }
-    fs::remove(dir / "triggers.json", ec);   // the old name (footsteps.json comes first for the build anyway)
-    if (E.steps == E.steps_orig) { fs::remove(dir / "footsteps.json", ec); return true; }
+    // triggers.json - the old name (footsteps.json comes first for the build anyway); (S182, the review) it goes once the new one is there
+    if (E.steps == E.steps_orig) return remove_gone(dir / "footsteps.json") && remove_gone(dir / "triggers.json");
     json arr = json::array();
     for (int i = 0; i < nzones(E.steps); i++) {
         const uint8_t* p = zone(E.steps, i);
@@ -620,7 +645,10 @@ bool App::coll_save(Loaded& L, const fs::path& dir, bool steps) {
     }
     const json j = {{"format", "dc-footsteps-1"}, {"room", L.c.file->stem},
                     {"about", "Floor zones for the sound of steps: zone (x,z corners), floor level, material."}, {"zones", arr}};
-    return write_text(dir / "footsteps.json", j.dump(1));
+    if (!write_text(dir / "footsteps.json", j.dump(1), WF_DISK)) return false;
+    std::error_code ec;
+    fs::remove(dir / "triggers.json", ec);
+    return true;
 }
 
 // ---------------------------------------------------------------- the view
@@ -1073,6 +1101,39 @@ void App::coll_add_items(Loaded& L, int kind, const float at[3], bool flat) {
     if (kind != 8 && L.c.room.trig_off) item(2, "Footstep zone");
 }
 
+// 22.12.2026 (S187, room_add_row): Collision's Add [Floor][Wall], Footsteps' Add [Zone]: at the floor the view looks at, picked; what the
+// room takes no more is off, with why
+void App::coll_add_row(Loaded& L, bool zones) {
+    ensure_edit(L);
+    if (zones ? !L.c.room.trig_off : !L.c.room.coll.ok) return;
+    RoomAdd a;
+    a.mid = true;
+    room_add_mid(L, a);
+    a.mid = false;   // the point is known
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextUnformatted("Add");
+    auto one = [&](int ck, const char* label) {
+        const std::string why = coll_add_why(L, ck, level_of(a.at[1]));
+        ImGui::SameLine();
+        ImGui::BeginDisabled(!why.empty());
+        const bool hit = ImGui::Button(label);
+        ImGui::EndDisabled();
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+            ImGui::SetTooltip("%s", why.empty() ? "At the floor the view looks at (right click in the view: there)" : why.c_str());
+        if (!hit) return;
+        RoomAdd q = a;
+        q.k = ck == 2 ? K_TRIGS : K_COLL;
+        q.what = ck == 2 ? 9 : 8;
+        q.id = ck;
+        room_add_ask(L, q);
+    };
+    if (zones) one(2, "Zone###addrow9");
+    else {
+        one(0, "Floor###addrow80");
+        one(1, "Wall###addrow81");
+    }
+}
+
 // 08.11.2026 (S22d): Paste here of what the page's own items do not paste - a copy of another page's kind goes to its page
 // (room_add_), pasted at the point as that page's Paste here does it (lines: as the Script's Ctrl+V)
 void App::room_paste_item(Loaded& L, const float at[3], bool on_floor) {
@@ -1496,6 +1557,7 @@ void App::coll_panel(Loaded& L) {
                     "При перетаскивании: Esc или правый щелчок - отмена.\n"
                     "Правый щелчок в виде: добавить туда пол или стену.\nDelete: удалить выбранное. Esc: снять выбор. F: показать.\n"
                     "Шаг перетаскивания: в углу вида."));
+    room_add_row(L, zones ? 9 : 8);   // (S187)
     if (!zones) game_reads_line(2);   // 16.11.2026 (S72): Bake collision's row is gone; how this page reaches the game
     if (!zones) croom_row(L);       // 12.11.2026 (S44): Walls from your room...
     ImGui::Separator();
@@ -2045,7 +2107,9 @@ fs::path App::croom_model(Loaded& L, bool now) {
     if (now || cr_seen_f_ != L.c.file || t - cr_seen_t_ > 1.0) {   // the folder looked at once a second
         cr_seen_f_ = L.c.file;
         cr_seen_t_ = t;
-        cr_seen_ = mv_model_in(room_mods_dir(*L.c.file), L.c.file->stem);
+        cr_seen_.clear();   // 13.12.2026 (S124): the model the game shows - in a game mode a layer's under it, if the mode has none
+        for (const fs::path& d : room_dirs(*L.c.file))
+            if (cr_seen_.empty()) cr_seen_ = mv_model_in(d, L.c.file->stem);
     }
     return cr_seen_;
 }

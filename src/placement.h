@@ -41,6 +41,9 @@ struct PlacementCtx {
     uint32_t core_item_off = 0;             // its place in that room's script
     // 01.11.2026 (review UX7): when given - (index in the array, actor slot) of each new enemy record (who holds the slots)
     std::vector<std::pair<int, int>>* new_slots = nullptr;
+    // 14.12.2026 (S133): the new enemy records without a slot of their own (room_placement_structure, the enemies): the free
+    // actor slots 0..9 they find, how many of them the creature queue takes (actor_queueable) and how many need a slot
+    int q_free = 0, q_dino = 0, q_ppl = 0;
     void ensure(Disc& d);
 };
 struct ScriptAtom;
@@ -51,6 +54,16 @@ struct ScriptAtom;
 // флага или перехода) - их не прячут ветки сюжета; копия врага с флагом 0 (появлялся бы всегда) получает свой флаг.
 bool room_placement_structure(const json& j, const char* what, std::vector<ScriptAtom>& atoms, PlacementCtx& ctx,
                               std::vector<std::string>& notes, std::string& err);
+// 14.12.2026 (S133, the player: "yes, do the queue"): the game's creature queue over a room's 10 actor slots (its dc_cheats.c
+// aq_*, the dev's game since 14.12; Dino Crisis ME 1.08 and older write such a slot past the table, into Regina): an ACTOR
+// record (0x20) with slot 10 and up waits in it. At the entry it comes in at a free slot (not live, one the room's script neither
+// places nor addresses, from 9 down), the rest one at a time as others die; in the order of their records, 64 a visit. It does
+// not follow Regina and the script reaches none of them. room_placement_structure puts the new dinosaurs there when the new
+// records do not all fit the free slots
+constexpr int kQueueMax = 64;
+bool actor_queueable(const Bytes& b);     // a 0x20 the queue takes: a dinosaur (kind 2 and up), not a scene's (ai 0x80), a model and motions
+bool enemy_rec_queueable(const json& e);  // the same of an enemies.json record as its copy is built (a copy of 59 / 5B: op 20, ai 0)
+int enemy_clip_queueable(const json& c);  // of the clipboard's enemy or group of enemies: how many of them the queue takes
 // 06.10.2026: an item of the common box (CORE, group 80180000) with id < 11 and no turn of its own - the game would lay it on
 // its side; the build gives it a turn 0, 0, 0
 bool item_core_upright(const json& e);
@@ -92,6 +105,9 @@ std::string item_name(int id);
 // 02.11.2026 (4.2 rest, F16): the item the game holds as bit `bit` of flag bank 11 - the program's item table (a = 1, the bit in b;
 // the table's first named record with it, as the Give item / Take item blocks pick them); -1 - none
 int key_item_of_bit(int bit);
+// 15.12.2026 (S148, All texts' kinds): the main pool's texts the program's item table names - role[i] 1: an item's name, 2: its
+// short text or its description (a name wins); 0 or past the end - not the items'
+void item_text_roles(std::vector<uint8_t>& role);
 // 01.11.2026: the group of an item in Add here of the 3D view, by its number (the same on every disc; the names are not):
 // the program's table (CLI itemtable) - 1-10 weapons, 11-15 their parts, 16-26 ammo, 27-35 healing and its mixers, from 43
 // keys and cards, discs, other key items; -1 - no item there

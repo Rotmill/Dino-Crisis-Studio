@@ -20,7 +20,10 @@ std::vector<MeshGroup> scan_lit_groups(const Bytes& blk, uint32_t base);
 void collect_lit_tris(const Bytes& blk, const MeshGroup& g, std::vector<MTri>& out);
 
 // текстура вещи каталога: хеш картинки (вырезка страница+палитра+окно UV) и где её взять (файл, часть: модель / 10000 + меш)
-struct LibTex { std::string hash; const DiscFile* f = nullptr; int part = -1; };
+// name - its window's name there (TexCrop::file_name). away (25.12.2026, S192) - another look of a model, in another of its files (the second
+// scientist of ST303, the raptor of ST502, a door in other colours), whose name is another picture's elsewhere: in the model's first file or on
+// the model in another place. A PNG of that name in the model's folder would be of either: this one's lies in textures\<FILE>
+struct LibTex { std::string hash; const DiscFile* f = nullptr; int part = -1; std::string name; bool away = false; };
 
 struct LibPlace {
     const DiscFile* f = nullptr;
@@ -163,6 +166,10 @@ public:
     std::map<const DiscFile*, std::vector<int>> scene_motions;
     // текстура (хеш) → чья она в дереве: «a<модель>», «m<меш>», «r<ИМЯ комнаты>» — первое место по порядку дерева
     std::map<std::string, std::string> tex_owner;
+    const std::vector<LibTex>* tex_of(const std::string& owner) const;   // the textures of an owner of tex_owner; nullptr - none such
+    // (S192) the other look of a model (LibTex: its file is not the model's first one) a PNG of that name in the model's folder of mods is of
+    // (cat - characters, weapons, items, doors); nullptr - of a window of the model's first file
+    const LibTex* later_look(const std::string& cat, const std::string& folder, const std::string& name) const;
     std::atomic<bool> ready{false};
     const LibActor* actor(const std::string& id) const;
     const LibMesh* mesh(const std::string& id) const;

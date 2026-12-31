@@ -472,9 +472,11 @@ bool cheatpacks_build(Disc& d, const Library* lib, const fs::path& game, CheatPa
     }
     rep.dir = cheatpacks_dir(game);
     std::string why;
-    if (!cheatpacks_disc_ok(d, why)) {   // as the game: its cheats are USA v1.1 only (dc_cheats.c)
+    // the packs are built from Dino Crisis USA v1.1 only (the studio's check of the disc's program); 14.12.2026 (S131): the game's
+    // cheats themselves work on every disc since 12.12 - the line says what is refused
+    if (!cheatpacks_disc_ok(d, why)) {
         rep.refused = true;
-        rep.lines.push_back("cheat packs: " + why + " - the cheats are for Dino Crisis USA v1.1 only, nothing written");
+        rep.lines.push_back("cheat packs: " + why + " - the cheat packs are built from Dino Crisis USA v1.1 only, nothing written");
         return false;
     }
     Library own;

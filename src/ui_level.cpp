@@ -1218,7 +1218,7 @@ void App::map_layout_save(bool places) {
         if (!j.contains("blocks") || !j["blocks"].is_object()) j["blocks"] = json::object();
         j["blocks"][map_lv_.name] = bl;
     }
-    write_text(p, j.dump(1));
+    write_text(p, j.dump(1));   // (an arrow held: many a second, no flush of the disk)
 }
 
 void App::map_layout_load() {
@@ -1282,9 +1282,9 @@ void App::map_level_bar(float bar_x1) {
     if (ImGui::SmallButton("Turn right")) map_level_turn(-1);
     ImGui::EndDisabled();
     if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ImGui::SetTooltip("%s", any ? "The rooms picked a quarter turn right, about their middle (E)" : none);
-    fit(ImGui::CalcTextSize("Put back").x + st.FramePadding.x * 2);
+    fit(ImGui::CalcTextSize("Revert").x + st.FramePadding.x * 2);
     ImGui::BeginDisabled(!back);
-    if (ImGui::SmallButton("Put back")) map_level_back();
+    if (ImGui::SmallButton("Revert###lvback")) map_level_back();
     ImGui::EndDisabled();
     if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
         ImGui::SetTooltip("%s", back ? "The rooms picked back where the build put them (Ctrl+Z: undo)" : any ? "The rooms picked are where the build put them" : none);
@@ -1582,7 +1582,7 @@ void App::view_room_map_3d(float x0, float y0, float w, float h) {
                 d[right_x ? 2 : 0] += au * us * st;
                 map_level_nudge(d[0], d[1], d[2]);
             }
-            if (ImGui::IsKeyPressed(ImGuiKey_Escape, false) && !map_lv_sel_.empty()) {
+            if (!popup_was_ && ImGui::IsKeyPressed(ImGuiKey_Escape, false) && !map_lv_sel_.empty()) {
                 map_lv_sel_.clear();
                 map_level_lines();
             }
@@ -1630,7 +1630,7 @@ void App::view_room_map_3d(float x0, float y0, float w, float h) {
             map_lv_press_ = -2;
             if (map_lv_hov_ >= 0 && map_lv_hov_ < nr && map_lv_.rooms[map_lv_hov_].f) {
                 const DiscFile* f = map_lv_.rooms[map_lv_hov_].f;
-                room_open(f);   // as a click on it in Library - the Room tab, its page
+                room_open(f);   // the Room tab, its page (15.12.2026, S141: Library shows a room in place; the map keeps this)
                 open_req_ = f;
                 return;
             }
@@ -1678,9 +1678,8 @@ void App::view_room_map_3d(float x0, float y0, float w, float h) {
         }
         put.push_back(ImVec4(tp.x - 3, tp.y - 1, tp.x + ts.x + 3, tp.y + ts.y + 1));
         const bool hot = i == map_lv_hov_, picked = std::find(map_lv_sel_.begin(), map_lv_sel_.end(), i) != map_lv_sel_.end();
-        const bool prob = room_problem(room_st(r.stem));   // 13.11.2026 (S56): marked Problem in Display - its name on red
         dl->AddRectFilled(ImVec2(tp.x - 3, tp.y - 1), ImVec2(tp.x + ts.x + 3, tp.y + ts.y + 1),
-                          hot ? IM_COL32(44, 48, 58, 235) : picked ? IM_COL32(92, 74, 22, 235) : prob ? IM_COL32(150, 46, 46, 235) : IM_COL32(10, 11, 14, 170), 2);
+                          hot ? IM_COL32(44, 48, 58, 235) : picked ? IM_COL32(92, 74, 22, 235) : IM_COL32(10, 11, 14, 170), 2);
         dl->AddText(font, fs, tp,
                     hot || picked ? IM_COL32(255, 230, 140, 255)
                     : r.how == 2  ? IM_COL32(255, 180, 110, 255)

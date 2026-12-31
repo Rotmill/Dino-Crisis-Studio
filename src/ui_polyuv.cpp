@@ -21,6 +21,7 @@
 
 #include "ui.h"
 #include "ui_names.h"   // (S37m) floor_hit: the probe's look up
+#include "ui_pick.h"
 
 namespace dc {
 
@@ -681,11 +682,14 @@ void App::polys_load(Loaded& L) {
     E.polys.clear();
     if (!L.c.is_room || !L.c.file) return;
     json j;
-    if (!poly_json_read(room_mods_dir(*L.c.file) / "polygon_uv.json", j)) return;
+    E.bad[9].clear();
+    const fs::path pf = room_file(*L.c.file, "polygon_uv.json");   // 13.12.2026 (S124): a game mode - the game's under it
+    std::error_code fec;
+    if (!fs::is_regular_file(pf, fec)) return;
     std::vector<PolyUV> v;
     std::string err;
-    if (!polys_from_json(j, v, err)) {
-        E.msg = "polygon_uv.json: " + err;
+    if (!poly_json_read(pf, j) || !polys_from_json(j, v, err)) {
+        part_bad(E, 9, "polygon_uv.json", err);
         return;
     }
     int other = 0;
@@ -700,17 +704,13 @@ void App::polys_load(Loaded& L) {
         if (g != q && std::none_of(E.polys.begin(), E.polys.end(), [&](const PolyUV& e) { return e.rec == q.rec; })) E.polys.push_back(q);
     }
     std::sort(E.polys.begin(), E.polys.end(), [](const PolyUV& a, const PolyUV& b) { return a.rec < b.rec; });
-    if (other) E.msg = strfmt("polygon_uv.json: %d polygons are not of this room's mesh - left out", other);
+    if (other) E.bad[9] = strfmt("polygon_uv.json: %d polygon%s not of this room's mesh - left out. Save keeps that file as polygon_uv.json.bak", other, other == 1 ? " is" : "s are");
 }
 
 bool App::polys_save(Loaded& L, const fs::path& dir) {
     RoomEdit& E = L.ed;
-    std::error_code ec;
-    if (E.polys.empty()) {   // all as in the game: the file leaves mods
-        fs::remove(dir / "polygon_uv.json", ec);
-        return true;
-    }
-    return write_text(dir / "polygon_uv.json", polys_json(L.c.file->stem, E.polys).dump(1));
+    if (E.polys.empty()) return remove_gone(dir / "polygon_uv.json");   // all as in the game: the file leaves mods
+    return write_text(dir / "polygon_uv.json", polys_json(L.c.file->stem, E.polys).dump(1), WF_DISK);
 }
 
 // ---------------------------------------------------------------- the view
@@ -791,21 +791,38 @@ bool App::poly_disp(const DiscFile* f) const {
     return f && sel_.k == K_DISPLAY && sel_.f == f && pick_f_ == f && disp_pick_gen_ == pick_gen_ && !pick_tris_.empty();
 }
 
+// 22.12.2026 (S185, one pick of the room's polygons for every page): Light sources' and Camera collision's pick is the window's piece too
+bool App::poly_room(const DiscFile* f) const {
+    return f && (sel_.k == K_LIGHTS || sel_.k == K_CCOLL) && sel_.f == f && pick_f_ == f && g_rpick_f == f && !pick_tris_.empty();
+}
+
 void App::poly_pick_sync(Loaded& L) {
-    if (!(sel_.k == K_DISPLAY && sel_.f == poly_.f)) {   // another page: the piece stays as it was taken
+    const bool room = (sel_.k == K_LIGHTS || sel_.k == K_CCOLL) && sel_.f == poly_.f;
+    if (!room && !(sel_.k == K_DISPLAY && sel_.f == poly_.f)) {   // another page: the piece stays as it was taken
         poly_.sync_on = false;
         poly_.none = false;
         return;
     }
-    if (poly_.sync_on && poly_.sync_sel == disp_sel_) return;
-    if (!poly_disp(poly_.f)) return;   // the view made again: once it has its pick
+    if (room && (!poly_room(poly_.f) || (!g_rpick.empty() && ppick_.f != poly_.f))) return;
+    static const std::set<PolyKey> none;
+    const std::set<PolyKey>& want = !room ? disp_sel_ : ppick_.f == poly_.f ? ppick_.keys : none;
+    if (poly_.sync_on && poly_.sync_sel == want) return;
+    if (!room && !poly_disp(poly_.f)) return;   // the view made again: once it has its pick
     poly_.sync_on = true;
-    poly_.sync_sel = disp_sel_;
+    poly_.sync_sel = want;
+    if (poly_.own) {   // opened on an item's model: the pick as it is now is not it
+        poly_.own = false;
+        return;
+    }
+    std::vector<PolyKey> keys;
+    room_tri_keys(L, keys);
     std::vector<PolyWin::More> got;
     std::set<uint32_t> seen;
-    for (size_t i = 0; i < pick_tris_.size() && i < disp_keys_.size(); i++) {
+    for (size_t i = 0; i < pick_tris_.size() && i < keys.size(); i++) {
         const PickTri& q = pick_tris_[i];
-        if (q.part > 1 || !q.rec || q.group == 0xFFFF || q.kind != 0 || !disp_keys_[i].tq || !disp_sel_.count(disp_keys_[i]) || seen.count(q.rec))
+        // 21.12.2026 (S180): not a double Hide doubles hides - one polygon, one UV (the player: "one polygon picked, two UVs")
+        if (q.part > 1 || !q.rec || q.group == 0xFFFF || q.kind != 0 || !keys[i].tq || !want.count(keys[i]) || seen.count(q.rec) ||
+            (!room && disp_doubles_.count(keys[i])))
             continue;
         PolyUV p;
         if (!poly_game(L, q.rec, q.part ? 4 : 3, p)) continue;
@@ -838,9 +855,33 @@ void App::poly_pick_sync(Loaded& L) {
 }
 
 void App::poly_pick_put() {
-    if (!poly_.open || poly_.none || !poly_disp(poly_.f)) return;
+    const bool room = poly_room(poly_.f);   // (S185)
+    if (!poly_.open || poly_.none || (!room && !poly_disp(poly_.f))) return;
     std::set<uint32_t> recs{poly_.rec};
     for (const PolyWin::More& m : poly_.more) recs.insert(m.rec);
+    if (room) {
+        Loaded* L = load(poly_.f);
+        if (!L) return;
+        float e[3];
+        v3d_.eye_mm(e);
+        std::vector<RoomPickTri> s;
+        for (const PickTri& q : pick_tris_) {
+            if (q.kind != 0 || !q.rec || !recs.count(q.rec)) continue;
+            float v[9];
+            for (int r = 0; r < 3; r++) {
+                v[r] = q.a[r];
+                v[3 + r] = q.a[r] + q.e1[r];
+                v[6 + r] = q.a[r] + q.e2[r];
+            }
+            s.push_back(rpick_of(v, e, q.group, q.kind));
+        }
+        rpick_none();
+        rpick_toggle(s, true);
+        room_pick_sync(*L);
+        poly_.sync_sel = ppick_.keys;
+        poly_.sync_on = true;
+        return;
+    }
     disp_sel_.clear();
     disp_twins_.clear();
     for (size_t i = 0; i < pick_tris_.size() && i < disp_keys_.size(); i++)
@@ -852,18 +893,30 @@ void App::poly_pick_put() {
 void App::poly_open() {
     const MeshHit h = tex_hit_;
     const DiscFile* df = h.ok ? h.f : sel_.f;
-    if (poly_disp(df)) {   // (S37m) Display: the window on the view's pick (nothing picked: the polygon of the right button picked)
+    const bool room = poly_room(df) && (!h.ok || h.kind == 0);   // (S185) an item's model there: the window on it alone, as before
+    if (room || poly_disp(df)) {   // (S37m) Display: the window on the view's pick (nothing picked: the polygon of the right button picked)
         Loaded* LD = load(df);
         if (!LD || !LD->c.is_room) return;
         ensure_edit(*LD);
-        if (disp_sel_.empty() && h.ok && h.tri >= 0 && h.tri < (int)disp_keys_.size() && disp_keys_[(size_t)h.tri].tq) {
+        if (room) {
+            room_pick_sync(*LD);
+            if (h.ok && h.fntri > 0) {   // (S187, the review) the right button on a polygon not picked: that one alone, as before S185
+                float e[3];
+                v3d_.eye_mm(e);
+                std::vector<RoomPickTri> s;
+                for (int q = 0; q < h.fntri && q < 2; q++) s.push_back(rpick_of(h.ftri + q * 9, e, h.group, (uint8_t)h.kind));
+                if (!rpick_has(s[0])) {
+                    rpick_none();
+                    rpick_toggle(s, true);
+                }
+            }
+            room_pick_sync(*LD);
+        } else if (disp_sel_.empty() && h.ok && h.tri >= 0 && h.tri < (int)disp_keys_.size() && disp_keys_[(size_t)h.tri].tq) {
             disp_sel_.insert(disp_keys_[(size_t)h.tri]);
             disp_twins_.clear();
         }
         const PolyWin was = poly_;
         poly_ = PolyWin();
-        poly_.max = was.max;
-        memcpy(poly_.rest, was.rest, sizeof poly_.rest);
         poly_.strip = was.strip;
         poly_.open = poly_.front = true;
         poly_.f = df;
@@ -885,12 +938,11 @@ void App::poly_open() {
         say_no(L->ed, "Not a polygon of this room's mesh");
         return;
     }
-    const PolyWin was = poly_;   // (S37k) the window's Maximize and its strip stay as they were
+    const PolyWin was = poly_;   // (S37k) its strip stays as it was
     poly_ = PolyWin();
-    poly_.max = was.max;
-    memcpy(poly_.rest, was.rest, sizeof poly_.rest);
     poly_.strip = was.strip;
     poly_.open = poly_.front = true;
+    poly_.own = true;   // (S185)
     poly_.f = h.f;
     poly_.rec = h.rec;
     poly_.n = n;
@@ -936,63 +988,27 @@ void App::win_poly() {
                 copies++;
                 if (!first) first = &q;
             }
-    // 10.11.2026 (S37k, the player: "this very window - so that it can be made bigger. And opened over the whole window. Every way.
-    // And the textures in it scaled with it, so that I see better and fit the texture more exactly"): its edges drag; Maximize (or a
-    // double click on its title) - over the studio's window, again - back where it was; the strip of textures and the texture with
-    // the corners take the window's size, the splitter between them
-    const ImGuiViewport* vp = ImGui::GetMainViewport();
-    if (poly_.max) {
-        ImGui::SetNextWindowPos(vp->WorkPos, ImGuiCond_Always);
-        ImGui::SetNextWindowSize(vp->WorkSize, ImGuiCond_Always);
-    } else {
-        if (poly_.rest_now) {
-            ImGui::SetNextWindowPos(ImVec2(poly_.rest[0], poly_.rest[1]), ImGuiCond_Always);
-            ImGui::SetNextWindowSize(ImVec2(poly_.rest[2], poly_.rest[3]), ImGuiCond_Always);
-            poly_.rest_now = false;
-        } else {
-            ImGui::SetNextWindowPos(ImVec2(vp->WorkPos.x + 80, vp->WorkPos.y + 110), ImGuiCond_FirstUseEver);
-            ImGui::SetNextWindowSize(ImVec2(580, 660), ImGuiCond_FirstUseEver);
-        }
-        ImGui::SetNextWindowSizeConstraints(ImVec2(420, 420), ImVec2(std::max(420.0f, vp->WorkSize.x), std::max(420.0f, vp->WorkSize.y)));
+    // 15.12.2026 (S140, the player: "these texture editors should come up on the right, built in, as all the other settings of the
+    // editors, not as windows of their own; Pop out takes one out if I want, as the others"): a section at the top of the room page's
+    // panel (ui_view.cpp view_3d, tool_begin), Close and Pop out at its header's right; out - a window of its own, as big as one likes,
+    // on any screen (S37k's Maximize and edges are that window's now). Its strip of textures and its texture take the section's height
+    // (its bottom edge drags; in its own window the rest of it), the splitter between them
+    const bool opened = poly_.front;   // just opened: the section open, the strip of textures scrolled to its texture
+    poly_.front = false;
+    if (poly_.flip) {   // (the --poly-probe) Pop out, again - Back
+        poly_.flip = false;
+        pop_toggle(kPopCat + kCatPoly, !pop_[kPopCat + kCatPoly].on);
     }
-    const bool opened = poly_.front;   // just opened: the strip of textures scrolls to its texture
-    if (poly_.front) {
-        ImGui::SetNextWindowFocus();
-        poly_.front = false;
-    }
-    const ImGuiWindowFlags wf = ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse |
-                                (poly_.max ? ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoResize : 0);
-    if (!ImGui::Begin("Polygon texture###polyuv", &poly_.open, wf)) {
-        ImGui::End();
+    bool closed = false;
+    ToolBox box;
+    if (!tool_begin(kCatPoly, "Polygon texture###cpoly", "polytex", opened, closed, box)) {
+        if (closed) poly_.open = false;
         return;
     }
-    auto max_flip = [&]() {
-        if (!poly_.max) {
-            const ImVec2 wp = ImGui::GetWindowPos(), ws = ImGui::GetWindowSize();
-            poly_.rest[0] = wp.x;
-            poly_.rest[1] = wp.y;
-            poly_.rest[2] = ws.x;
-            poly_.rest[3] = ws.y;
-            poly_.max = true;
-        } else {
-            poly_.max = false;
-            poly_.rest_now = poly_.rest[2] > 0;
-        }
-    };
-    if (poly_.flip) {   // (the --poly-probe) as the button
-        poly_.flip = false;
-        max_flip();
-    }
-    {   // a double click on its title
-        const ImVec2 wp = ImGui::GetWindowPos(), ws = ImGui::GetWindowSize(), mp = ImGui::GetIO().MousePos;
-        if (ImGui::IsWindowHovered() && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left) && mp.x >= wp.x && mp.x < wp.x + ws.x && mp.y >= wp.y &&
-            mp.y < wp.y + ImGui::GetFrameHeight())
-            max_flip();
-    }
-    if (poly_.none) {   // (S37m) Display, nothing picked: the window waits for a pick
+    if (poly_.none) {   // (S37m) Display, nothing picked: the section waits for a pick
         ImGui::Text("%s: nothing picked", poly_.f->stem.c_str());
         ImGui::TextDisabled("%s", "Pick polygons in the view: they come here as one");
-        ImGui::End();
+        tool_end(kCatPoly, "polytex", box);
         return;
     }
     const bool disp = poly_disp(poly_.f);   // (S37m) the piece is the view's pick
@@ -1022,11 +1038,7 @@ void App::win_poly() {
         v3d_.focus(c[0], c[1], c[2], std::max(1500.0f, 4.0f * std::max(l1, l2)));
     }
     if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", np > 1 ? "The view to them (they are outlined yellow there)" : "The view to it (it is outlined yellow there)");
-    ImGui::SameLine();
-    if (ImGui::SmallButton(poly_.max ? "Restore" : "Maximize")) max_flip();
-    if (ImGui::IsItemHovered())
-        ImGui::SetTooltip("%s", poly_.max ? "Back to its place and size (or a double click on its title)"
-                                          : "Over the whole window (or a double click on its title); its edges drag too");
+    // (S140) Maximize / Restore: its section's Pop out (a window of its own), no more a button of this row
     // (S37k, the player: "several polygons... as one UV, a piece as I picked it"): + Around takes in the polygons around the piece
     // that look like its first one; the right button on a polygon in the view: Add to (Remove from) Polygon texture
     if (ImGui::SmallButton("+ Around")) {
@@ -1167,6 +1179,10 @@ void App::win_poly() {
         ImGui::SetCursorScreenPos(a);
         ImGui::InvisibleButton("##polycanvas", sz);
         const bool hov = ImGui::IsItemHovered(), act = ImGui::IsItemActive();
+        if (hov) {   // (S140) in a panel: the wheel is the texture's here, the panel does not scroll with it
+            ImGui::SetItemKeyOwner(ImGuiKey_MouseWheelY);
+            ImGui::SetItemKeyOwner(ImGuiKey_MouseWheelX);
+        }
         poly_.canvas[0] = a.x;
         poly_.canvas[1] = a.y;
         poly_.canvas[2] = sz.x;
@@ -1412,7 +1428,7 @@ void App::win_poly() {
         ImGui::SameLine();
     }
     ImGui::BeginDisabled(!changed);
-    if (ImGui::Button("As in the game")) poly_set_all(*L, game_g, np > 1 ? "Polygons' texture as in the game" : "Polygon texture as in the game");
+    if (ImGui::Button("Revert###polygame")) poly_set_all(*L, game_g, np > 1 ? "Polygons' texture as in the game" : "Polygon texture as in the game");
     ImGui::EndDisabled();
     if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
         ImGui::SetTooltip("%s", np > 1 ? "These polygons' texture as the disc has it" : "This polygon's texture as the disc has it");
@@ -1424,13 +1440,14 @@ void App::win_poly() {
         for (const PolyUV& p : now_g) on += p.raw == 1 ? 1 : 0;
         bool glow = on == np;
         ImGui::SameLine();
-        if (ImGui::Checkbox(on > 0 && on < np ? strfmt("Glows (%d of %d)###polyglow", on, np).c_str() : "Glows###polyglow", &glow)) {
+        if (ImGui::Checkbox(on > 0 && on < np ? strfmt("Unshaded (%d of %d)###polyglow", on, np).c_str() : "Unshaded###polyglow", &glow)) {   // (S187) was Glows
             std::vector<PolyUV> g = now_g;
             for (PolyUV& p : g) p.raw = glow ? 1 : 0;
-            poly_set_all(*L, g, glow ? (np > 1 ? "Polygons glow" : "A polygon glows") : (np > 1 ? "Polygons do not glow" : "A polygon does not glow"));
+            poly_set_all(*L, g, glow ? (np > 1 ? "Polygons unshaded" : "A polygon unshaded") : (np > 1 ? "Polygons shaded" : "A polygon shaded"));
         }
         if (ImGui::IsItemHovered())
-            ImGui::SetTooltip("%s", "Its texture as it is: bright, not shaded, not lit by the room's lamps (a lamp, a screen, a sign).\n"
+            ImGui::SetTooltip("%s", "Its texture as it is: bright, not shaded, not lit by the room's lamps (a lamp, a screen, a sign);\n"
+                                    "it lights nothing around it - an Emissive area does.\n"
                                     "The game draws it so too (the polygon's raw-texture bit), Room Lighting on or off.");
     }
     // 12.11.2026 (S47, the player: "the textures go black here, but they are not alpha textures - textures with no mask, just such a
@@ -1456,7 +1473,7 @@ void App::win_poly() {
         if (ImGui::IsItemHovered())
             ImGui::SetTooltip("%s", "Black in its texture is a colour, not a mask: the texels the PS1 leaves see-through (0000) are drawn black.\n"
                                     "Saved in polygon_uv.json; the room's file is not changed by it.\n"
-                                    "The game reads it (the dev build from 13.11.2026): at its start and when it takes the mod's files live.\n"
+                                    "The game reads it at its start and when it takes the mod's files live.\n"
                                     "A piece copied from another room (a record of its own) does not get it in the game.");
     }
     int mine = 0;
@@ -1471,7 +1488,7 @@ void App::win_poly() {
         ImGui::TreePop();
     }
     ImGui::TextDisabled("%s", "Save writes it into the mod; the game shows it after the build");
-    ImGui::End();
+    tool_end(kCatPoly, "polytex", box);
 }
 
 // ---------------------------------------------------------------- --poly-probe (checks)
@@ -2396,27 +2413,24 @@ void App::poly_probe() {
     }
     if (n == 94) snap_path = path_u8(dir / "4_end.png");
     static float pre[2] = {0, 0};
-    if (n == 96) {   // (S37k) Maximize as its button does: over the studio's window, the texture as big as it fits; then back
+    if (n == 96) {   // (S37k) Maximize - (S140) its section's Pop out: a window of its own, the texture as big as it fits there; then Back
         pre[0] = poly_.canvas[2];
         pre[1] = poly_.canvas[3];
         poly_.flip = true;
     }
-    if (n == 100) {   // 12.11.2026 (S46): "as big as it fits" checked as such (was: more than half the studio's - the Scale row takes a row now)
-        const ImGuiViewport* vp = ImGui::GetMainViewport();
-        const ImGuiWindow* w = ImGui::FindWindowByName("Polygon texture###polyuv");
-        const bool over = w && w->Size.x >= vp->WorkSize.x - 1.0f && w->Size.y >= vp->WorkSize.y - 1.0f;
+    if (n == 100) {   // 12.11.2026 (S46): "as big as it fits" checked as such
+        const PopWin& pw = pop_[kPopCat + kCatPoly];
         const bool fills = fabsf(poly_.canvas[2] - poly_.fit[0]) < 1.5f || fabsf(poly_.canvas[3] - poly_.fit[1]) < 1.5f;
-        check(over && fills && poly_.canvas[2] > pre[0] * 1.2f && poly_.canvas[3] > pre[1] * 1.2f,
-              strfmt("Maximize: the window %.0fx%.0f over the studio's %.0fx%.0f; the texture %.0fx%.0f px, as big as fits its room %.0fx%.0f (before "
-                     "Maximize %.0fx%.0f)",
-                     w ? w->Size.x : 0.0f, w ? w->Size.y : 0.0f, vp->WorkSize.x, vp->WorkSize.y, poly_.canvas[2], poly_.canvas[3], poly_.fit[0],
-                     poly_.fit[1], pre[0], pre[1]));
+        check(pw.on && fills && poly_.canvas[2] > pre[0] && poly_.canvas[3] > pre[1],
+              strfmt("Pop out: the section in a window of its own %.0fx%.0f; the texture %.0fx%.0f px, as big as fits its room %.0fx%.0f "
+                     "(in the panel %.0fx%.0f)",
+                     pw.size[0], pw.size[1], poly_.canvas[2], poly_.canvas[3], poly_.fit[0], poly_.fit[1], pre[0], pre[1]));
         snap_path = path_u8(dir / "5_max.png");
     }
-    if (n == 104) poly_.flip = true;   // Restore
+    if (n == 104) poly_.flip = true;   // Back
     if (n == 108)
-        check(!poly_.max && fabsf(poly_.canvas[2] - pre[0]) < 1.5f && fabsf(poly_.canvas[3] - pre[1]) < 1.5f,
-              strfmt("Restore: the texture %.0fx%.0f px again (before Maximize %.0fx%.0f)", poly_.canvas[2], poly_.canvas[3], pre[0], pre[1]));
+        check(!pop_[kPopCat + kCatPoly].on && fabsf(poly_.canvas[2] - pre[0]) < 1.5f && fabsf(poly_.canvas[3] - pre[1]) < 1.5f,
+              strfmt("Back: the texture %.0fx%.0f px again (in the panel before %.0fx%.0f)", poly_.canvas[2], poly_.canvas[3], pre[0], pre[1]));
     // 10.11.2026 (S37k): several polygons as one piece - + Around (DCME_POLY_RINGS times, 2; a ring of the ones like it each),
     // Fit on the texture of the steps above: every polygon on it, the corners at one point of the room on one texel, all on the
     // texture; the view to the piece; moved as one; Undo
@@ -2649,8 +2663,9 @@ void App::poly_probe() {
         const PolyUV p = poly_now(*L, poly_.rec, poly_.n);
         check(p == st[4] && u46 >= 1, strfmt("Undo (%d step(s) of the scale): the corners before the scaling %s", (int)u46, uvs(p).c_str()));
         // the zoom near the texture's middle (45 %): the texel under the mouse then
-        z46[0] = poly_.canvas[0] + poly_.canvas[2] * 0.45f;
-        z46[1] = poly_.canvas[1] + poly_.canvas[3] * 0.45f;
+        // (S140) a whole pixel: ImGui floors the mouse (AddMousePosEvent), and in the panel the texture's place need not be whole
+        z46[0] = std::floor(poly_.canvas[0] + poly_.canvas[2] * 0.45f);
+        z46[1] = std::floor(poly_.canvas[1] + poly_.canvas[3] * 0.45f);
         z46[2] = (z46[0] - poly_.view[0]) / poly_.view[2];
         z46[3] = (z46[1] - poly_.view[1]) / poly_.view[2];
         z46[4] = poly_.canvas[2];

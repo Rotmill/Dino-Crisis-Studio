@@ -5,7 +5,7 @@
 // - a screen from PNG (screens\index.txt, by the key of the game's pixels: the raster draws the PNG over the blit);
 // - a sample from WAV (by its ADPCM bytes; mono at its own rate), a song from WAV (44100 Hz stereo), an XA channel from WAV
 //   (stereo at the channel's rate), the sound of a movie from its MP4 (the frames here stay the game's).
-// The same "Mods" toggle in the corner and M as the 3D views; when the game takes it from mods, one short line names the file
+// The same "Mods" toggle in the corner and M as the 3D views (S187: on a texture and the Interface pages too - mods_switch); when the game takes it from mods, one short line names the file
 // (the tooltip: its path and how; a click opens its folder). Only the view: the files stay as they are.
 #include <imgui.h>
 #include <imgui_internal.h>
@@ -452,6 +452,18 @@ void App::mods_media_probe_write() {
     if (r == mv_media_probe_text_) return;
     mv_media_probe_text_ = r;
     write_text(u8path(shot_path + ".media.txt"), r);
+}
+
+// 22.12.2026 (S187, the audit: "As the game | With the mod ... three independent switches -> one"): the Mods tick on a page with no 3D view
+void App::mods_switch(const char* tip) {
+    ImGuiIO& io = ImGui::GetIO();
+    if (ImGui::IsWindowHovered(ImGuiHoveredFlags_ChildWindows) && !io.WantTextInput && !io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_M, false)) {
+        view_mods_ = !view_mods_;
+        view_mod_key_.clear();
+    }
+    if (checkbox("Mods###viewmods", &view_mods_)) view_mod_key_.clear();
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("%s", ((tip ? std::string(tip) + "\n" : std::string()) + "On - as the game shows it with your mods; off - the game's own (every page and view). M - on / off").c_str());
 }
 
 }  // namespace dc

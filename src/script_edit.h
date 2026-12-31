@@ -10,6 +10,8 @@
 #pragma once
 #include "core.h"
 
+#include <set>
+
 namespace dc {
 
 struct ScriptSym {           // поле, которое после сборки переписывается по новому месту цели
@@ -79,6 +81,11 @@ int script_text_format(const std::string& text);
 std::vector<int> script_dir_atoms(const ScriptImage& orig, const std::vector<ScriptAtom>& atoms);
 // a fresh number for a new atom (max nid + 1)
 int script_next_nid(const std::vector<ScriptAtom>& atoms);
+// 26.12.2026 (S200): the pieces the player adds stay for the whole visit - the game's law since 14.11 (its DC_ROOM_STUDIO_KEEP): in a
+// slot only new CREATEs fill (none of the disc's, and no new DESTROY of it) every DESTROY of the script does nothing. The slots;
+// and the commands made empty as the game makes them (for reading what the room shows, never for a build), how many
+std::set<int> script_kept_slots(const std::vector<ScriptAtom>& atoms);
+int script_keep_pieces(std::vector<ScriptAtom>& atoms);
 
 // строка текста: новые коды (без управляющих в начале — они прежние; с 0xA000 в конце) → атом строки
 bool script_set_text(ScriptAtom& a, const std::vector<uint16_t>& codes, std::string& err);
@@ -90,6 +97,9 @@ std::string script_text_quote(const std::vector<ScriptAtom>& atoms, const Script
 // 21.11.2026 (S84, the player in ST30B: "the cutscene where Regina stands at the levers is not there"): the answers of the
 // question a text asks - its code 08xx (xx: 0 yes / no, 1-3: 3-5 answers; dev main.cpp dc_choice_rects: xx + 2); 0 - it asks none
 int script_text_answers(const std::vector<ScriptAtom>& atoms, const ScriptSym& sy);
+// 25.12.2026 (S193): their words as the game shows them - the last line of the question, two spaces and more between ("1F", "B1",
+// "Cancel"); a question of two with no words of its own - "Yes", "No" (the game writes them). Empty - no question
+std::vector<std::string> script_text_words(const std::vector<ScriptAtom>& atoms, const ScriptSym& sy);
 // 10.12.2026 (S120, the player: the ST60B cutscene in the studio is not the game's): the ticks a message that closes by itself
 // (bank 2 bit 12 set when its TEXT ran) stays open, from the TEXT's tick to the tick a task waiting for it (0x12) goes on - the
 // game's message update func_8001E448 reads the text once a tick after the task runner: TEXT sets its first delay to 1

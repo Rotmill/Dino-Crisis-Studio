@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <set>
@@ -253,6 +254,8 @@ std::string App::screen_title() {
                (map_lv_busy_.load() ? strfmt(", level %d/%d", map_lv_n_.load(), map_lv_total_.load()) : std::string());   // 09.11.2026 (S33)
     }
     if (sel_folder_.rfind("page:ui:", 0) == 0) return iface_title();   // 21.11.2026: the section Interface (ui_iface.cpp)
+    if (sel_folder_ == kPageTexLib) return texlib_title();             // 15.12.2026 (S142): All textures (ui_textures.cpp)
+    if (faces_page()) return faces_title();                            // 25.12.2026 (S192): the section Faces (ui_faces.cpp)
     const ExportReq* fr = sel_folder_.empty() ? nullptr : picked_req();
     return fr ? fr->label : std::string();
 }
@@ -260,9 +263,7 @@ std::string App::screen_title() {
 void App::screen_header() {
     const ImGuiStyle& st = ImGui::GetStyle();
     std::string names;
-    int n = unsaved_rooms(&names);
-    if (texts_dirty()) { names += (names.empty() ? "" : ", ") + std::string(T("All texts", "Все тексты")); n++; }
-    n += tables_unsaved(&names);   // 02.11.2026 (4.2.18): the program's tables
+    const int n = unsaved_all(&names);
     auto bw = [&](const char* s) { return ImGui::CalcTextSize(s, nullptr, true).x + st.FramePadding.x * 2; };
     const std::string sl = n ? strfmt(T("Save (%d)###hsave", "Сохранить (%d)###hsave"), n) : std::string(T("Save###hsave", "Сохранить###hsave"));
     float w = bw(sl.c_str()) + bw(T("Undo###undo", "Отменить###undo")) + bw(T("Redo###redo", "Повторить###redo")) + st.ItemSpacing.x * 2;
@@ -349,6 +350,7 @@ void App::screen_header() {
         if (go && can_game) rv_.fn();
     }
     if (!shot_path.empty() && std::getenv("DCME_PROBE_TO_SAVED")) to_saved_probe();   // checks (ui_history.cpp)
+    if (!shot_path.empty() && std::getenv("DCME_PROBE_LIGHTS_OUT")) lights_out_probe();   // (S204) checks (ui_history.cpp)
     if (!shot_path.empty() && std::getenv("DCME_PROBE_TEXTS_LIVE")) texts_live_probe();   // checks (ui_texts.cpp)
 }
 
@@ -357,7 +359,10 @@ void App::viewport_body() {
     // it stayed on and took the next view of that room)
     if (door_pick_.on && sel_.f != door_pick_.to) door_pick_ = DoorPick();
     if (!sel_.f && sel_folder_ == kPageTexts) { view_all_texts(); return; }   // 31.10.2026: All texts (ui_texts.cpp)
+    if (!sel_.f && sel_folder_ == kPageTexLib) { view_texlib(); return; }     // 15.12.2026 (S142): All textures (ui_textures.cpp)
+    if (faces_page()) { view_faces(); return; }                               // 25.12.2026 (S192): the section Faces (ui_faces.cpp)
     if (!sel_.f && sel_folder_ == kPageMap) { view_room_map(); return; }      // 01.11.2026 (4.2.11): the room map (ui_doors.cpp)
+    if (!sel_.f && sel_folder_.rfind(kPageIfaceIcons, 0) == 0) { view_iface_icons(); return; }   // 16.12.2026 (S150): the items' icons
     if (!sel_.f && sel_folder_.rfind("page:ui:", 0) == 0) { view_iface_map(); return; }   // 21.11.2026: the section Interface (ui_iface.cpp)
     if (!sel_.f) {
         // 06.10.2026: a folder of the tree picked - what it holds and its Export
@@ -465,6 +470,10 @@ void App::pop_toggle(int k, bool on) {
     const float cs = (float)std::max(0, k - kPopPanel);
     auto put_panel = [&](const ImVec2& a, const ImVec2& s) {
         if (k == kPopTl) put(a, s, 0.04f, 0.56f, 0.96f, 0.94f);   // 08.11.2026 (S22f): the Timeline - wide and low, as at the bottom
+        else if (k == kPopCat + kCatPoly || k == kPopCat + kCatEmis) {   // 15.12.2026 (S140): a texture editor - big, left of the panel
+            const float e = k == kPopCat + kCatEmis ? 0.03f : 0.0f;
+            put(a, s, 0.28f + e, 0.06f + e, 0.78f + e, 0.92f + e);
+        }
         else put(a, s, 0.40f + 0.025f * cs, 0.07f + 0.03f * cs, 0.82f + 0.025f * cs, 0.79f + 0.03f * cs);
     };
     std::string how;
@@ -559,7 +568,7 @@ void App::pop_end() {
 }
 
 float App::pop_btn_w(int k) const {
-    return ImGui::CalcTextSize(pop_[k].on ? "Back" : "Pop out").x + ImGui::GetStyle().FramePadding.x * 2;
+    return ImGui::CalcTextSize(pop_[k].on ? "Dock" : "Pop out").x + ImGui::GetStyle().FramePadding.x * 2;
 }
 
 void App::pop_button(int k, float x, float y) {
@@ -570,7 +579,7 @@ void App::pop_button(int k, float x, float y) {
     ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.22f, 0.23f, 0.25f, 1));
     ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.30f, 0.31f, 0.34f, 1));
     ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.36f, 0.37f, 0.40f, 1));
-    const bool hit = ImGui::Button(strfmt("%s###pop%d", out ? "Back" : "Pop out", k).c_str(), ImVec2(bw, fh));
+    const bool hit = ImGui::Button(strfmt("%s###pop%d", out ? "Dock" : "Pop out", k).c_str(), ImVec2(bw, fh));
     ImGui::PopStyleColor(3);
     if (ImGui::IsItemHovered())
         ImGui::SetTooltip("%s", out ? "Back into the studio's window (closing this window does it too)"
@@ -589,7 +598,7 @@ void App::pop_note(float w, float h, bool scene) {
     ImGui::GetWindowDrawList()->AddRectFilled(c0, ImVec2(c0.x + w, c0.y + h), IM_COL32(8, 9, 11, 255));
     const ImGuiStyle& st = ImGui::GetStyle();
     const float fh = ImGui::GetFrameHeight(), sp = st.ItemSpacing.x;
-    const float sw = ImGui::CalcTextSize("Show").x + st.FramePadding.x * 2, bw = ImGui::CalcTextSize("Back").x + st.FramePadding.x * 2;
+    const float sw = ImGui::CalcTextSize("Show").x + st.FramePadding.x * 2, bw = ImGui::CalcTextSize("Dock").x + st.FramePadding.x * 2;
     float y = c0.y + std::floor(h * 0.42f);
     for (int k = 0; k < 2; k++) {
         if (!pop_[k].on || (k == kPopScene && !scene)) continue;
@@ -606,7 +615,7 @@ void App::pop_note(float w, float h, bool scene) {
             }
         if (ImGui::IsItemHovered()) ImGui::SetTooltip("Brings its window up");
         ImGui::SameLine();
-        if (ImGui::Button(strfmt("Back###popback%d", k).c_str(), ImVec2(bw, fh))) pop_toggle(k, false);
+        if (ImGui::Button(strfmt("Dock###popback%d", k).c_str(), ImVec2(bw, fh))) pop_toggle(k, false);
         if (ImGui::IsItemHovered()) ImGui::SetTooltip("Back into the studio's window");
         y += fh + 8;
     }
@@ -662,12 +671,12 @@ float table_h(int n) {
 }
 
 void App::pop_top(int k) {
-    const float bw = ImGui::CalcTextSize("Back").x + ImGui::GetStyle().FramePadding.x * 2;
+    const float bw = ImGui::CalcTextSize("Dock").x + ImGui::GetStyle().FramePadding.x * 2;
     ImGui::AlignTextToFramePadding();
     ImGui::TextDisabled("%s", pop_[k].title.c_str());
     ImGui::SameLine();
     ImGui::SetCursorPosX(std::max(ImGui::GetCursorPosX(), ImGui::GetCursorPosX() + ImGui::GetContentRegionAvail().x - bw));
-    if (ImGui::Button(strfmt("Back###popback%d", k).c_str(), ImVec2(bw, 0))) pop_toggle(k, false);
+    if (ImGui::Button(strfmt("Dock###popback%d", k).c_str(), ImVec2(bw, 0))) pop_toggle(k, false);
     if (ImGui::IsItemHovered()) ImGui::SetTooltip("Back into the studio's panel (closing this window does it too)");
     ImGui::Separator();
 }
@@ -714,7 +723,7 @@ bool App::cat_begin(int c, const std::string& label, int flags) {
     }
     // out: a line where its header was - Show (its window up) and Back; the section in its own window
     const float fh = ImGui::GetFrameHeight(), w = ImGui::GetContentRegionAvail().x;
-    const float sw = ImGui::CalcTextSize("Show").x + st.FramePadding.x * 2, bw = ImGui::CalcTextSize("Back").x + st.FramePadding.x * 2;
+    const float sw = ImGui::CalcTextSize("Show").x + st.FramePadding.x * 2, bw = ImGui::CalcTextSize("Dock").x + st.FramePadding.x * 2;
     const ImVec2 r0 = ImGui::GetCursorScreenPos();
     ImGui::GetWindowDrawList()->AddRectFilled(r0, ImVec2(r0.x + w, r0.y + fh), ImGui::GetColorU32(ImGuiCol_FrameBg), st.FrameRounding);
     ImGui::SetCursorScreenPos(ImVec2(r0.x + st.FramePadding.x, r0.y));
@@ -726,7 +735,7 @@ bool App::cat_begin(int c, const std::string& label, int flags) {
     if (ImGui::Button(strfmt("Show###popshow%d", k).c_str(), ImVec2(sw, fh))) pop_raise(p.win);
     if (ImGui::IsItemHovered()) ImGui::SetTooltip("Brings its window up");
     ImGui::SameLine();
-    if (ImGui::Button(strfmt("Back###popback%d", k).c_str(), ImVec2(bw, fh))) {
+    if (ImGui::Button(strfmt("Dock###popback%d", k).c_str(), ImVec2(bw, fh))) {
         pop_toggle(k, false);
         return false;
     }
@@ -755,9 +764,58 @@ void App::cat_end(int c) {
     pop_end();
 }
 
+// 15.12.2026 (S140, the player: "these texture editors should come up on the right, built in, as all the other settings of the
+// editors, not as windows of their own; Pop out takes one out if I want, as the others"): Polygon texture and Emissive - sections
+// at the top of a room page's panel (view_3d), cat_begin's header with Close left of its Pop out; the body in a box of a list's
+// height - its bottom edge drags (list_grip), in its own window the rest of the window (list_h)
+bool App::tool_begin(int c, const char* label, const char* key, bool front, bool& closed, ToolBox& box) {
+    closed = false;
+    const bool out = pop_[kPopCat + c].on;
+    if (front && !out) {   // just opened: open, the panel at its top
+        ImGui::SetNextItemOpen(true, ImGuiCond_Always);
+        ImGui::SetScrollY(0.0f);
+    }
+    if (front && out) pop_raise(pop_[kPopCat + c].win);   // just opened, out: its window up
+    const bool open = cat_begin(c, label, ImGuiTreeNodeFlags_DefaultOpen);
+    if (!out) {   // Close: left of the header's Pop out (cat_begin's last item), plain text as it
+        const ImGuiStyle& st = ImGui::GetStyle();
+        const ImVec2 b0 = ImGui::GetItemRectMin(), b1 = ImGui::GetItemRectMax();
+        const float cw = ImGui::CalcTextSize("Close").x + st.FramePadding.x;
+        ImGui::SetCursorScreenPos(ImVec2(b0.x - cw - 4, b0.y));
+        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(st.FramePadding.x * 0.5f, std::max(0.0f, (b1.y - b0.y - ImGui::GetTextLineHeight()) * 0.5f)));
+        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0, 0, 0, 0));
+        closed = ImGui::Button(strfmt("Close###%sx", key).c_str(), ImVec2(cw, b1.y - b0.y));
+        ImGui::PopStyleColor();
+        ImGui::PopStyleVar();
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", "Closes it (the right button's menu in the view opens it again)");
+    }
+    if (closed || !open) {
+        if (open) cat_end(c);
+        return false;
+    }
+    const float want = std::max(480.0f, std::floor(ImGui::GetWindowHeight() * 0.9f));   // most of the panel: the editor at work
+    box.h = list_h(key, want, 4000.0f);
+    const ImVec2 l0 = ImGui::GetCursorScreenPos();
+    box.x = l0.x;
+    box.y = l0.y;
+    box.w = ImGui::GetContentRegionAvail().x;
+    ImGui::BeginChild(strfmt("###%sbody", key).c_str(), ImVec2(box.w, box.h), ImGuiChildFlags_None,
+                      ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
+    // the mouse over it: the view's keys are not here, as over the editor's window before (its Delete takes its area, never the
+    // view's pick or light)
+    if (ImGui::IsWindowHovered(ImGuiHoveredFlags_ChildWindows)) panel_hov_ = false;
+    return true;
+}
+
+void App::tool_end(int c, const char* key, const ToolBox& box) {
+    ImGui::EndChild();
+    list_grip(key, box.x, box.y + box.h, box.w, box.h);
+    cat_end(c);
+}
+
 void App::panel_pop_button() {
     const bool out = pop_[kPopPanel].on;
-    if (ImGui::Button(out ? "Back###poppanel" : "Pop out###poppanel", ImVec2(70, 0))) pop_toggle(kPopPanel, !out);
+    if (ImGui::Button(out ? "Dock###poppanel" : "Pop out###poppanel", ImVec2(70, 0))) pop_toggle(kPopPanel, !out);
     if (ImGui::IsItemHovered())
         ImGui::SetTooltip("%s", out ? "The panel back into the studio's window (closing this window does it too)"
                                     : "The whole panel in a window of its own: as big as you like, on any screen.\n"
@@ -1006,7 +1064,7 @@ void App::tl_dock_body(Loaded& L, bool own) {
     const ImVec2 c0 = ImGui::GetCursorScreenPos();
     const float x1 = c0.x + ImGui::GetContentRegionAvail().x, fh = ImGui::GetFrameHeight();
     // at the right of its first row (where that row ended last frame): the event's name, Pop out / Back
-    const char* word = own ? "Back" : "Pop out";
+    const char* word = own ? "Dock" : "Pop out";
     const float bw = ImGui::CalcTextSize(word).x + st.FramePadding.x * 2;
     const float bx = std::max(stl_row_x1_ + st.ItemSpacing.x, x1 - bw);
     const float tx0 = stl_row_x1_ + st.ItemSpacing.x * 3, tx1 = bx - st.ItemSpacing.x * 2;
@@ -1021,7 +1079,7 @@ void App::tl_dock_body(Loaded& L, bool own) {
         dl->PopClipRect();
     }
     ImGui::SetCursorScreenPos(ImVec2(bx, c0.y));
-    if (ImGui::Button(own ? "Back###tlpop" : "Pop out###tlpop", ImVec2(bw, 0))) pop_toggle(kPopTl, !own);
+    if (ImGui::Button(own ? "Dock###tlpop" : "Pop out###tlpop", ImVec2(bw, 0))) pop_toggle(kPopTl, !own);
     if (ImGui::IsItemHovered())
         ImGui::SetTooltip("%s", own ? "The Timeline back at the bottom of the studio (closing this window does it too)"
                                     : "The Timeline in a window of its own: as big as you like, on any screen.\nClosing that window brings it back");
@@ -1029,7 +1087,7 @@ void App::tl_dock_body(Loaded& L, bool own) {
     stl_row_x1_ = c0.x;
     // 11.11.2026 (S37v, the player: "this timeline of the script in Display - bring it to the look and functions of the Script
     // mode"): Display's Script asked for it - its timeline (ui_script_vm.cpp)
-    if (stl_dock_disp_) scr_timeline(L, L.ed.disp);
+    if (stl_dock_disp_ || sel_.k == K_SCRIPT) scr_timeline(L, L.ed.disp);   // 13.12.2026 (S125): the Script page's Timeline is this one
     else scn_timeline(L);   // (a Wait dragged there rebuilt the model: nothing after it uses the model this frame)
 }
 
@@ -1041,10 +1099,10 @@ void App::tl_dock_frame_end() {
         pop_begin(kPopTl);
         if (L) tl_dock_body(*L, true);
         else {
-            ImGui::TextDisabled("%s", "The Timeline shows here while a room's Script page has it on, or Edit Mesh's Script pages through");
+            ImGui::TextDisabled("%s", "The Timeline shows here while a room's Script page has it on");
             ImGui::SameLine();
             ImGui::SetCursorPosX(std::max(ImGui::GetCursorPosX(), ImGui::GetCursorPosX() + ImGui::GetContentRegionAvail().x - pop_btn_w(kPopTl)));
-            if (ImGui::Button("Back###tlpop")) pop_toggle(kPopTl, false);
+            if (ImGui::Button("Dock###tlpop")) pop_toggle(kPopTl, false);
             if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", "The Timeline back at the bottom of the studio (closing this window does it too)");
         }
         pop_end();
@@ -1568,7 +1626,11 @@ void App::view_3d(const FileContent& c) {
     // 08.11.2026 (S21, audit D8): Doors and Zones - a list with an inspector on the right (ui_doors.cpp); not while a door's
     // arrival is picked in this room
     const bool dzp = (sel_.k == K_DOORS || sel_.k == K_ZONES) && c.is_room && !(door_pick_.on && door_pick_.to == c.file);
-    const bool panel = place || texp || camp || collp || dispp || dzp || ccp || lightp;
+    const bool own_panel = place || texp || camp || collp || dispp || dzp || ccp || lightp;
+    // 15.12.2026 (S140): Polygon texture and Emissive open on this room - their sections at the top of the panel (tool_begin); a
+    // page with no panel of its own gets one for them
+    const bool tool_secs = c.is_room && ((poly_.open && poly_.f == sel_.f) || (emis_.open && emis_.f == sel_.f));
+    const bool panel = own_panel || tool_secs;
     // 08.11.2026 (S18, audit D10: one width of the right panel): one width for every panel (it was 330 to 620 px by the kind of
     // panel, and the view and its buttons jumped between the sheets). 07.11.2026 (player: "let me scale this whole menu"): the width
     // its left edge was dragged to - now one for all (Display's, dragged before, taken once); Display's whole panel in a window of
@@ -1604,6 +1666,18 @@ void App::view_3d(const FileContent& c) {
     if (Loaded* L = load(sel_.f)) {
         view_mod_tex(*L);   // 31.10.2026: pictures of mods over the game's textures
         mods_tick(*L);      // 01.11.2026 (item 20): models of mods in place of the game's
+        // 13.12.2026 (S125): the Script page's Timeline pages through (the two views); off the page - it ends. (S125b) Edit Mesh of
+        // the room goes on with it: Page through there, at the same tick
+        if (sel_.k == K_SCRIPT && L->c.is_room) scn_page_run(*L);
+        else if (scn_paged_ && sel_.k == K_DISPLAY && scr_.f == L->c.file) {
+            scn_paged_ = false;
+            scr_open_once_ = true;
+        } else if (scn_paged_) {
+            scn_paged_ = false;
+            scr_on_ = false;
+            scr_play_ = false;
+        }
+        if (scn_probe_marks_ > 0) scn_marks_probe(*L);
     }
     // 01.11.2026: through a camera of the game - its field of view (53.13 degrees across a 4:3 picture), the 4:3 frame marked
     // 10.11.2026 (S37k): every camera of the game, not only the fixed ones
@@ -1655,8 +1729,10 @@ void App::view_3d(const FileContent& c) {
     // turn, walk and go between them"): through a camera of the game or the ME camera on the pages but Cameras (its own walk), the
     // arrows and W A S D walk her (ui_cams.cpp view_walk) before the frame is drawn - the view goes with her at once. (S98) Not in
     // Edit Mesh's Page through: its left view is the run's camera then
-    if (!camp && c.is_room && room_view_sel(c) && !(door_pick_.on && door_pick_.to == c.file) && !(dispp && scr_on_)) {
+    if (!camp && c.is_room && room_view_sel(c) && !(door_pick_.on && door_pick_.to == c.file) && !(dispp && scr_on_) &&
+        !(sel_.k == K_SCRIPT && scn_paged_)) {   // (S125) nor the Script page's
         if (Loaded* LW = load(sel_.f)) view_walk(*LW, c);
+        cams_glide_run(c);   // 29.12.2026 (S205): a camera on its way over goes on while she stands too
     } else {
         if (!camp) view_walk_ = false;
         cam_play_ = false;   // 02.12.2026 (S97): Play of Edit Mesh stops with its view
@@ -1679,6 +1755,8 @@ void App::view_3d(const FileContent& c) {
                 }
             }
         }
+    if (!shot_path.empty() && std::getenv("DCME_PROBE_CAM_GLIDE") && c.is_room)   // (S205) checks (ui_cams.cpp)
+        if (Loaded* LG = load(sel_.f)) cams_glide_probe(*LG);
     // 03.12.2026 (S99, the review): Edit Mesh's view too narrow for two looks through the picked camera itself (look_game aimed it
     // once): a fixed one moved by its numbers, Undo or Redo - through it as it is now (the Cameras page's cams_look_key_)
     bool one_look = false;
@@ -1706,7 +1784,10 @@ void App::view_3d(const FileContent& c) {
     // 06.11.2026 (R6): Page through of Display's Script - the room through the game's camera at the tick (a scene's) left of the
     // free view, at the same tick (ui_script_vm.cpp). Either view in a window of its own (Pop out): the other takes the studio's.
     // 02.12.2026 (S98): out of Page through - the camera Edit Mesh's Original looks through (no switch of its own: one system)
-    const bool scene_on = dispp && (scr_on_ || (cam_pane_ && view_cam_ >= 0 && pane_cam_ok_));
+    // 13.12.2026 (S125, the player: "in the Script mode the two screens do not come on - on the left the view from the camera, on the
+    // right the editor's"): the Script page's Timeline pages through - the same two views, the Script's marks on the right
+    const bool scn_pair = place && sel_.k == K_SCRIPT && scn_paged_ && scr_on_ && scr_.tl && scr_.f == c.file;
+    const bool scene_on = scn_pair || (dispp && (scr_on_ || (cam_pane_ && view_cam_ >= 0 && pane_cam_ok_)));
     bool scene_here = false;
     if (scene_on && pop_[kPopScene].on) {
         if (Loaded* LS = load(sel_.f)) {
@@ -1748,12 +1829,14 @@ void App::view_3d(const FileContent& c) {
         sz.y = std::max(sz.y, 16.0f);
     }
     const float asp = sz.x / std::max(1.0f, sz.y);
-    const bool thru = view_cam_ >= 0 && !cam_pane_;   // (S98) this view through the camera of the game (Edit Mesh: the left one)
+    const bool thru = view_cam_ >= 0 && !cam_pane_ && !scn_pair;   // (S98) this view through the camera of the game (Edit Mesh: the left one)
     // (01.11.2026, review: the ME camera's 16:9 frame whole in a narrower view - its 41.11 degrees up and down at 16:9)
     v3d_.fovy = thru ? (asp >= 4.0f / 3.0f ? 2 * atanf(0.375f) : 2 * atanf(0.5f / asp))
               : view_regina_ ? (asp >= 16.0f / 9.0f ? 2 * atanf(0.375f) : 2 * atanf(0.375f * 16.0f / 9.0f / asp)) : 0.8f;
     v3d_.lit_on = false;   // 09.11.2026 (S36): the light sources' page lights the view by its table (lights_lit)
     v3d_.game_on = false;   // 10.11.2026 (S37j): or as the game draws the room (lights_game)
+    v3d_.game_unlit = false;   // 13.12.2026 (S123): Unlit (lights_game)
+    v3d_.game_paint = false;   // 14.12.2026 (S130): My light + original (lights_game)
     // (S36) through a camera of the game - the console's culling (twosided.h); (S98) not right of the view through it.
     // 06.12.2026 (S106): the game draws every texture one-sided in Original again, a baked room too (DC_CUT_ORIG_ONESIDED; S103's
     // backs of Modern under the bake gone): only the Studio's marks keep a back there. (S106, the review) The room's Textures with
@@ -1765,11 +1848,22 @@ void App::view_3d(const FileContent& c) {
     v3d_.near_mm = 0;
     if (thru)
         if (Loaded* LN = load(sel_.f)) v3d_.near_mm = game_near_mm(*LN, view_cam_);
-    if (lightp && lights_lit_)
+    // 14.12.2026 (S130, the player: "a light switch in the view like Dynamic and Show, to see the light on every page"): the light
+    // of the Light list over the view (light_list) on every page with a room's view, not the Lights page's alone
+    if (room_view_sel(c) && lights_lit_)
         if (Loaded* LL = load(sel_.f)) {
-            if (lights_lit_mode_ == 0) lights_game(*LL);
-            else lights_lit(*LL);
+            // (S123) My light, My light + original, Original, Unlit: as the game's shader draws the room; 1, 2 (the checks): the table
+            const int vm = light_view();
+            if (vm == 1 || vm == 2) lights_lit(*LL);
+            else if (!scene_light(*LL, v3d_, 0)) lights_game(*LL);   // 25.12.2026 (S195): a scene of the Timeline by the room's light map too
         }
+    if (c.is_room && (ride_pick_ >= 0 || lightp)) {   // 25.12.2026 (S193): a ride shown on the Light sources page (ui_ride.cpp)
+        if (Loaded* LR = load(sel_.f)) {
+            if (lightp) ride_probe(*LR);
+            ride_frame(*LR);
+        }
+    }
+    scene_lamps_lines(c.is_room ? load(sel_.f) : nullptr, v3d_);   // 25.12.2026 (S193): the lamps of the scene shown, none - none
     fig_commit();   // 11.11.2026 (S37q): the figures the frame before added (Regina, the Timeline's actors); none - it goes
     v3d_.render((int)sz.x, (int)sz.y);
     ImGui::Image(ImTextureRef((ImTextureID)(intptr_t)v3d_.texture()), sz, ImVec2(0, 1), ImVec2(1, 0));
@@ -1828,14 +1922,16 @@ void App::view_3d(const FileContent& c) {
         }
     // the corner on the right: names over the marks, the camera to look through; 01.11.2026: the step of a drag
     const bool can_names = place;   // 01.11.2026 (review): the Script view's marks too
-    const bool can_snap = place || collp || camp || ccp || lightp;   // (4.2.13) the drags of the collision editor take the step too; (batch1) the cameras'
+    // (4.2.13) the drags of the collision editor take the step too; (batch1) the cameras'; 22.12.2026 (S183, the audit: Edit Mesh, Doors and
+    // Zones moved by a step picked on another page and showed none): there too
+    const bool can_snap = place || collp || camp || ccp || lightp || dispp || dzp;
     const char* nlbl = T("Names", "Имена");
     const float cam_w = 190.0f, snap_w = 150.0f, fh = ImGui::GetFrameHeight();
     float rx = img0.x + sz.x - 6;
     ImVec2 cm0(0, 0), cm1(0, 0), nm0(0, 0), nm1(0, 0), sp0(0, 0), sp1(0, 0);
     // 02.12.2026 (S98, the player: "why do you breed duplicates of systems, buttons... when one place can have one handy system"):
     // Edit Mesh picks its camera in its panel - no second list in the corner there
-    const bool cam_corner = can_cams && !dispp;   // (the review: in a view too narrow for two as well)
+    const bool cam_corner = can_cams && !dispp && !scn_pair;   // (the review: in a view too narrow for two as well; (S125) the left one's)
     // 01.11.2026 (review): every room editor keeps the places of the corner (Step does not move from one editor to another)
     if (cam_corner || place) { cm0 = ImVec2(rx - cam_w, img0.y + 6); cm1 = ImVec2(rx, img0.y + 6 + fh); rx = cm0.x - 10; }
     if (can_names || place) {
@@ -1906,7 +2002,12 @@ void App::view_3d(const FileContent& c) {
     ImVec2 rm0(lk0.x - 10 - rm_w, lk0.y);
     if (LL && lk0.y == pb0.y && rm0.x < lm1.x + 10) rm0 = ImVec2(lk1.x - rm_w, lk0.y - fh - 8);
     const ImVec2 rm1(rm0.x + rm_w, rm0.y + fh);
+    // 25.12.2026 (S193, the player of the lifts: "I must have a choice where to go"): the rides of the room, at the bottom left
+    Loaded* LRD = lightp ? load(sel_.f) : nullptr;
+    const ImVec2 rds = LRD ? ride_bar_size(*LRD, std::max(100.0f, lk0.x - 22 - img0.x)) : ImVec2(0, 0);
+    const ImVec2 rd0(img0.x + 6, img0.y + sz.y - 6 - rds.y);
     const bool over_ctl = (can_mods && ImGui::IsMouseHoveringRect(tg0, tg1)) ||
+                          (rds.x > 0 && ImGui::IsMouseHoveringRect(ImVec2(rd0.x - 3, rd0.y - 2), ImVec2(rd0.x + rds.x + 3, rd0.y + rds.y + 2))) ||
                           (cam_corner && ImGui::IsMouseHoveringRect(ImVec2(cm0.x - 3, cm0.y - 2), ImVec2(cm1.x + 3, cm1.y + 2))) ||
                           (can_names && ImGui::IsMouseHoveringRect(ImVec2(nm0.x - 3, nm0.y - 2), ImVec2(nm1.x + 3, nm1.y + 2))) ||
                           (can_snap && ImGui::IsMouseHoveringRect(ImVec2(sp0.x - 3, sp0.y - 2), ImVec2(sp1.x + 3, sp1.y + 2))) ||
@@ -1929,7 +2030,8 @@ void App::view_3d(const FileContent& c) {
     // 06.10.2026 (игрок: «в самом вьюпорте, чтобы можно было перетаскивать предметы и спавнеры врагов, трансформить в
     // пространстве вьюпорта, добавлять новые»): щелчок по метке — выбрать, тянуть — по полу, Ctrl+колесо или Q/E — поворот
     // врага, Delete — убрать, правая кнопка по полу — добавить сюда
-    view_hov_ = hov;   // 01.11.2026: the keys of the Script panel (Ctrl+C...) over the view too
+    view_hov_ = hov || (view_hov_ && sel_.k == K_DISPLAY);   // 01.11.2026: the keys of the Script panel (Ctrl+C...) over the view too; (S187)
+                                                             // Edit Mesh: the game camera's view (drawn before this one) is a view as well
     bool edit_took = false;
     focus_done_ = false;
     // 01.11.2026 (STUDIO_REVIEW_1101 4.2.10): the right button let go where it was pressed over a room view - what the view shows
@@ -1953,21 +2055,30 @@ void App::view_3d(const FileContent& c) {
     Loaded* LCY = !door_pick && c.is_room && (place || camp || collp || dzp || lightp) && room_page_kind() >= 0 ? load(cyf) : nullptr;
     if (LCY) room_cycle(*LCY, hov, img0.x, img0.y, false);
     // 09.11.2026 (S32): the light sources' bulbs over the Room view's pages (the eye of Light sources on), under the page's own marks
-    if (c.is_room && !door_pick && room_layer_[11] && !lightp) {
+    if (c.is_room && !door_pick && !lightp) {
         const int pk = room_page_kind();
-        if (pk >= 0 && pk <= 4)
-            if (Loaded* LB = load(sel_.f)) lights_bulbs(*LB, img0.x, img0.y, sz.x, sz.y, false);
+        Loaded* LB = load(sel_.f);
+        if (LB && scene_lamps_now(*LB)) scene_lamps_bulbs(*LB, v3d_, img0.x, img0.y, sz.x, sz.y);   // (S193) a scene's: where they are at its tick
+        else if (LB && room_layer_[11] && pk >= 0 && pk <= 4) lights_bulbs(*LB, img0.x, img0.y, sz.x, sz.y, false);
     }
     if (door_pick) edit_took = door_pick_view(c, hov, img0.x, img0.y, sz.x, sz.y, top_free);
     else if (place && sel_.k != K_SCRIPT) edit_took = viewport_edit(hov, img0.x, img0.y);
-    else if (place) edit_took = scenario_viewport(hov, img0.x, img0.y);   // 14.10.2026: zones and places of the scenario
+    else if (place) {
+        edit_took = scenario_viewport(hov, img0.x, img0.y);   // 14.10.2026: zones and places of the scenario
+        if (scn_pair) {   // (S125) the polygons picked in the camera's view outlined here too (not anew each frame)
+            disp_outlines();
+            outline_seen_ = true;
+        }
+    }
     else if (camp) edit_took = cams_viewport(c, hov, img0.x, img0.y, sz.x, sz.y);   // 01.11.2026 (4.2.12)
     else if (collp) edit_took = coll_viewport(c, hov, img0.x, img0.y, sz.x, sz.y);   // 01.11.2026 (4.2.13)
     else if (ccp) edit_took = ccam_viewport(c, hov, img0.x, img0.y, sz.x, sz.y);     // 08.11.2026 (S22g)
     else if (lightp) edit_took = lights_viewport(c, hov, img0.x, img0.y, sz.x, sz.y);   // 09.11.2026 (S32)
     else if (dispp) {   // 06.11.2026
         if (Loaded* LD = load(sel_.f)) {
+            disp_pick_sync(*LD);   // 22.12.2026 (S185): the one pick of every page - another page's newer one taken, this one's given
             edit_took = disp_viewport(*LD, hov, img0.x, img0.y);
+            disp_pick_sync(*LD);
             scr_overlay(*LD, img0.x, img0.y, img0, ImVec2(img0.x + sz.x, img0.y + sz.y));   // 11.11.2026 (S37v): the actors at the tick
         }
     }
@@ -2157,6 +2268,8 @@ void App::view_3d(const FileContent& c) {
                                           "Модель Регины там, где она стоит (выкл.: метка - столбик, кольцо)"));
         }
         view_look_corner(lk0.x, lk0.y, lk_w);
+        if (rds.x > 0)
+            if (Loaded* L = load(sel_.f)) ride_bar(*L, rd0, rds);   // 25.12.2026 (S193)
         pop_button(kPopFree, pb0.x, pb0.y);
     };
     if (free_out) {
@@ -2181,6 +2294,15 @@ void App::view_3d(const FileContent& c) {
     panel_hov_ = false;
     if (panel) {
         auto body = [&] {
+            if (tool_secs) {   // (S140) the texture editors first; 22.12.2026 (S183, the audit: Emissive opened below Polygon texture was
+                               // out of sight): the one opened last above the other
+                if (poly_.open && poly_.front) emis_top_ = false;
+                if (emis_.open && emis_.front) emis_top_ = true;
+                if (emis_top_) win_emis();
+                win_poly();
+                if (!emis_top_) win_emis();
+            }
+            if (!own_panel) return;
             if (Loaded* L = load(sel_.f); L && texp) tex_panel(*L);
             else if (L) {
                 ensure_edit(*L);
@@ -2211,7 +2333,7 @@ void App::view_3d(const FileContent& c) {
             ImGui::TextDisabled("Panel");
             if (ImGui::Button("Show###pnlshow", ImVec2(bw, 0))) pop_raise(pop_[kPopPanel].win);
             if (ImGui::IsItemHovered()) ImGui::SetTooltip("Brings the panel's window up");
-            if (ImGui::Button("Back###pnlback", ImVec2(bw, 0))) pop_toggle(kPopPanel, false);
+            if (ImGui::Button("Dock###pnlback", ImVec2(bw, 0))) pop_toggle(kPopPanel, false);
             if (ImGui::IsItemHovered()) ImGui::SetTooltip("The panel back into the studio's window");
         }
         ImGui::EndChild();
@@ -2515,27 +2637,33 @@ static const ImVec4 kDynText(1.0f, 0.45f, 0.85f, 1.0f);
 
 static std::string fix_label(int n) { return strfmt("Fix %d new piece%s###newfix", n, n == 1 ? "" : "s"); }
 
+// 14.12.2026 (S138): the box My light before the Light list - a checkbox's width (its square, the gap, its name)
+static float light_box_w() { return ImGui::GetFrameHeight() + ImGui::GetStyle().ItemInnerSpacing.x + ImGui::CalcTextSize("My light").x; }
+
 static const float kListMin = 100.0f;   // 03.12.2026 (S99): the bar's lists in a narrow view - not narrower
 
 // 03.12.2026 (S99, Edit Mesh's split: the studio's view beside the camera's - down to 160 px - had the bar past its right edge,
 // its Show list over the panel): the bar's items in the width room. nat: each one's own width (the state list, Dynamic, Show,
 // Fix; 0: not on the bar). A row takes the items in order while their least widths fit (a list's least: kListMin; the first of
 // a row always), then its lists give what it is over, evenly, each down to its least. x, y, w: where each stands from the bar's
-// corner and how wide; h: the bar's height (rows fh high, rgap apart). Returns its width; in room enough - one row, as before
-static float bar_rows(const float nat[4], float room, float gap, float fh, float rgap, float x[4], float y[4], float w[4], float& h) {
-    auto list = [](int i) { return i == 0 || i == 2; };
-    auto least = [&](int i) { return list(i) ? std::min(nat[i], kListMin) : nat[i]; };
-    for (int i = 0; i < 4; i++) x[i] = y[i] = w[i] = 0;
+// corner and how wide; h: the bar's height (rows fh high, rgap apart). Returns its width; in room enough - one row, as before.
+// 14.12.2026 (S130): five items - the state list, Dynamic, Show, Light (a list too), Fix. (S138) lead: the part of an item before its
+// list that does not narrow (Light: the box My light) - a list gives only from its own part, down to kListMin
+static float bar_rows(const float nat[5], const float lead[5], float room, float gap, float fh, float rgap, float x[5], float y[5], float w[5],
+                      float& h) {
+    auto list = [](int i) { return i == 0 || i == 2 || i == 3; };
+    auto least = [&](int i) { return list(i) ? lead[i] + std::min(nat[i] - lead[i], kListMin) : nat[i]; };
+    for (int i = 0; i < 5; i++) x[i] = y[i] = w[i] = 0;
     float wide = 0, top = 0;
     int i = 0;
-    while (i < 4) {
+    while (i < 5) {
         if (nat[i] <= 0) {
             i++;
             continue;
         }
-        int row[4], m = 0;
+        int row[5], m = 0;
         float lo = 0, full = 0;
-        for (int j = i; j < 4; j++) {
+        for (int j = i; j < 5; j++) {
             if (nat[j] <= 0) continue;
             const float g = m ? gap : 0;
             if (m && lo + g + least(j) > room) break;
@@ -2543,10 +2671,10 @@ static float bar_rows(const float nat[4], float room, float gap, float fh, float
             full += g + nat[j];
             row[m++] = j;
         }
-        float rw[4];
+        float rw[5];
         for (int k = 0; k < m; k++) rw[k] = nat[row[k]];
         float over = full - room;
-        for (int pass = 0; pass < 2 && over > 0; pass++) {   // two lists at most: what one cannot give, the other
+        for (int pass = 0; pass < 3 && over > 0; pass++) {   // three lists at most: what one cannot give, the others
             int give = 0;
             for (int k = 0; k < m; k++) give += list(row[k]) && rw[k] > least(row[k]);
             if (!give) break;
@@ -2580,21 +2708,42 @@ float App::state_bar_w(Loaded& L, float room) {
     const bool show = sel_.k == K_DISPLAY;   // 16.11.2026 (S68): Display's Show list (a room with no script: the list alone)
     const ImGuiStyle& st = ImGui::GetStyle();
     const float fh = ImGui::GetFrameHeight(), gap = st.ItemSpacing.x, pad = 2 * st.FramePadding.x;
-    float nat[4] = {0, 0, show ? kShowW : 0.0f, 0};   // the state list, Dynamic, Show, Fix
+    // the state list, Dynamic, Show, Light (14.12.2026, S130: every room's view - as wide as its longest name; S138: the box My light
+    // before it, a part that does not narrow), Fix
+    const float box = light_box_w() + gap;
+    float nat[5] = {0, 0, show ? kShowW : 0.0f, box + ImGui::CalcTextSize("Light: My light + original").x + fh + pad, 0};
+    const float lead[5] = {0, 0, 0, box, 0};
     if (L.c.room.script_size) {
         const int n = states_fresh(L);
         const RoomEdit& E = L.ed;
         if (n > 1) nat[0] = kStateW;
         nat[1] = fh + st.ItemInnerSpacing.x + ImGui::CalcTextSize("Dynamic").x;
-        if (E.new_in_branch > 0) nat[3] = ImGui::CalcTextSize(fix_label(E.new_in_branch).c_str(), nullptr, true).x + pad;
+        if (E.new_in_branch > 0) nat[4] = ImGui::CalcTextSize(fix_label(E.new_in_branch).c_str(), nullptr, true).x + pad;
     }
-    return bar_rows(nat, room, gap, fh, 8.0f, bar_.x, bar_.y, bar_.w, bar_.h);
+    return bar_rows(nat, lead, room, gap, fh, 8.0f, bar_.x, bar_.y, bar_.w, bar_.h);
 }
 
 void App::state_corner(Loaded& L, float x, float y, float w) {
     RoomEdit& E = L.ed;
     const int n = (int)E.states.list.size();
     bool changed = false;
+    // 22.12.2026 (S182): the light map for the game is of the whole room (lights_game): every state and piece for its bake's start,
+    // then the state picked and Dynamic as they were
+    if (gb_whole_) {
+        gb_whole_ = false;
+        E.state_view = -1;
+        view_dyn_ = true;
+        changed = true;
+    } else if (gb_back_on_ && !gb_go_ && !lmb_.on && !lxc_.on) {   // (the review) a batch, a paste: at its end - the map of a room put
+        gb_back_on_ = false;                                        // back at once finished behind the view, and the batch waited for it
+        view_dyn_ = gb_back_dyn_;
+        for (const auto& [f, s] : gb_back_states_) {
+            const auto it = cache_.find(f);
+            if (s >= 0 && it != cache_.end() && it->second->ed.loaded) it->second->ed.state_view = s;
+        }
+        gb_back_states_.clear();
+        changed = true;
+    }
     if (state_req_ > 0) {   // --state N
         E.state_view = state_req_ <= n ? state_req_ - 1 : -1;
         state_req_ = 0;
@@ -2604,9 +2753,13 @@ void App::state_corner(Loaded& L, float x, float y, float w) {
     // 03.12.2026 (S99): its items where state_bar_w put them (rows in a narrow view, the lists narrower)
     const StateBarAt B = bar_;
     ImGui::GetWindowDrawList()->AddRectFilled(ImVec2(x - 3, y - 2), ImVec2(x + w + 3, y + B.h + 2), IM_COL32(20, 22, 26, 170), 4.0f);
-    if (!L.c.room.script_size) {   // 16.11.2026 (S68): no states and nothing dynamic - Display's Show list alone
-        ImGui::SetCursorScreenPos(ImVec2(x + B.x[2], y + B.y[2]));
-        disp_show_list(B.w[2]);
+    if (!L.c.room.script_size) {   // 16.11.2026 (S68): no states and nothing dynamic - Display's Show list alone; (S130) and Light
+        if (B.w[2] > 0) {
+            ImGui::SetCursorScreenPos(ImVec2(x + B.x[2], y + B.y[2]));
+            disp_show_list(B.w[2]);
+        }
+        ImGui::SetCursorScreenPos(ImVec2(x + B.x[3], y + B.y[3]));
+        light_list(B.w[3]);
         return;
     }
     const bool has_list = B.w[0] > 0;   // the state list (a room with more than one)
@@ -2673,9 +2826,12 @@ void App::state_corner(Loaded& L, float x, float y, float w) {
         }
         disp_show_list(B.w[2]);
     }
+    // 14.12.2026 (S130): the view's light (light_list)
+    ImGui::SetCursorScreenPos(ImVec2(x + B.x[3], y + B.y[3]));
+    light_list(B.w[3]);
     // (S50) the player's new pieces in a branch of the room's start
-    if (B.w[3] > 0) {
-        ImGui::SetCursorScreenPos(ImVec2(x + B.x[3], y + B.y[3]));
+    if (B.w[4] > 0) {
+        ImGui::SetCursorScreenPos(ImVec2(x + B.x[4], y + B.y[4]));
         ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.78f, 0.3f, 1.0f));
         const bool fix = ImGui::Button(fix_label(E.new_in_branch).c_str());
         ImGui::PopStyleColor();
@@ -2694,6 +2850,127 @@ void App::state_corner(Loaded& L, float x, float y, float w) {
         room_mesh(L, true);
         if (sel_.k == K_PIECES) placement_refresh(L, 2);
     }
+}
+
+// 14.12.2026 (S130, the player: "a light switch in the view, like Dynamic and the drop-down Show, to see it on every page: Unlit,
+// my light, my light and the original light shown at once, just the original light, and that's all"; "my light - I set Painted
+// shading to 0 there myself"; my light + original - his pick: "the painted light + my lamps"): the view's light on the bar of
+// every room's view, one pick for all its pages (lights_game draws it as the game's shader; light_view: not picked yet - the
+// Lights page My light, the other pages Original). The checks' own views (the lamps' table, the studio's shading) are not in it
+namespace {
+struct LightViewItem {
+    const char* name;
+    int mode;   // lights_lit_mode_
+    const char* tip;
+};
+const LightViewItem kLightViews[5] = {
+    {"Unlit", 5, "Each polygon's own colour: its texture as it is (a polygon with no texture - its colours); no light, no shade"},
+    // 16.12.2026 (S160, the player: "And where is the view switch, to look only at the maps, the lightmaps only?")
+    {"Light map", 7,
+     "My light with every polygon grey: the light map alone - its light, shadows and bounces as the game takes them ready, its\n"
+     "texels' steps; the painted light where the room has no map. The textures' see-through texels stay see-through"},
+    {"My light", 0,
+     "The new light as the game bakes it from this room's lamps (yours from the Lights page; a room you have not lit - the game's\n"
+     "auto-light): the light map with its bounces and shadows and the Room look - its Painted shading mixes in the painted light\n"
+     "(0: none of it); the moon in a room with sky, the glowing fixtures, the emissive areas. A room with no light file to bake\n"
+     "keeps its painted light; a polygon's back the bake has not lit - only the ambient light"},
+    {"My light + original", 6,
+     "The painted light as in Original, and over it what My light's lamps add (its light over its ambient: the lamps, their\n"
+     "shadows, the bounces); the moon in a room with sky, the glowing fixtures, the emissive areas. A polygon's back the bake\n"
+     "has not lit: the painted light alone. Only the studio shows this - the game draws My light or Original"},
+    {"Original", 3,
+     "The room as the game draws it now: its painted light (the light and shade the disc has in the polygons' colours),\n"
+     "none of the new light - the game's build has it off"},
+};
+}  // namespace
+
+const char* App::light_view_name() const {
+    if (!lights_lit_) return "Studio shading";   // the checks' own
+    const int vm = light_view();
+    for (const LightViewItem& v : kLightViews)
+        if (v.mode == vm) return v.name;
+    return vm == 1 ? "Lamps only" : "As on Regina";   // the checks' own (the lamps' table)
+}
+
+void App::light_list(float w) {
+    if (lights_lit_mode_ < 0 && !shot_path.empty())   // checks: the view's light for the shot (DCME_PROBE_LIGHT_VIEW=5, 0, 6 or 3)
+        if (const char* e = std::getenv("DCME_PROBE_LIGHT_VIEW")) lights_lit_mode_ = std::atoi(e);
+    int vm = light_view();
+    // 14.12.2026 (S138, the player: "just a tick to switch My light and Original. On - off. Turn my light on and turn my light off,
+    // and then it changes to the original. A tick of its own like that, because now it is awkward to open it and click every
+    // time"): on - My light, off - Original; on while the view shows My light (Unlit, My light + original: off - a click turns My
+    // light on). The list beside it as before
+    bool mine = lights_lit_ && vm == 0;
+    if (checkbox("My light###viewmylight", &mine)) {
+        lights_lit_ = true;
+        lights_lit_mode_ = mine ? 0 : 3;
+        vm = light_view();
+    }
+    const ImVec2 bx0 = ImGui::GetItemRectMin(), bx1 = ImGui::GetItemRectMax();
+    mylight_box_[0] = bx0.x;
+    mylight_box_[1] = bx0.y;
+    mylight_box_[2] = bx1.x;
+    mylight_box_[3] = bx1.y;
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("%s", "On: the view shows My light. Off: Original (the room as the game draws it now).\n"
+                                "The list beside it has all the views' lights. The view only: the game is not changed by it");
+    const float gap = ImGui::GetStyle().ItemSpacing.x;
+    ImGui::SameLine(0, gap);
+    if (!shot_path.empty() && std::getenv("DCME_PROBE_LIGHT_LIST") && frame_no >= shot_after - 4) {   // checks: the list open for the shot
+        const ImGuiID pid = ImHashStr("##ComboPopup", 0, ImGui::GetID("###viewlight"));
+        if (!ImGui::IsPopupOpen(pid, ImGuiPopupFlags_None)) ImGui::OpenPopupEx(pid);
+    }
+    ImGui::SetNextItemWidth(std::max(w - light_box_w() - gap, ImGui::GetFrameHeight() * 2));
+    const bool bare = scr_on_ && scm_no_ && lights_lit_ && (vm == 0 || vm == 6 || vm == 7);   // (S195) a scene of a room whose lights have no map yet
+    const bool open = ImGui::BeginCombo("###viewlight", (std::string("Light: ") + light_view_name() + (bare ? ", not baked" : "")).c_str(), ImGuiComboFlags_HeightLargest);
+    if (!open && ImGui::IsItemHovered()) {
+        std::string tip = "How the view lights the room, on every page of it (the view only: the game is not changed by it)";
+        for (const LightViewItem& v : kLightViews)
+            if (lights_lit_ && v.mode == vm) tip += std::string("\n\n") + v.name + ": " + v.tip;
+        if (bare) tip += "\n\nNow: the scene in the game's painted light - this room's lights have no light map yet (Light sources, Bake lights)";
+        else if (lights_lit_ && vm != 1 && vm != 2 && !gb_status_.empty()) tip += "\n\nNow: " + gb_status_;
+        ImGui::SetTooltip("%s", tip.c_str());
+    }
+    if (!open) return;
+    for (const LightViewItem& v : kLightViews) {
+        const bool cur = lights_lit_ && v.mode == vm;
+        if (ImGui::Selectable(v.name, cur)) {
+            lights_lit_ = true;
+            lights_lit_mode_ = v.mode;
+        }
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", v.tip);
+        if (cur) ImGui::SetItemDefaultFocus();
+    }
+    ImGui::EndCombo();
+}
+
+// 14.12.2026 (S138) checks: DCME_PROBE_MYLIGHT_CLICKS=N (with --shot) - ImGui's mouse clicks the box My light N times (once the bar
+// has drawn it: one click every 40 frames, the mouse away after each), then <shot>.mylight.txt: the clicks, the view's light, the box
+void App::mylight_feed() {
+    static int want = -1, f0 = -1;
+    if (want < 0) {
+        const char* e = shot_path.empty() ? nullptr : std::getenv("DCME_PROBE_MYLIGHT_CLICKS");
+        want = e ? std::max(0, std::atoi(e)) : 0;
+    }
+    if (want <= 0 || frame_no < 40 || mylight_box_[2] <= mylight_box_[0]) return;
+    if (f0 < 0) f0 = frame_no;
+    const int f = frame_no - f0, k = f / 40, t = f % 40;
+    ImGuiIO& io = ImGui::GetIO();
+    if (k < want) {
+        io.AddMouseViewportEvent(ImGui::GetMainViewport()->ID);
+        if (t <= 2) io.AddMousePosEvent((mylight_box_[0] + mylight_box_[2]) * 0.5f, (mylight_box_[1] + mylight_box_[3]) * 0.5f);
+        else if (t == 4) io.AddMouseButtonEvent(ImGuiMouseButton_Left, true);
+        else if (t == 6) io.AddMouseButtonEvent(ImGuiMouseButton_Left, false);
+        else if (t == 8) io.AddMousePosEvent(-FLT_MAX, -FLT_MAX);
+        return;
+    }
+    if (t < 10) return;
+    const ImVec2 o = ImGui::GetMainViewport()->Pos;   // the box in the window's pixels (the shot's)
+    write_text(u8path(shot_path + ".mylight.txt"),
+               strfmt("clicks %d: Light: %s, the box %s; the box at %.0f %.0f %.0f %.0f\n", want, light_view_name(),
+                      lights_lit_ && light_view() == 0 ? "on" : "off", mylight_box_[0] - o.x, mylight_box_[1] - o.y, mylight_box_[2] - o.x,
+                      mylight_box_[3] - o.y));
+    want = 0;
 }
 
 void App::view_image() {
@@ -2921,7 +3198,18 @@ std::string App::describe(const FileContent& c) {
         Loaded* L = load(sel_.f);
         const auto* cr = L ? &part_crops(*L, sel_.a) : nullptr;
         if (cr && sel_.b >= 0 && sel_.b < (int)cr->size()) s += (*cr)[sel_.b].file_name() + strfmt("  ·  %d x %d", (*cr)[sel_.b].w(), (*cr)[sel_.b].h());
-        else if (L) s += strfmt(T("textures: %d", "текстур: %d"), (int)owned_crops(*L, sel_.f, sel_.a).size());
+        else if (L) {
+            // 15.12.2026 (S141): the grid is Library's one row of a model, a mesh, a room - what it is first, as their own pages said
+            if (sel_.a >= 0 && sel_.a < 10000 && sel_.a < (int)c.actors.size()) {
+                const ActorPart& a = c.actors[sel_.a];
+                s += actor_label(a.kind) + strfmt("  ·  %d %s  ·  %d %s  ·  ", (int)a.model.bones.size(), T("bones", "костей"),
+                                                  (int)a.model.prims.size(), T("triangles", "треугольников"));
+            } else if (sel_.a >= 10000 && sel_.a - 10000 < (int)c.meshes.size()) {
+                const MeshPart& m = c.meshes[sel_.a - 10000];
+                s += mesh_label(m.kind) + strfmt("  ·  %d %s  ·  ", (int)m.tris.size(), T("triangles", "треугольников"));
+            }
+            s += strfmt(T("textures: %d", "текстур: %d"), (int)owned_crops(*L, sel_.f, sel_.a).size());
+        }
         break;
     }
     case K_IMAGE: s += strfmt("%d x %d", img_w_, img_h_); break;

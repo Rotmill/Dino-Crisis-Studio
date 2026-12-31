@@ -11,10 +11,16 @@
 //  pieces  - the polygons of the object joined by shared corner points
 //  a faceted round piece - >= 12 polygons, >= 8 lit, >= 70 % of its pairs bent, >= 20 % of the bent pairs (and >= 10) steps
 //  smoothed object - its faceted round pieces hold >= 50 % of its polygons
-// Every polygon of a smoothed object: "rgb" - a corner's colour, the average of the object's lit polygons' corner colours at that
-// point, each by its polygon's angle at that corner (+0.001; none lit - its own); "nrm" - a corner's normal, the sum of the unit
-// normals of the object's polygons at that point within 135 deg of its own, by their angles there, x4096; "org" - its own corner
-// colours: the game takes "rgb" and "nrm" only while the polygon's colours in memory are still these (pt_renderer.c bk_smooth_of)
+// 14.12.2026 (S139; the player, slot 7, ST103: "a corpse, for some reason not smoothed" - its corner colours are smooth on the disc,
+// no steps, so the rule above did not take it, and the new light showed its faces by their own normals; the game session's
+// WORK_2026-12-14_FP\FOR_STUDIO_SMOOTH.md, its smooth_rule2.py A):
+//  a round piece - as a faceted one by its shape alone: >= 12 polygons, >= 8 lit, >= 70 % of its pairs bent (no steps)
+//  an object with normals - its round pieces hold >= 50 % of its polygons (every smoothed object is one)
+// Every polygon of an object with normals: "nrm" - a corner's normal, the sum of the unit normals of the object's polygons at that
+// point within 135 deg of its own, by their angles there, x4096; "rgb" - a smoothed object's: a corner's colour, the average of the
+// object's lit polygons' corner colours at that point, each by its polygon's angle at that corner (+0.001; none lit - its own), the
+// others': its own colours (= "org"); "org" - its own corner colours: the game takes "rgb" and "nrm" only while the polygon's
+// colours in memory are still these (pt_renderer.c bk_smooth_of)
 //   "smooth": [{"gp": "10A420", "t": "t" | "q", "i": N, "rgb": [[r,g,b] x 3 | 4], "org": [...], "nrm": [[x,y,z] ...]}, ...]
 //   sorted by gp, t, i (the polygon as the bake's other keys address it); none - no key
 #pragma once
@@ -32,10 +38,12 @@ struct SmoothRec {
     uint8_t rgb[4][3] = {}, org[4][3] = {};
     int16_t nrm[4][3] = {};
 };
-struct SmoothObj {                                // a smoothed object (the reference's report line)
+struct SmoothObj {                                // an object with normals (a report line; a smoothed one's - the reference's)
     uint32_t gp = 0;
     uint16_t tpage = 0, clut = 0;                 // tpage & 0x19F
     int n = 0, good = 0, nchg = 0;                // its polygons, those in faceted round pieces, its corners recoloured
+    int shape = 0;                                // 14.12.2026 (S139): its polygons in round pieces (by the shape alone)
+    bool rgb = true;                              // smoothed: its colours too; false - its normals only
 };
 
 // the rule over the room mesh of c (its block as analysed: the disc's room or the DAT the game reads); sorted by gp, t, i
@@ -52,7 +60,8 @@ bool smooth_room_read(Disc& d, const DiscFile& f, const fs::path& mods, std::vec
 json smooth_json(const std::vector<SmoothRec>& r);
 std::map<PolyKey, SmoothRec> smooth_read(const json& bake, int* bad = nullptr);   // a bake's key; bad - its entries not read
 bool smooth_put(json& bake, const std::vector<SmoothRec>& r);   // the key set (none: taken out); true - the bake changed
-std::string smooth_line(const std::string& stem, const SmoothObj& o);   // the reference's report line
+// the reference's report line and "; N in round pieces"; an object with its normals only: "... (N in round pieces), normals only"
+std::string smooth_line(const std::string& stem, const SmoothObj& o);
 
 // an MTri's corner j in its polygon's record: a triangle and a quad's half (0,1,2) as they are, the other half (1,3,2)
 inline int smooth_corner(int part, int j) {

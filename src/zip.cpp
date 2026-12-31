@@ -1,12 +1,10 @@
-// ZIP for mod packages (10.10.2026) - see zip.h.
+// ZIP, the reader (10.10.2026) - see zip.h.
 #include "zip.h"
 
 #include <windows.h>
 
 #include <algorithm>
 #include <cstring>
-
-extern "C" unsigned char* stbi_zlib_compress(unsigned char* data, int data_len, int* out_len, int quality);   // stb_image_write (export.cpp)
 
 namespace dc {
 
@@ -175,96 +173,6 @@ static uint32_t crc32_of(const uint8_t* p, size_t n) {
     uint32_t c = 0xFFFFFFFFu;
     for (size_t i = 0; i < n; i++) c = tab[(c ^ p[i]) & 0xFF] ^ (c >> 8);
     return c ^ 0xFFFFFFFFu;
-}
-
-static void dos_time(const fs::path& p, uint16_t& t, uint16_t& d) {
-    t = 0; d = (1 << 5) | 1;   // 1980-01-01
-    WIN32_FILE_ATTRIBUTE_DATA a;
-    if (!GetFileAttributesExW(p.wstring().c_str(), GetFileExInfoStandard, &a)) return;
-    FILETIME lt;
-    WORD dd = 0, tt = 0;
-    if (FileTimeToLocalFileTime(&a.ftLastWriteTime, &lt) && FileTimeToDosDateTime(&lt, &dd, &tt)) { t = tt; d = dd; }
-}
-
-static void add16(Bytes& b, uint16_t v) { b.push_back((uint8_t)v); b.push_back((uint8_t)(v >> 8)); }
-static void add32(Bytes& b, uint32_t v) { for (int i = 0; i < 4; i++) b.push_back((uint8_t)(v >> (8 * i))); }
-
-bool zip_write_dir(const fs::path& dir, const fs::path& zip, const std::string& prefix, std::string& err, int* nfiles,
-                   const std::set<std::string>* skip) {
-    std::error_code ec;
-    std::vector<std::pair<std::string, fs::path>> files;   // name in the zip, the file
-    for (auto it = fs::recursive_directory_iterator(dir, ec); !ec && it != fs::recursive_directory_iterator(); it.increment(ec)) {
-        if (!it->is_regular_file(ec)) continue;
-        std::string rel = path_u8(it->path().lexically_relative(dir));   // as the mod check names them (modcheck.cpp)
-        std::replace(rel.begin(), rel.end(), '\\', '/');
-        if (skip && !skip->empty()) {
-            bool out = skip->count(rel) != 0;
-            for (size_t s = rel.find('/'); !out && s != std::string::npos; s = rel.find('/', s + 1)) out = skip->count(rel.substr(0, s + 1)) != 0;
-            if (out) continue;
-        }
-        files.push_back({prefix.empty() ? rel : prefix + "/" + rel, it->path()});
-    }
-    if (ec) { err = "cannot read " + path_u8(dir) + ": " + ec.message(); return false; }
-    if (files.empty()) { err = "the folder is empty"; return false; }
-    if (files.size() > 65000) { err = "too many files for a zip"; return false; }
-    std::sort(files.begin(), files.end());
-    const fs::path tmp = zip.parent_path() / (zip.filename().wstring() + L".part");
-    FILE* fp = _wfopen(tmp.wstring().c_str(), L"wb");
-    if (!fp) { err = "cannot write " + path_u8(tmp); return false; }
-    Bytes cd;
-    uint32_t off = 0;
-    bool ok = true;
-    for (auto& f : files) {
-        Bytes data;
-        if (!read_file(f.second, data)) { err = "cannot read " + path_u8(f.second); ok = false; break; }
-        if (data.size() > 0x7FFFFFFFu) { err = path_u8(f.second) + " is too big for a zip"; ok = false; break; }
-        const uint32_t crc = crc32_of(data.data(), data.size());
-        uint16_t method = 0;
-        Bytes packed;
-        if (data.size() > 64) {
-            int zl = 0;
-            unsigned char* z = stbi_zlib_compress(data.data(), (int)data.size(), &zl, 8);
-            if (z && zl > 6 && (size_t)(zl - 6) < data.size() - data.size() / 20) {   // raw deflate: no 2-byte head, no adler
-                packed.assign(z + 2, z + zl - 4);
-                method = 8;
-            }
-            free(z);
-        }
-        const Bytes& body = method ? packed : data;
-        uint16_t t, d;
-        dos_time(f.second, t, d);
-        Bytes h;
-        add32(h, 0x04034B50u); add16(h, 20); add16(h, 0x0800); add16(h, method); add16(h, t); add16(h, d);
-        add32(h, crc); add32(h, (uint32_t)body.size()); add32(h, (uint32_t)data.size());
-        add16(h, (uint16_t)f.first.size()); add16(h, 0);
-        h.insert(h.end(), f.first.begin(), f.first.end());
-        if (fwrite(h.data(), 1, h.size(), fp) != h.size() || (body.size() && fwrite(body.data(), 1, body.size(), fp) != body.size())) {
-            err = "cannot write " + path_u8(tmp); ok = false; break;
-        }
-        add32(cd, 0x02014B50u); add16(cd, 20); add16(cd, 20); add16(cd, 0x0800); add16(cd, method); add16(cd, t); add16(cd, d);
-        add32(cd, crc); add32(cd, (uint32_t)body.size()); add32(cd, (uint32_t)data.size());
-        add16(cd, (uint16_t)f.first.size()); add16(cd, 0); add16(cd, 0); add16(cd, 0); add16(cd, 0); add32(cd, 0x20); add32(cd, off);
-        cd.insert(cd.end(), f.first.begin(), f.first.end());
-        const uint64_t noff = (uint64_t)off + h.size() + body.size();
-        if (noff > 0xFFFFFFFFull) { err = "the zip would be bigger than 4 GB"; ok = false; break; }
-        off = (uint32_t)noff;
-    }
-    if (ok) {
-        Bytes e;
-        add32(e, 0x06054B50u); add16(e, 0); add16(e, 0); add16(e, (uint16_t)files.size()); add16(e, (uint16_t)files.size());
-        add32(e, (uint32_t)cd.size()); add32(e, off); add16(e, 0);
-        ok = fwrite(cd.data(), 1, cd.size(), fp) == cd.size() && fwrite(e.data(), 1, e.size(), fp) == e.size();
-        if (!ok) err = "cannot write " + path_u8(tmp);
-    }
-    if (fclose(fp) != 0 && ok) { err = "cannot write " + path_u8(tmp); ok = false; }
-    if (!ok) { fs::remove(tmp, ec); return false; }
-    if (!MoveFileExW(tmp.wstring().c_str(), zip.wstring().c_str(), MOVEFILE_REPLACE_EXISTING)) {
-        fs::remove(tmp, ec);
-        err = "cannot write " + path_u8(zip);
-        return false;
-    }
-    if (nfiles) *nfiles = (int)files.size();
-    return true;
 }
 
 static std::string oem_to_u8(const std::string& s) {

@@ -565,6 +565,7 @@ void App::mods_tick(Loaded& L) {
     // a leaf's view fitted once to what it shows with its model of mods (one bigger than the game's would stand around the camera)
     auto fit_to = [&](const MvMesh& me, const std::vector<MTri>* keep) {
         if (mv_fit_done_ || me.pos.size() < 3) return;
+        if (obj_cam_gen_ == v3d_.gen()) return;   // (S144) the player's camera was put back on this view: it stays
         mv_fit_done_ = true;
         float mn[3] = {1e9f, 1e9f, 1e9f}, mx[3] = {-1e9f, -1e9f, -1e9f};
         for (size_t i = 0; i + 2 < me.pos.size(); i += 3)

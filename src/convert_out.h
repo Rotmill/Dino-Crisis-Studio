@@ -26,4 +26,25 @@ bool keep_player_file(const DiscFile& f, const fs::path& out, const fs::path& ol
 bool load_base(Disc& d, const DiscFile& f, const fs::path& out, const fs::path& old_marker, Bytes& orig, bool& base_mods,
                ConvertReport& rep);
 
+// 16.12.2026 (S158, versions stage 2 - the player: "Teach the studio to work with other versions of the game, so that mods are
+// universal for any version"): the disc a build was made on goes into its mark ("disc": Disc::version_id); a room built into a
+// package gets its edit as "what to change" beside it - the installer's dc-room-edits-2 for one room (make_room_edits.py,
+// room_edits.py), with "back" (the base block as pieces of the new one) and "made_on"
+void mark_disc(json& mk, const Disc& d);
+fs::path built_edits(const fs::path& out);                     // the room's edit: mods\<folder>\.dcme\<NAME>.edits.json
+struct RoomEdits {
+    std::string room;                     // "ST10D"
+    std::string disc, disc_name;          // the disc the build was made on (Disc::version_id, version_name)
+    std::string base;                     // what the build went over: "disc", "mods file", "mods file under the mode"
+    std::string key;                      // the room's pack_key (convert.cpp): the edit there is fresh while it is the same
+    const Bytes* base_file = nullptr;     // the file the build went over
+    const Bytes* base_block = nullptr;    // its room block, unpacked
+    const Bytes* block = nullptr;         // the room block built
+    std::string out_file_sha1;            // the room file built
+    std::vector<int> other_blocks;        // other blocks of the file the build changed (motions): their numbers
+    int ours = 0;                         // the studio's own blocks after them (models and pictures of other rooms' enemies)
+};
+bool room_edits_fresh(const fs::path& out, const std::string& key, const std::string& disc);   // there for this build and disc
+bool room_edits_write(const fs::path& out, const RoomEdits& e, std::string& err);
+
 }  // namespace dc

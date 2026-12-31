@@ -23,18 +23,23 @@ struct CheatsFile {
     // values, which a save reads again first (the game's menu may have written it meanwhile)
     std::string disk, caps_disk;
     bool dirty[CHEAT_COUNT] = {};
+    // 13.12.2026 (S124, MODES_SPEC 4): a game mode's mode.cfg in place of the game's file - the same format, only the keys not at
+    // their default written, no cheat.on (the mode's settings work whatever the player's cheat.on is); the game's caps kept
+    bool mode = false;
 };
 
 fs::path cheats_game_dir(const fs::path& candidate);   // the candidate if DinoCrisisME.exe is there (as Test in game), else empty
 void cheats_open(CheatsFile& c, const fs::path& game); // the paths of that game, its file and caps read (no game: defaults)
 bool cheats_load(CheatsFile& c);                       // false: no file (all values at default)
+void cheats_open_mode(CheatsFile& c, const fs::path& file);   // (S124) a game mode's mode.cfg (cheats_open of the game first: its caps)
 void cheats_load_caps(CheatsFile& c);
 std::string cheats_text(const CheatsFile& c);          // what cheats_save writes
 bool cheats_save(CheatsFile& c, std::string& err);     // the file read again (its changes kept), <file>.tmp, put in place in one step
 bool cheats_poll(CheatsFile& c);                       // read again what changed on disk (its text): true - something did
 float cheats_clamp(int i, float v, bool snap);         // into the range; toggles and lists whole; snap: sliders on their step
 bool cheats_changed(const CheatsFile& c, int i);       // not at its default
-int cheats_on_count(const CheatsFile& c);              // cheats not at default (cheat.on and the hidden ones not counted)
+int cheats_on_count(const CheatsFile& c);              // the window's rows not at default (cheat.on, the hidden ones and the keys
+                                                       // that are ends of rows not counted: an end counts as its row - S131)
 int cheats_live_count(const CheatsFile& c);            // 01.11.2026 (item 21 review): ... of them the ones the caps file confirms
 int cheats_overrider(const CheatsFile& c, int i);      // ... the key that makes this one do nothing now, -1 none
 std::string cheats_num(float v);                       // 35, 12.5
@@ -45,6 +50,28 @@ bool cheats_parse(int i, const std::string& s, float& v);  // a number (35, 35%)
 int cheats_find(const std::string& key);               // "cheat.inf_ammo" or "inf_ammo" -> its index; -1
 int cheats_line_index(const std::string& line);        // a line of the file: its key's index, -1 not the studio's, -2 version
 std::vector<std::string> cheats_close(const std::string& key);   // the keys close to a wrong one, closest first
+
+// 14.12.2026 (S131, the game's CHEATS tab since 02.11 night, main.cpp opt_chz_*): a key with no row of its own (CHEAT_EDGE) is an end
+// of a row, as the game's menu shows it - Health: No damage, the left end of Damage taken, and Always full, the right end of
+// Regeneration; Infinite ammo: the left end of Ammo per pickup; One-hit kills: of Dinosaur health; Frozen dinosaurs: of Dinosaur
+// speed. While the key is at its value on, the row shows the end (its own value kept); a value past cut sets the key, one before
+// it sets the row and turns the key off
+struct CheatEdge {
+    int row, key;          // the row, the key of its end
+    float on;              // the key's value at that end (Health: 2 No damage, 1 Always full)
+    bool hi;               // the right end (else the left)
+    float at, cut;         // the row's number at the end (its slider's end), the middle between the end and the row's range
+    const char *en, *ru;   // the end's name
+};
+const CheatEdge* cheats_edge(int row);                 // the end of this row, nullptr none
+bool cheats_at_end(const CheatsFile& c, int row);      // the row is at its end (a finer row from 0: at 0, its kind's end)
+int cheats_row_key(const CheatsFile& c, int row);      // the key the row shows now: the end's key at its end, else its own
+float cheats_row_value(const CheatsFile& c, int row);  // the row's number: at its end the end's (at), else its value
+std::string cheats_row_text(const CheatsFile& c, int row, bool ru);   // "No damage" at its end, else cheats_value_text
+bool cheats_row_changed(const CheatsFile& c, int row); // not at default, or at its end
+int cheats_row_overrider(const CheatsFile& c, int row);   // cheats_overrider, but not its own end
+int cheats_end_row(const CheatsFile& c, int key);      // the row whose end this key is now (at its value on), -1 none
+std::vector<std::pair<int, float>> cheats_row_writes(const CheatsFile& c, int row, float v);   // the keys and values a row's v sets
 
 // 12.11.2026 (S41, the player: "a preset of settings, cheats - for the game"): presets of the Cheats window - the cheats, the
 // game's settings and its controls under a name, loaded back in one step. <presets>\<name>.cfg, the format of the game's files
@@ -67,6 +94,13 @@ bool preset_write(const fs::path& file, const CheatPreset& p, std::string& err);
 // dc_user.cfg: the lines of the preset's keys (of those parts) get its values, its keys not there go at the end, every other line
 // stays as it is (its order, its line ends); changed - the keys whose value changed (0: the file not written)
 bool preset_apply_cfg(const fs::path& cfg, const CheatPreset& p, int parts, int& changed, std::string& err);
+// 13.12.2026 (S126, MODES_SPEC 0.4 and 4): a game mode's mode.cfg takes the settings keys of dc_user.cfg too, but not the ones the
+// game and all its modes share (preset_common_key: the language, the screen mode and size, the RetroAchievements notices, the auto
+// low graphics, the cheats' preset) and never the controls (the player's own). preset_take of a mode's file: its cheats and its
+// settings lines; preset_apply_mode: the preset's settings but the common ones into mode.cfg (made with its version line when
+// there is none; its cheats' lines as they are), skipped - the common ones left out
+bool preset_common_key(const std::string& key);
+bool preset_apply_mode(const fs::path& cfg, const CheatPreset& p, int& changed, int& skipped, std::string& err);
 bool game_running_in(const fs::path& dir);             // DinoCrisisME.exe or psx-runtime-hle.exe of that folder (or under it) runs
 void* cheats_probe_start(const fs::path& exe, const std::wstring& args);   // checks: a program started hidden (its process)
 void cheats_probe_stop(void* proc);                    // ... stopped and waited for

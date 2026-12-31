@@ -107,6 +107,7 @@ bool convert_screen(Disc& d, const DiscFile& f, const fs::path& pd, const fs::pa
     if (!keep_player_file(f, out, old_marker, rep)) return false;
     if (!write_file(out, file.data(), file.size())) { rep.errors++; rep.lines.push_back(f.name + ": cannot write " + path_u8(out)); return false; }
     json mk = {{"source", f.name}, {"base", base_mods ? "mods file" : "disc"}, {"applied", applied}, {"output_sha1", sha1_hex(file.data(), file.size())}};
+    mark_disc(mk, d);   // (S158)
     write_marker(out, mk, old_marker);
     rep.built++;
     rep.lines.push_back(strfmt("%s: %d picture(s) -> %u bytes of %u", f.name.c_str(), applied, (unsigned)file.size(), f.nsec * 2048u));
@@ -170,10 +171,26 @@ bool texture_owner_file(const DiscFile& f) {
 }
 
 // папка → файл игры, чьи вырезки в ней лежат
-const DiscFile* texture_folder_owner(Disc& d, const Library& lib, const std::string& cat, const std::string& folder) {
+const DiscFile* texture_owner(Disc& d, const Library& lib, const std::string& cat, const std::string& folder, const std::string& name) {
+    if (const LibTex* t = lib.later_look(cat, folder, name)) return t->f;   // (S192)
     if (cat == "characters") { if (const LibActor* a = lib.actor(folder)) return a->at.f; }
     else if (cat == "weapons" || cat == "items" || cat == "doors") { if (const LibMesh* m = lib.mesh(folder)) return m->at.f; }
     return d.find(upper(folder) + ".DAT");
+}
+
+std::string texture_home(const Library& lib, const std::string& dir, const DiscFile* f, const TexCrop& c) {
+    const size_t s = dir.find('/');
+    if (!f || s == std::string::npos) return dir;
+    const std::string cat = dir.substr(0, s), id = dir.substr(s + 1);
+    const DiscFile* first = nullptr;
+    if (cat == "characters") {
+        if (const LibActor* a = lib.actor(id)) first = a->at.f;
+    } else if (cat == "weapons" || cat == "items" || cat == "doors") {
+        if (const LibMesh* m = lib.mesh(id)) first = m->at.f;
+    }
+    if (!first || f == first) return dir;
+    const LibTex* t = lib.later_look(cat, id, c.file_name());
+    return t && t->hash == c.hash ? dir : "textures/" + f->stem;
 }
 
 // картинка та же, что у игры (поправленной нет): размер и пиксели (у прозрачных - только прозрачность). 31.10.2026: размер
@@ -204,7 +221,6 @@ void convert_textures(Disc& d, const Library& lib, const fs::path& mods, Convert
     const fs::path idx = root / "index.txt";
     struct Pic { fs::path path; std::string rel, shown; const DiscFile* owner = nullptr; unsigned tp = 0; int cx = 0, cy = 0, u0 = 0, u1 = 0, v0 = 0, v1 = 0; };
     std::vector<Pic> pics;
-    auto owner_of = [&](const std::string& cat, const std::string& folder) { return texture_folder_owner(d, lib, cat, folder); };
     auto scan = [&](const std::string& cat, const fs::path& dir, const std::string& folder) {
         for (auto& e : fs::directory_iterator(dir, ec)) {
             if (!e.is_regular_file()) continue;
@@ -216,7 +232,7 @@ void convert_textures(Disc& d, const Library& lib, const fs::path& mods, Convert
             p.path = e.path();
             p.rel = rel_to(e.path(), root);   // от mods\textures: «../characters/regina/tp….png»
             p.shown = cat + "\\" + folder + "\\" + nm;
-            p.owner = owner_of(cat, folder);
+            p.owner = texture_owner(d, lib, cat, folder, nm);
             pics.push_back(p);
         }
     };
@@ -292,7 +308,259 @@ void convert_textures(Disc& d, const Library& lib, const fs::path& mods, Convert
     fs::create_directories(root, ec);
     if (!write_text(idx, out)) { rep.lines.push_back("textures: cannot write " + path_u8(idx)); rep.errors++; return; }
     rep.lines.push_back(strfmt("textures: %d changed pictures, %d places in the game (%d pictures unchanged)", (int)used.size(), lines, same));
+    // 13.12.2026 (S127, GitHub issue 39: "textures\ holds only index.txt"): so it is meant
+    if (!used.empty()) rep.lines.push_back("textures: index.txt lists each picture where it lies (../characters/...): no copies go into textures\\");
     rep.built++;
+}
+
+// ---------------------------------------------------------------- 15.12.2026 (S146): textures\index.txt kept by the studio itself
+// (convert_tex.h TexIndexCache). The same pictures in the same order as convert_textures, the same checks of each; what it found
+// for a picture stays while the picture's size and time do (its folder's file is read again only for a picture that changed);
+// the places of the game's windows - their lines without the picture - are read once per image, the first time a picture is
+// changed (every file with models: seconds, in the background); the Interface's lines again when their folder changed
+static const char* const kTexIndexHead =
+    "# Dino Crisis ME Studio: textures from PNG (page, palette x y, window u0 v0 u1 v1, content key, picture)\n";
+
+bool tex_index_append(const fs::path& mods, const std::string& lines, ConvertReport& rep) {
+    const fs::path idx = mods / "textures" / "index.txt";
+    std::string t;
+    Bytes b;
+    if (read_file(idx, b)) t.assign(b.begin(), b.end());   // convert_textures wrote it just now (or there was nothing to write)
+    if (t.empty()) t = kTexIndexHead;
+    if (t.back() != '\n') t += '\n';
+    std::error_code ec;
+    fs::create_directories(idx.parent_path(), ec);
+    if (write_text(idx, t + lines)) return true;
+    rep.lines.push_back("textures: cannot write " + path_u8(idx));
+    rep.errors++;
+    return false;
+}
+
+static std::vector<TexIndexCache::Place> tex_place_lines(const std::vector<TexPlace>& v) {
+    std::vector<TexIndexCache::Place> out;
+    out.reserve(v.size());
+    for (auto& tp : v) {
+        const unsigned tpm = tp.c.tpage & 0x19F;
+        out.push_back({tp.c.hash, strfmt("%03x %d %d %d %d %d %d %016llx ", tpm, clut_x(tp.c.clut), clut_y(tp.c.clut), tp.c.u0,
+                                         tp.c.v0, tp.c.u1, tp.c.v1, (unsigned long long)tp.key)});
+    }
+    return out;
+}
+
+int tex_index_update(Disc& d, const Library& lib, const fs::path& mods, TexIndexCache& tc, std::string& said,
+                     const std::atomic<bool>* stop, const TexIndexTail& tail) {
+    said.clear();
+    std::error_code ec;
+    auto stopped = [&] { return stop && stop->load(); };
+    const std::string image = path_u8(d.image_path);
+    if (tc.image != image || tc.nfiles != d.files.size()) {   // another image: nothing of the one before
+        tc = TexIndexCache();
+        tc.image = image;
+        tc.nfiles = d.files.size();
+    }
+    if (tc.root != mods) {   // another folder: its pictures looked at anew
+        tc.root = mods;
+        tc.pics.clear();
+        tc.ui_sig.clear();
+        tc.ui_lines.clear();
+        tc.ui_n = 0;
+    }
+    const fs::path root = mods / "textures";
+    const fs::path idx = root / "index.txt";
+    // the pictures as convert_textures finds them: the same folders in the same order, the same names
+    struct Pic {
+        fs::path path;
+        std::string key, rel;
+        const DiscFile* owner = nullptr;
+        unsigned tp = 0;
+        int cx = 0, cy = 0, u0 = 0, u1 = 0, v0 = 0, v1 = 0;
+        uintmax_t size = 0;
+        int64_t time = 0;
+    };
+    std::vector<Pic> pics;
+    auto scan = [&](const std::string& cat, const fs::path& dir, const std::string& folder) {
+        const DiscFile* owner = nullptr;
+        bool asked = false;
+        for (auto& e : fs::directory_iterator(dir, ec)) {
+            std::error_code e2;
+            if (!e.is_regular_file(e2)) continue;
+            if (upper(path_u8(e.path().extension())) != ".PNG") continue;
+            const std::string nm = path_u8(e.path().filename());
+            Pic p;
+            char tail = 0;
+            if (sscanf(nm.c_str(), "tp%x_cx%d_cy%d_u%d-%d_v%d-%d.pn%c", &p.tp, &p.cx, &p.cy, &p.u0, &p.u1, &p.v0, &p.v1, &tail) != 8) continue;
+            const LibTex* look = lib.later_look(cat, folder, nm);   // (S192) as texture_owner; the folder's own file is looked up once
+            if (!look && !asked) {
+                owner = texture_owner(d, lib, cat, folder, nm);
+                asked = true;
+            }
+            p.path = e.path();
+            p.key = path_u8(e.path());
+            p.rel = rel_to(e.path(), root);   // from mods\textures: "../characters/regina/tp....png"
+            p.owner = look ? look->f : owner;
+            p.size = e.file_size(e2);
+            p.time = (int64_t)e.last_write_time(e2).time_since_epoch().count();
+            pics.push_back(std::move(p));
+        }
+    };
+    for (const char* cat : {"textures", "characters", "weapons", "items", "doors", "rooms"}) {
+        const fs::path cd = mods / cat;
+        if (!fs::is_directory(cd, ec)) continue;
+        for (auto& e : fs::directory_iterator(cd, ec)) {
+            std::error_code e2;
+            if (e.is_directory(e2) && path_u8(e.path().filename())[0] != '.') scan(cat, e.path(), path_u8(e.path().filename()));
+        }
+    }
+    // what is known of each stays while its size and time do; the others looked at, each folder's file read once
+    std::map<std::string, TexIndexCache::Pic> now;   // this run's (kept when it ends)
+    std::map<const DiscFile*, std::vector<size_t>> look;
+    for (size_t i = 0; i < pics.size(); i++) {
+        const Pic& p = pics[i];
+        if (!p.owner || !texture_owner_file(*p.owner)) continue;   // no file with models for its folder: skipped, as convert_textures
+        const auto it = tc.pics.find(p.key);
+        if (it != tc.pics.end() && it->second.size == p.size && it->second.time == p.time) now[p.key] = it->second;
+        else look[p.owner].push_back(i);
+    }
+    for (auto& kv : look) {
+        if (stopped()) return -1;
+        std::vector<TexPlace> v;
+        file_tex_places(d, *kv.first, v);
+        if (!tc.places.count(kv.first)) tc.places[kv.first] = tex_place_lines(v);
+        for (size_t i : kv.second) {
+            const Pic& p = pics[i];
+            TexIndexCache::Pic s;
+            s.size = p.size;
+            s.time = p.time;
+            const TexCrop* hit = nullptr;
+            for (auto& tp : v) {
+                const TexCrop& c = tp.c;
+                if (c.tpage == p.tp && clut_x(c.clut) == p.cx && clut_y(c.clut) == p.cy && c.u0 == p.u0 && c.u1 == p.u1 &&
+                    c.v0 == p.v0 && c.v1 == p.v1) { hit = &c; break; }
+            }
+            int w = 0, h = 0, n = 0;
+            if (!hit) s.state = 3;
+            else if (png_same_as_crop(p.path, *hit)) s.state = 2;
+            else if (!stbi_info(path_u8(p.path).c_str(), &w, &h, &n)) s.state = 4;
+            else {
+                s.state = 1;
+                s.hash = hit->hash;
+            }
+            now[p.key] = s;
+        }
+    }
+    // the pictures the game takes: of a texture's pixels the first one, in the pictures' order
+    std::map<std::string, std::string> want;
+    for (const Pic& p : pics) {
+        const auto it = now.find(p.key);
+        if (it != now.end() && it->second.state == 1 && !want.count(it->second.hash)) want[it->second.hash] = p.rel;
+    }
+    // their places in the whole game: every file with models, read once per image
+    if (!want.empty())
+        for (const DiscFile& f : d.files) {
+            if (!texture_owner_file(f) || tc.places.count(&f)) continue;
+            if (stopped()) return -1;
+            std::vector<TexPlace> v;
+            file_tex_places(d, f, v);
+            tc.places[&f] = tex_place_lines(v);
+        }
+    std::string out;
+    int lines = 0;
+    std::set<std::string> used;
+    if (!want.empty()) {
+        out = kTexIndexHead;
+        std::set<std::string> seen;
+        for (const DiscFile& f : d.files) {
+            if (!texture_owner_file(f)) continue;
+            const auto it = tc.places.find(&f);
+            if (it == tc.places.end()) continue;
+            for (const auto& pl : it->second) {
+                const auto w = want.find(pl.hash);
+                if (w == want.end() || !seen.insert(pl.line).second) continue;
+                out += pl.line + w->second + "\n";
+                used.insert(w->second);
+                lines++;
+            }
+        }
+    }
+    // the Interface's pictures (convert_ui_textures' lines after them), made again when their folder changed
+    std::string sig;
+    for (const fs::path& ud : {ui_map_dir(mods), ui_icons_dir(mods)}) {   // 16.12.2026 (S150): the items' icons too
+        if (!fs::is_directory(ud, ec)) continue;
+        sig += path_u8(ud.filename()) + ":\n";
+        for (auto& e : fs::directory_iterator(ud, ec)) {
+            std::error_code e2;
+            const uintmax_t sz = e.is_regular_file(e2) ? e.file_size(e2) : 0;
+            sig += path_u8(e.path().filename()) +
+                   strfmt("|%llu|%lld\n", (unsigned long long)sz, (long long)e.last_write_time(e2).time_since_epoch().count());
+        }
+    }
+    std::string ui_lines = tc.ui_lines;
+    int ui_n = tc.ui_n;
+    if (sig != tc.ui_sig) {
+        std::vector<std::string> notes;
+        ui_lines.clear();
+        ui_n = ui_map_index_lines(d, mods, ui_lines, notes);
+    }
+    if (ui_n) {
+        if (out.empty()) out = kTexIndexHead;
+        out += ui_lines;
+    }
+    if (tail.n) {   // (S191)
+        if (out.empty()) out = kTexIndexHead;
+        out += tail.lines;
+    }
+    auto keep = [&] {
+        tc.pics = std::move(now);
+        tc.ui_sig = sig;
+        tc.ui_lines = ui_lines;
+        tc.ui_n = ui_n;
+    };
+    Bytes old;
+    const bool had = read_file(idx, old);
+    if (out.empty()) {   // no changed picture: no index (as Rebuild mod)
+        if (!had && !fs::exists(idx, ec)) {
+            keep();
+            said = "No changed textures: no textures\\index.txt";
+            return 0;
+        }
+        fs::remove(idx, ec);
+        if (ec) {
+            said = "textures\\index.txt: cannot remove it";
+            return -1;
+        }
+        keep();
+        said = "textures\\index.txt removed: no changed textures left";
+        return 1;
+    }
+    bool again = false;   // the same text, a picture it lists changed since: written again for the running game
+    if (had && std::string(old.begin(), old.end()) == out) {
+        const int64_t itime = (int64_t)fs::last_write_time(idx, ec).time_since_epoch().count();
+        again = tail.n && tail.time > itime;
+        for (const Pic& p : pics) {
+            const auto s = now.find(p.key);
+            if (s == now.end() || s->second.state != 1 || !used.count(p.rel)) continue;
+            const auto o = tc.pics.find(p.key);
+            if (o != tc.pics.end() ? o->second.size != p.size || o->second.time != p.time : p.time > itime) {
+                again = true;
+                break;
+            }
+        }
+        if (!again) {
+            keep();
+            said = "textures\\index.txt is up to date";
+            return 0;
+        }
+    }
+    fs::create_directories(root, ec);
+    if (!write_text(idx, out)) {
+        said = "textures\\index.txt: cannot write " + path_u8(idx);
+        return -1;
+    }
+    keep();
+    said = again ? "textures\\index.txt written again: the game reads the changed file again"
+                 : strfmt("textures\\index.txt updated: %d changed picture(s), %d place(s) in the game", (int)used.size() + ui_n, lines + ui_n);
+    if (tail.n && !again) said += strfmt(", %d changed face(s)", tail.n);
+    return 1;
 }
 
 // the screens PNG bigger than 320x240 - the list for the game (mods\screens\index.txt); none - the list away (was in convert_all)

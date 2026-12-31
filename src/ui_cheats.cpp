@@ -63,13 +63,16 @@ static std::string esc_pct(const std::string& s) {
     return o;
 }
 
-// 01.11.2026 (item 21 review): why a row does nothing now (cheats_overrider)
+// 01.11.2026 (item 21 review): why a row does nothing now (cheats_overrider); 14.12.2026 (S131): an overriding key that is an end of
+// a row is named by that row and its end, as the game's menu shows it ("Dinosaur health": "One hit")
 static std::string over_text(const CheatsFile& c, int i, int over, bool ru) {
+    const int r = cheats_end_row(c, over);
     if (over == CHEAT_ONE_HIT && i != CHEAT_ENEMY_HP_RAPTOR && i != CHEAT_ENEMY_HP_PTERA &&
         i != CHEAT_ENEMY_HP_THERI && i != CHEAT_ENEMY_HP_COMPY)   // 06.12.2026 (S105, the review): their kinds die of one hit too
-        return T("One-hit kills is on: this counts for the Tyrannosaurus only", "Включено «С одного попадания»: действует только на тиранозавра");
-    return strfmt(T("No effect while %s: %s", "Не действует, пока «%s»: %s"), title_of(g_cheat_defs[over]),
-                  cheats_value_text(over, c.v[over], ru).c_str());
+        return strfmt(T("%s at %s: this counts for the Tyrannosaurus only", "«%s» - «%s»: действует только на тиранозавра"),
+                      title_of(g_cheat_defs[CHEAT_ENEMY_HP]), cheats_row_text(c, CHEAT_ENEMY_HP, ru).c_str());
+    return strfmt(T("No effect while %s: %s", "Не действует, пока «%s»: %s"), title_of(g_cheat_defs[r >= 0 ? r : over]),
+                  r >= 0 ? cheats_row_text(c, r, ru).c_str() : cheats_value_text(over, c.v[over], ru).c_str());
 }
 
 // 01.11.2026 (item 21 review): the top bar's label and its tooltip - the count only of the cheats the game says it does (its
@@ -77,7 +80,11 @@ static std::string over_text(const CheatsFile& c, int i, int over, bool ru) {
 static std::string button_label(const CheatsFile& c, std::string* tip) {
     const int all = cheats_on_count(c), live = cheats_live_count(c);
     std::string lbl = T("Cheats", "Читы"), t;
-    if (c.game.empty()) {
+    if (c.mode) {   // 13.12.2026 (S124): set to the game mode worked in - its settings (mode.cfg)
+        if (all) lbl = strfmt(T("Cheats: mode (%d)", "Читы: режим (%d)"), all);
+        else lbl = T("Cheats: mode", "Читы: режим");
+        t = strfmt(T("The game mode's settings (mode.cfg): %d set", "Настройки режима (mode.cfg): задано %d"), all);
+    } else if (c.game.empty()) {
         t = T("Cheats for the game: no game next to the mods folder", "Читы для игры: рядом с папкой mods нет игры");
     } else if (!all) {
         t = T("Cheats for the game: none set", "Читы для игры: не заданы");
@@ -134,15 +141,28 @@ void App::cheats_sync(bool now) {
     if (!now && t < cheats_poll_at_) return;
     cheats_poll_at_ = t + (show_cheats_ ? 1.0 : 3.0);   // about once a second while the window is open (closed: its button's count)
     const fs::path game = cheats_game_dir(cheats_candidate());
-    if (!cheats_init_ || game != cheats_.game) {
+    // 13.12.2026 (S124, MODES_SPEC 4, S3): set to the game mode worked in - its settings file (the block's "settings", else
+    // mode.cfg) in the format of the game's file, the game's caps kept
+    const fs::path mcfg = cheats_mode_ && mode_on() ? mode_dir_ / u8path(mode_.settings.empty() ? std::string("mode.cfg") : mode_.settings) : fs::path();
+    if (!cheats_init_ || game != cheats_.game || cheats_.mode != !mcfg.empty() || (!mcfg.empty() && mcfg != cheats_.path)) {
         cheats_flush();   // a change not written yet goes where it was made
         cheats_open(cheats_, game);
+        if (!mcfg.empty()) cheats_open_mode(cheats_, mcfg);
         cheats_undo_.clear();   // 01.11.2026 (item 21 review): its steps were of the other file
         cheats_init_ = true;
         cheats_err_.clear();
     } else {
         cheats_poll(cheats_);   // (item 21 review) the keys changed here and not written yet stay as they are (dirty)
     }
+}
+
+// 14.12.2026 (S131): a Ctrl+Z step of this row only - its own key and the key of its end (cheats_edge): a drag across the row's end
+// stays one step
+static bool step_of_row(const std::vector<std::pair<int, float>>& was, int row) {
+    const CheatEdge* e = cheats_edge(row);
+    for (const auto& kv : was)
+        if (kv.first != row && !(e && kv.first == e->key)) return false;
+    return !was.empty();
 }
 
 void App::cheats_set(int i, float v, bool snap) {
@@ -154,7 +174,7 @@ void App::cheats_set(int i, float v, bool snap) {
         CheatStep* last = cheats_undo_.empty() ? nullptr : &cheats_undo_.back();
         if (cheats_batch_ && last) {
             last->was.push_back({i, cheats_.v[i]});
-        } else if (last && last->was.size() == 1 && last->was[0].first == i && g_cheat_defs[i].type == CHEAT_SLIDER && t - last->t < 0.3) {
+        } else if (last && g_cheat_defs[i].type == CHEAT_SLIDER && t - last->t < 0.3 && step_of_row(last->was, i)) {
             last->t = t;
         } else {
             cheats_undo_.push_back(CheatStep{{{i, cheats_.v[i]}}, t});
@@ -164,6 +184,31 @@ void App::cheats_set(int i, float v, bool snap) {
     cheats_.v[i] = v;
     cheats_.dirty[i] = true;   // (item 21 review) only the keys changed here go over the file's values when it is written
     cheats_pend_ = true;
+}
+
+// 14.12.2026 (S131): what a row's control does, as the game's row (main.cpp opt_chz_*): past its end's cut the end's key is set (the
+// row's own value kept), before it the row's value is set and the end's key turned off - one Ctrl+Z step with the row's drag
+void App::cheats_row_set(int i, float v, bool snap) {
+    const std::vector<std::pair<int, float>> w = cheats_row_writes(cheats_, i, v);
+    if (w.size() == 1 && w[0].first == i) {
+        cheats_set(i, w[0].second, snap);
+        return;
+    }
+    const bool batch = !cheats_batch_ && !cheats_undoing_;
+    if (batch) {
+        const double t = ImGui::GetTime();
+        if (!cheats_undo_.empty() && g_cheat_defs[i].type == CHEAT_SLIDER && t - cheats_undo_.back().t < 0.3 && step_of_row(cheats_undo_.back().was, i))
+            cheats_undo_.back().t = t;   // the drag's step goes on
+        else
+            cheats_undo_.push_back(CheatStep{{}, t});
+        cheats_batch_ = true;
+    }
+    for (const auto& kv : w) cheats_set(kv.first, kv.second, snap && kv.first == i);
+    if (batch) {
+        cheats_batch_ = false;
+        if (cheats_undo_.back().was.empty()) cheats_undo_.pop_back();
+        if (cheats_undo_.size() > 200) cheats_undo_.erase(cheats_undo_.begin());
+    }
 }
 
 void App::cheats_undo() {
@@ -184,6 +229,11 @@ void App::cheats_write_tick(double now, bool held) {
     if (cheats_save(cheats_, err)) {
         cheats_writes_++;
         cheats_err_.clear();
+        if (cheats_.mode && mode_on() && mode_.settings.empty()) {   // 13.12.2026 (S124): the mode's block names its settings file
+            mode_.settings = path_u8(cheats_.path.filename());
+            std::string e2;
+            if (!mode_write(mode_dir_, mode_, e2)) cheats_err_ = e2;
+        }
     } else {
         cheats_err_ = err;   // the value stays in the window; the next change tries again
     }
@@ -231,6 +281,7 @@ void App::win_cheats() {
         ImGui::End();
         return;
     }
+    win_esc(show_cheats_);
     win_kept("cheats");
     // 01.11.2026 (item 21 review): its own Ctrl+Z - the last cheat change back (the editors' keys wait meanwhile: editor_keys())
     if (cheats_focus_ && !ImGui::GetIO().WantTextInput && ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_Z)) cheats_undo();
@@ -241,13 +292,48 @@ void App::win_cheats() {
                             ImGuiCol_HeaderActive, ImGuiCol_CheckMark, ImGuiCol_SliderGrab, ImGuiCol_SliderGrabActive};
     for (int k = 0; k < IM_ARRAYSIZE(ids); k++) ImGui::PushStyleColor(ids[k], cols[k][1]);
     const bool ru = g_lang == LANG_RU;
-    const bool have = !cheats_.game.empty(), newer = cheats_.version > 1, can = have && !newer;
+    const bool have = !cheats_.game.empty() || cheats_.mode, newer = cheats_.version > 1, can = have && !newer;   // (S124) a mode's file needs no game
     const ImVec4 warn(0.95f, 0.62f, 0.30f, 1);
     const float fh = ImGui::GetFrameHeight();
     for (int& d : cheats_drawn_) d = 0;
     bool held = false;   // a slider held this frame: written at most 4 times a second
+    // 14.12.2026 (S131, the game's tab has it): Expand all / Collapse all - every group and its finer rows; the label as they were
+    // drawn last frame
+    static int expand_set = -1;   // this frame: 1 open them all, 0 close them all
+    static bool all_open_seen = false;
+    bool all_open = true;
+    // 13.12.2026 (S124, MODES_SPEC 4, S3): working in a game mode - the window writes the player's game (dc_cheats.cfg) or the
+    // mode's settings (mode.cfg: the same keys; they work whatever the player's Cheats on is). S126: no adding up - in the mode the
+    // game puts over them what the player changes in that mode (when the mode lets him); his own game's cheats never
+    if (mode_on()) {
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextUnformatted(T("Write into", "Куда писать"));
+        ImGui::SameLine();
+        if (ImGui::RadioButton(T("My game", "Моя игра"), !cheats_mode_)) {
+            cheats_mode_ = false;
+            cheats_sync(true);
+        }
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", T("The player's cheats: dc_cheats.cfg of the game", "Читы игрока: dc_cheats.cfg игры"));
+        ImGui::SameLine();
+        if (ImGui::RadioButton((T("This mode: ", "Этот режим: ") + mode_.title + "###chmode").c_str(), cheats_mode_)) {
+            cheats_mode_ = true;
+            cheats_sync(true);
+        }
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("%s", T("The mode's settings: mode.cfg in the mode's folder, the same keys.\nThey work whatever the player's Cheats on is.\n"
+                                      "In the mode the game puts over them what the player changes there - kept for that mode\n"
+                                      "(The player may change the cheats, Game modes); his own game's cheats never come in.",
+                                      "Настройки режима: mode.cfg в папке режима, те же ключи.\nДействуют при любом Cheats on игрока.\n"
+                                      "В режиме игра кладёт поверх них то, что игрок меняет в нём, - для этого режима\n"
+                                      "(The player may change the cheats, Game modes); читы его обычной игры туда не идут."));
+    }
     // the top row: Cheats on, the file's folder (01.11.2026 review: its path in the button's tooltip only), Reset all
-    {
+    if (cheats_.mode) {   // (S124) no Cheats on in a mode's file
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextColored(kChText, "%s", T("The mode's settings (mode.cfg)", "Настройки режима (mode.cfg)"));
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("%s", T("On in the mode whatever the player's Cheats on is", "Действуют в режиме при любом Cheats on игрока"));
+    } else {
         const CheatDef& d = g_cheat_defs[CHEAT_ON];
         cheats_drawn_[CHEAT_ON] = 1 | (cheats_.have_caps && !cheats_.caps[CHEAT_ON] ? 2 : 0);
         ImGui::BeginDisabled(!can);
@@ -263,6 +349,10 @@ void App::win_cheats() {
             ImGui::SetTooltip("%s%s", path_u8(cheats_.path).c_str(),
                               cheats_.exists ? "" : T("\nNot there yet: written at the first change", "\nФайла пока нет: запишется при первом изменении"));
     }
+    ImGui::SameLine(0, 18);
+    if (ImGui::Button(all_open_seen ? T("Collapse all###chexp", "Свернуть все###chexp") : T("Expand all###chexp", "Раскрыть все###chexp")))
+        expand_set = all_open_seen ? 0 : 1;
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", T("Opens or closes every section of this window", "Раскрывает или сворачивает все разделы окна"));
     {
         int nch = 0;
         for (int i = 0; i < CHEAT_COUNT; i++) nch += cheats_changed(cheats_, i) && !(g_cheat_defs[i].flags & CHEAT_HIDDEN) ? 1 : 0;
@@ -288,7 +378,7 @@ void App::win_cheats() {
             ImGui::EndPopup();
         }
     }
-    presets_row();   // 12.11.2026 (S41): the presets - the list, Load..., Save..., Delete..., Folder
+    presets_row();   // 12.11.2026 (S41): the presets - the list, Load..., Save..., Delete..., Folder (S126: in This mode - the mode's mode.cfg)
     // one line when something is not as it should be (01.11.2026 review: in orange, what to do)
     ImGui::PushTextWrapPos(0);
     if (!have) {
@@ -301,7 +391,7 @@ void App::win_cheats() {
     } else if (newer) {
         ImGui::TextColored(warn, "%s", T("dc_cheats.cfg is from a newer game version: update the studio to change it",
                                          "dc_cheats.cfg от более новой версии игры: обнови студию, чтобы менять"));
-    } else if (!cheats_.have_caps) {
+    } else if (!cheats_.have_caps && !cheats_.mode) {
         ImGui::TextColored(warn, "%s", T("The game has not reported cheats yet: start it once (older versions ignore them)",
                                          "Игра ещё не сообщила о читах: запусти её один раз (старые версии их не читают)"));
         if (ImGui::IsItemHovered())
@@ -320,7 +410,8 @@ void App::win_cheats() {
     float lw = 0;
     for (int i = 1; i < CHEAT_COUNT; i++) {
         const CheatDef& d = g_cheat_defs[i];
-        if (!(d.flags & CHEAT_HIDDEN)) lw = std::max(lw, label_w(d, cheats_.have_caps && !cheats_.caps[i]) + ((d.flags & CHEAT_MORE) ? ind : 0));
+        if (!(d.flags & (CHEAT_HIDDEN | CHEAT_EDGE)))
+            lw = std::max(lw, label_w(d, cheats_.have_caps && !cheats_.caps[cheats_row_key(cheats_, i)]) + ((d.flags & CHEAT_MORE) ? ind : 0));
     }
     for (int g = 0; g < CHEAT_GROUPS; g++)
         if (g_cheat_groups[g].more_en)
@@ -330,8 +421,9 @@ void App::win_cheats() {
     // parent: the row a finer one multiplies (its total shown), -1 none
     auto row = [&](int i, int parent) {
         const CheatDef& d = g_cheat_defs[i];
-        const bool ch = cheats_changed(cheats_, i), notyet = cheats_.have_caps && !cheats_.caps[i];
-        const int over = cheats_overrider(cheats_, i);   // 01.11.2026 (item 21 review): another row makes it do nothing now
+        // 14.12.2026 (S131): a row at its end (No damage, Always full, Infinite, One hit, Frozen) is changed, the end's key is its key
+        const bool ch = cheats_row_changed(cheats_, i), notyet = cheats_.have_caps && !cheats_.caps[cheats_row_key(cheats_, i)];
+        const int over = cheats_row_overrider(cheats_, i);   // 01.11.2026 (item 21 review): another row makes it do nothing now
         cheats_drawn_[i] = 1 | (notyet ? 2 : 0) | (over >= 0 ? 4 : 0);
         ImGui::PushID(i);
         ImGui::TableNextRow();
@@ -368,26 +460,45 @@ void App::win_cheats() {
                 ImGui::EndCombo();
             }
         } else {
-            const float k = d.pct > 0 ? d.pct : 1.0f;
-            float x = v * k;
-            // whole numbers as its step makes them (halves: one decimal); one typed in (Ctrl+click) or from the file shows its decimals
-            std::string fmt = fabsf(x - roundf(x)) < 0.005f ? "%.0f" : fabsf(x * 10 - roundf(x * 10)) < 0.05f ? "%.1f" : "%.2f";
-            const char* unit = ru ? d.unit_ru : d.unit_en;
-            if (d.pct > 0) fmt += ru ? " %%" : "%%";
-            else if (unit) fmt += " " + esc_pct(unit);   // (item 21 review) "%/s": its '%' is no format
-            // (item 21 review) a row that multiplies another: what both make together
-            if (parent >= 0 && d.pct > 0 && cheats_changed(cheats_, parent))
-                fmt += esc_pct(strfmt(T("  (total %s)", "  (итого %s)"), cheats_value_text(i, v * cheats_.v[parent] / 100.0f, ru).c_str()));
-            // (item 21 review) the wide multipliers logarithmic: 100 % near the middle, not at the left end
-            const ImGuiSliderFlags fl = ImGuiSliderFlags_AlwaysClamp | (d.pct > 0 && d.lo > 0 && d.hi >= d.lo * 10 ? ImGuiSliderFlags_Logarithmic : 0);
-            if (ImGui::SliderFloat("##v", &x, d.lo * k, d.hi * k, fmt.c_str(), fl))
-                cheats_set(i, x / k, !ImGui::TempInputIsActive(ImGui::GetItemID()));   // typed in: as typed
+            // 14.12.2026 (S131, the game's rows): the multipliers shown "x1.5" (pct -0.01), a row's end by its name (No damage, Always
+            // full, Infinite, One hit, Frozen) at the slider's end; the text is cheats_row_text, a number only while typed in
+            const CheatEdge* e = cheats_edge(i);
+            const float k = d.pct < 0 ? -d.pct : d.pct > 0 ? d.pct : 1.0f;
+            const float lo = e && !e->hi ? e->at : d.lo, hi = e && e->hi ? e->at : d.hi;
+            // (item 21 review) the wide multipliers logarithmic: 100 % near the middle, not at the left end; (S131) whichever puts the
+            // default nearer the middle. A range from 0: the log scale starts at half a step, its first quarter-step is the end (0)
+            const float first = lo > 0 ? lo : d.step, m = lo > 0 ? lo : first * 0.5f;
+            const bool lg = d.def > 0 && hi > m &&
+                            std::fabs(std::log(d.def / m) / std::log(hi / m) - 0.5f) < std::fabs((d.def - lo) / (hi - lo) - 0.5f);
+            const float smin = lg && lo <= 0 ? m : lo;
+            const float num = cheats_row_value(cheats_, i);
+            float x = std::max(num, smin) * k;
+            const ImVec2 cp = ImGui::GetCursorScreenPos();
+            const bool typing = ImGui::TempInputIsActive(ImGui::GetID("##v")) ||
+                                (ImGui::GetIO().KeyCtrl && ImGui::IsMouseHoveringRect(cp, ImVec2(cp.x + ImGui::CalcItemWidth(), cp.y + ImGui::GetFrameHeight())));
+            std::string fmt;
+            if (typing) {
+                fmt = d.pct < 0 ? "x%.6g" : d.pct > 0 ? "%.6g%%" : "%.6g";   // the text box takes the number of the format (none - "%f")
+            } else {
+                std::string t = cheats_row_text(cheats_, i, ru);
+                // (item 21 review) a row that multiplies another: what both make together
+                if (parent >= 0 && cheats_changed(cheats_, parent) && !cheats_at_end(cheats_, parent) && !cheats_at_end(cheats_, i))
+                    t += strfmt(T("  (total %s)", "  (итого %s)"), cheats_value_text(i, num * cheats_.v[parent] / 100.0f, ru).c_str());
+                fmt = esc_pct(t);   // its '%' is no format
+            }
+            const ImGuiSliderFlags fl = ImGuiSliderFlags_AlwaysClamp | ImGuiSliderFlags_NoRoundToFormat | (lg ? ImGuiSliderFlags_Logarithmic : 0);
+            if (ImGui::SliderFloat("##v", &x, smin * k, hi * k, fmt.c_str(), fl)) {
+                float p = x / k;
+                if (lg && lo <= 0 && p < first * 0.75f) p = lo;   // the log scale's first quarter-step: the end
+                cheats_row_set(i, p, !ImGui::TempInputIsActive(ImGui::GetItemID()));   // typed in: as typed
+            }
             if (ImGui::IsItemActive()) held = true;
             hov = hov || (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled) && !ImGui::IsItemActive());
         }
         if (over >= 0) ImGui::PopStyleVar();
         ImGui::TableSetColumnIndex(2);
-        if (ch && cheat_reset_button(std::string(T("Back to default: ", "К умолчанию: ")) + cheats_value_text(i, d.def, ru))) cheats_set(i, d.def, false);
+        if (ch && cheat_reset_button(std::string(T("Back to default: ", "К умолчанию: ")) + cheats_value_text(i, d.def, ru)))
+            cheats_row_set(i, d.def, false);   // (S131) its end's key off too
         if (hov) {
             ImGui::BeginTooltip();
             ImGui::PushTextWrapPos(ImGui::GetFontSize() * 30);
@@ -410,7 +521,7 @@ void App::win_cheats() {
         for (int n = 0; n < CHEAT_COUNT; n++) {
             const int i = g_cheat_order[n];
             const CheatDef& d = g_cheat_defs[i];
-            if (d.group != g || (d.flags & (CHEAT_MORE | CHEAT_HIDDEN))) continue;
+            if (d.group != g || (d.flags & (CHEAT_MORE | CHEAT_HIDDEN | CHEAT_EDGE))) continue;   // (S131) an end of a row: no row
             row(i, -1);
             int nk = 0, nch = 0;
             while (n + 1 + nk < CHEAT_COUNT && (g_cheat_defs[g_cheat_order[n + 1 + nk]].flags & CHEAT_MORE)) {
@@ -425,7 +536,10 @@ void App::win_cheats() {
             ImGui::AlignTextToFramePadding();
             const std::string ml = std::string(gd.more_en ? T(gd.more_en, gd.more_ru) : T("More", "Ещё")) + (nch ? strfmt("  (%d)", nch) : std::string()) + "###more";
             if (cheats_open_mask_ >= 0) ImGui::SetNextItemOpen(((cheats_open_mask_ >> 5) & 1) != 0, ImGuiCond_Always);
-            const bool mo = ImGui::TreeNodeEx(ml.c_str(), 0);
+            else if (expand_set >= 0) ImGui::SetNextItemOpen(expand_set != 0, ImGuiCond_Always);   // (S131) Expand all / Collapse all
+            // (S131) open at first when one of them is not at its default, as the game's tab: no value at work out of sight
+            const bool mo = ImGui::TreeNodeEx(ml.c_str(), nch ? ImGuiTreeNodeFlags_DefaultOpen : 0);
+            all_open = all_open && mo;
             if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
                 ImGui::SetTooltip("%s", strfmt(T("Each multiplies %s", "Каждый умножает «%s»"), title_of(d)).c_str());
             if (mo) {
@@ -443,16 +557,21 @@ void App::win_cheats() {
     for (int g = 0; g < CHEAT_GROUPS; g++) {
         int n = 0;
         for (int i = 1; i < CHEAT_COUNT; i++)
-            if (g_cheat_defs[i].group == g && !(g_cheat_defs[i].flags & CHEAT_HIDDEN) && cheats_changed(cheats_, i)) n++;
+            if (g_cheat_defs[i].group == g && !(g_cheat_defs[i].flags & (CHEAT_HIDDEN | CHEAT_EDGE)) && cheats_row_changed(cheats_, i)) n++;
         const char* gname = T(g_cheat_groups[g].name_en, g_cheat_groups[g].name_ru);
         ImGui::PushID(g);
         if (cheats_open_mask_ >= 0) ImGui::SetNextItemOpen(((cheats_open_mask_ >> g) & 1) != 0, ImGuiCond_Always);
-        // (item 21 review) Regina and Weapons open at first (infinite ammo in view)
-        const bool open = ImGui::CollapsingHeader((std::string(gname) + "###grp").c_str(), g <= CHEAT_G_WEAPONS ? ImGuiTreeNodeFlags_DefaultOpen : 0);
+        else if (expand_set >= 0) ImGui::SetNextItemOpen(expand_set != 0, ImGuiCond_Always);   // (S131) Expand all / Collapse all
+        // (item 21 review) Regina and Weapons open at first (infinite ammo in view); 14.12.2026 (S131): Items too - infinite ammo is
+        // the left end of Ammo per pickup now
+        const bool open = ImGui::CollapsingHeader((std::string(gname) + "###grp").c_str(), g <= CHEAT_G_ITEMS ? ImGuiTreeNodeFlags_DefaultOpen : 0);
+        all_open = all_open && open;
         header_count(gname, n, off);
         if (open) table(g);
         ImGui::PopID();
     }
+    all_open_seen = all_open;   // (S131) the button's label next frame
+    expand_set = -1;
     if (off) ImGui::PopStyleVar();
     ImGui::EndChild();
     cheats_write_tick(ImGui::GetTime(), held);
@@ -472,7 +591,10 @@ void App::win_cheats() {
 // file has them (seed cheat.rapid_fire=1 and cheat.enemy_count=9): the window holds those numbers, shown x5 and x10, a preset of
 // the window's cheats takes them (S106 held 2 for 9: shown x3, taken by a preset, put back by Ctrl+Z), kept by a write of another
 // key, every choice of both through the combo's path (cheats_choice_value, cheats_set, the write) written as the game reads it and
-// shown back as that choice, then put back. Report: <shot>.cheats.txt
+// shown back as that choice, then put back. 14.12.2026 (S131, the game's CHEATS tab): the keys that are ends of rows (health,
+// inf_ammo, one_hit, freeze) not drawn, the seed's ends shown by their rows; every end set and left through the row's own path
+// (cheats_row_set) as the game's rows do, the multipliers' "x", a drag out of an end one Ctrl+Z step, All weapons in the game's
+// order. Report: <shot>.cheats.txt
 void App::cheats_probe_tick() {
     if (cheats_probe_ != 1) return;
     static int base = -1, pass = 0, fail = 0, stage = 0;
@@ -602,13 +724,13 @@ void App::cheats_probe_tick() {
         std::string ny, ov;
         for (int i = 0; i < CHEAT_COUNT; i++) {
             const int b = cheats_drawn_[i];
-            if (g_cheat_defs[i].flags & CHEAT_HIDDEN) {
+            if (g_cheat_defs[i].flags & (CHEAT_HIDDEN | CHEAT_EDGE)) {   // (S131) an end of a row: no row of its own
                 wrong += b ? 1 : 0;   // never drawn
                 continue;
             }
             visible++;
             drawn += (b & 1) ? 1 : 0;
-            const bool want = cheats_.have_caps && !cheats_.caps[i];
+            const bool want = cheats_.have_caps && !cheats_.caps[cheats_row_key(cheats_, i)];
             if (b & 2) {
                 notyet++;
                 ny += std::string(" ") + (g_cheat_defs[i].key + 6);
@@ -618,12 +740,19 @@ void App::cheats_probe_tick() {
                 over++;
                 ov += std::string(" ") + (g_cheat_defs[i].key + 6);
             }
-            wrong_over += ((b & 4) != 0) != (cheats_overrider(cheats_, i) >= 0) ? 1 : 0;
+            wrong_over += ((b & 4) != 0) != (cheats_row_overrider(cheats_, i) >= 0) ? 1 : 0;
         }
-        check(drawn == visible && wrong == 0, strfmt("rows drawn %d of %d (cheat.save_any hidden), \"not yet\" chips %d as the caps file says, wrong %d;"
-                                                     " not yet:%s", drawn, visible, notyet, wrong, ny.c_str()));
-        check(over > 0 && wrong_over == 0 && (cheats_drawn_[CHEAT_DMG_TAKEN] & 4) && (cheats_drawn_[CHEAT_REGEN] & 4),
-              strfmt("rows another one overrides (dimmed, the reason in the tooltip) %d, wrong %d:%s", over, wrong_over, ov.c_str()));
+        check(drawn == visible && wrong == 0, strfmt("rows drawn %d of %d (cheat.save_any hidden; health, inf_ammo, one_hit, freeze ends of rows), "
+                                                     "\"not yet\" chips %d as the caps file says, wrong %d; not yet:%s", drawn, visible, notyet, wrong, ny.c_str()));
+        // 14.12.2026 (S131): the seed's health 1 and one_hit 1 are the ends Always full of Regeneration and One hit of Dinosaur health
+        // (not dimmed); Damage taken dimmed by that end, its reason names Regeneration
+        const std::string why = over_text(cheats_, CHEAT_DMG_TAKEN, cheats_row_overrider(cheats_, CHEAT_DMG_TAKEN), g_lang == LANG_RU);
+        check(over > 0 && wrong_over == 0 && (cheats_drawn_[CHEAT_DMG_TAKEN] & 4) && !(cheats_drawn_[CHEAT_REGEN] & 4) &&
+                  !(cheats_drawn_[CHEAT_ENEMY_HP] & 4) && cheats_row_text(cheats_, CHEAT_REGEN, false) == "Always full" &&
+                  cheats_row_text(cheats_, CHEAT_ENEMY_HP, false) == "One hit" && why.find(title_of(g_cheat_defs[CHEAT_REGEN])) != std::string::npos,
+              strfmt("rows another one overrides (dimmed, the reason in the tooltip) %d, wrong %d:%s; Regeneration \"%s\", Dinosaur health \"%s\"; "
+                     "Damage taken: \"%s\"", over, wrong_over, ov.c_str(), cheats_row_text(cheats_, CHEAT_REGEN, false).c_str(),
+                     cheats_row_text(cheats_, CHEAT_ENEMY_HP, false).c_str(), why.c_str()));
         int seen[CHEAT_COUNT] = {}, bad_more = 0;
         bool perm = true;
         for (int n = 0; n < CHEAT_COUNT; n++) {
@@ -749,6 +878,81 @@ void App::cheats_probe_tick() {
         check(same == CHEAT_COUNT && cheats_text(fresh) == t,
               strfmt("round trip: a fresh read has %d of %d values, written again it is the file byte for byte: %s", same, CHEAT_COUNT,
                      cheats_text(fresh) == t ? "yes" : "no"));
+        // 14.12.2026 (S131, the game's CHEATS tab): the ends of rows through the row's own path (cheats_row_set, as its slider and
+        // its reset do) - the end's key set, the row's own value kept, the row shown as the game's menu shows it; a drag out of an
+        // end and on one Ctrl+Z step; typed as shown; All weapons in the game's order. Then every value back (f == 4 starts there)
+        float was[CHEAT_COUNT];
+        memcpy(was, cheats_.v, sizeof was);
+        struct RowEnd {
+            int row;
+            float v;
+            int key;
+            float key_want;
+            int row_key;   // the row's own value checked too (-1: not)
+            float row_want;
+            const char* text;
+        };
+        static const RowEnd ends[] = {
+            {CHEAT_DMG_TAKEN, 50, CHEAT_HEALTH, 0, CHEAT_DMG_TAKEN, 50, "x0.5"},
+            {CHEAT_DMG_TAKEN, 2, CHEAT_HEALTH, 2, CHEAT_DMG_TAKEN, 50, "No damage"},
+            {CHEAT_REGEN, 10.5f, CHEAT_HEALTH, 1, CHEAT_REGEN, 3.5f, "Always full"},
+            {CHEAT_REGEN, 3, CHEAT_HEALTH, 0, CHEAT_REGEN, 3, "3%"},
+            {CHEAT_PICKUP, 150, CHEAT_INF_AMMO, 0, CHEAT_PICKUP, 150, "x1.5"},
+            {CHEAT_PICKUP, 0, CHEAT_INF_AMMO, 1, CHEAT_PICKUP, 150, "Infinite"},
+            {CHEAT_ENEMY_HP, 0, CHEAT_ONE_HIT, 1, -1, 0, "One hit"},
+            {CHEAT_ENEMY_HP, 200, CHEAT_ONE_HIT, 0, CHEAT_ENEMY_HP, 200, "x2"},
+            {CHEAT_ENEMY_SPEED, 0, CHEAT_FREEZE, 1, -1, 0, "Frozen"},
+            {CHEAT_ENEMY_SPEED, 50, CHEAT_FREEZE, 0, CHEAT_ENEMY_SPEED, 50, "x0.5"},
+            {CHEAT_DMG_TAKEN_RAPTOR, 0, CHEAT_DMG_TAKEN_RAPTOR, 0, -1, 0, "No damage"},
+            {CHEAT_PICKUP_HG, 0, CHEAT_PICKUP_HG, 0, -1, 0, "Infinite"},
+            {CHEAT_ENEMY_HP_RAPTOR, 0, CHEAT_ENEMY_HP_RAPTOR, 0, -1, 0, "One hit"},
+            {CHEAT_ENEMY_HP_TREX, 0, CHEAT_ENEMY_HP_TREX, 10, -1, 0, "x0.1"},
+            {CHEAT_DMG_HG, 150, CHEAT_DMG_HG, 150, -1, 0, "x1.5"},
+            {CHEAT_SPAWN, 42, CHEAT_SPAWN, 40, -1, 0, "40%"},
+            {CHEAT_ALL_WEAPONS, 2, CHEAT_ALL_WEAPONS, 2, -1, 0, "Best only"},
+        };
+        int eok = 0;
+        std::string ebad;
+        for (const RowEnd& e : ends) {
+            cheats_row_set(e.row, e.v, true);   // a slider let go there (on its step)
+            cheats_flush();
+            const auto le = lines_of(file_text());
+            const std::string txt = cheats_row_text(cheats_, e.row, false);
+            if (value_in(le, e.key) == strfmt("%.4f", e.key_want) && (e.row_key < 0 || value_in(le, e.row_key) == strfmt("%.4f", e.row_want)) &&
+                txt == e.text)
+                eok++;
+            else
+                ebad += strfmt(" %s<-%s: %s=%s \"%s\";", g_cheat_defs[e.row].key + 6, cheats_num(e.v).c_str(), g_cheat_defs[e.key].key + 6,
+                               value_in(le, e.key).c_str(), txt.c_str());
+        }
+        const int nends = IM_ARRAYSIZE(ends);
+        check(eok == nends, strfmt("the ends of rows as the game's rows set them (No damage, Always full, Infinite, One hit, Frozen; a finer row's 0; "
+                                   "the multipliers' x): %d of %d in the file and shown as wanted%s", eok, nends, ebad.c_str()));
+        cheats_row_set(CHEAT_ENEMY_SPEED, 0, true);   // Frozen
+        cheats_flush();
+        if (!cheats_undo_.empty()) cheats_undo_.back().t -= 1.0;   // set a second ago
+        const size_t n0 = cheats_undo_.size();
+        cheats_row_set(CHEAT_ENEMY_SPEED, 20, true);    // the drag: out of the end
+        cheats_row_set(CHEAT_ENEMY_SPEED, 120, true);   // ... and on
+        const size_t n1 = cheats_undo_.size();
+        cheats_undo();   // Ctrl+Z in the window
+        const auto lz = lines_of(file_text());
+        check(n1 == n0 + 1 && value_in(lz, CHEAT_FREEZE) == "1.0000" && value_in(lz, CHEAT_ENEMY_SPEED) == "50.0000" &&
+                  cheats_row_text(cheats_, CHEAT_ENEMY_SPEED, false) == "Frozen",
+              strfmt("a drag out of Frozen and on: %d Ctrl+Z step; undone - the file freeze %s, enemy_speed %s, the row \"%s\"", (int)(n1 - n0),
+                     value_in(lz, CHEAT_FREEZE).c_str(), value_in(lz, CHEAT_ENEMY_SPEED).c_str(), cheats_row_text(cheats_, CHEAT_ENEMY_SPEED, false).c_str()));
+        float px = -1, pn = -1;
+        const bool pok = cheats_parse(CHEAT_DMG_HG, "x1.5", px) && std::fabs(px - 150) < 1e-3f && cheats_parse(CHEAT_DMG_TAKEN_RAPTOR, "No damage", pn) &&
+                         pn == 0 && cheats_value_text(CHEAT_HEAL, 137.5f, false) == "x1.375";
+        const bool wok = cheats_choice(CHEAT_ALL_WEAPONS, 2) == 1 && cheats_choice(CHEAT_ALL_WEAPONS, 1) == 2 &&
+                         cheats_choice_value(CHEAT_ALL_WEAPONS, 1) == 2 && cheats_choice_value(CHEAT_ALL_WEAPONS, 2) == 1 &&
+                         !strcmp(g_cheat_defs[CHEAT_ALL_WEAPONS].choices_en[1], "Best only");
+        check(pok && wok, strfmt("typed as shown: \"x1.5\" for Handgun damage is %s, \"No damage\" for Damage from raptors %s, a typed 137.5 of "
+                                 "Healing power shown \"%s\"; All weapons in the game's order (Off, Best only, All) with its numbers (2 Best only, "
+                                 "1 All): %s", cheats_num(px).c_str(), cheats_num(pn).c_str(), cheats_value_text(CHEAT_HEAL, 137.5f, false).c_str(),
+                                 wok ? "yes" : "no"));
+        for (int i = 0; i < CHEAT_COUNT; i++) cheats_set(i, was[i], false);   // every value back: the next checks start from them
+        cheats_flush();
         return;
     }
     if (f == 4) {   // a change made outside, as the game's menu or an editor would
@@ -822,6 +1026,8 @@ void App::cheats_probe_tick() {
 // about once a second; the settings and controls into dc_user.cfg while the game is closed, taken at its next start), Save... (what
 // goes in: Cheats, Settings, Controls), Delete... (to the Recycle Bin), Folder (a preset is one file: given to another player as it
 // is). A load keeps what it replaces as the preset "Before the last load" (Load it to go back); its cheats are one Ctrl+Z step.
+// 13.12.2026 (S126): in Cheats' This mode the row works on the mode's mode.cfg - a preset's cheats and settings go in (not the
+// settings all modes share, preset_common_key; never the controls), Save takes the mode's
 static const ImVec4 kPrOk(0.55f, 0.86f, 0.55f, 1.0f), kPrWarn(0.95f, 0.62f, 0.30f, 1.0f);
 
 static bool preset_name_ok(const std::string& name, std::string* why) {
@@ -858,7 +1064,10 @@ static std::string parts_text(int parts) {
     return s.empty() ? std::string(T("nothing", "ничего")) : s;
 }
 
-fs::path App::presets_dir() const { return pr_probe_.empty() ? settings_dir_ / L"presets" : u8path(pr_probe_) / L"presets"; }
+fs::path App::presets_dir() const {
+    if (!presets_at_.empty()) return presets_at_;   // (S126) --modes-probe's own
+    return pr_probe_.empty() ? settings_dir_ / L"presets" : u8path(pr_probe_) / L"presets";
+}
 
 void App::presets_refresh() {
     presets_ = presets_list(presets_dir());
@@ -872,6 +1081,7 @@ bool App::preset_save(const std::string& name, int parts, std::string& msg) {
         msg = why;
         return false;
     }
+    if (cheats_.mode) parts &= ~PRESET_CONTROLS;   // (S126) This mode: the mode's cheats and settings - a mode has no controls
     if (!(parts & (PRESET_CHEATS | PRESET_SETTINGS | PRESET_CONTROLS))) {
         msg = T("Tick what goes in", "Отметь, что сохранить");
         return false;
@@ -886,7 +1096,8 @@ bool App::preset_save(const std::string& name, int parts, std::string& msg) {
     preset_sel_ = name;
     msg = strfmt(T("Saved \"%s\": %s", "Сохранено «%s»: %s"), name.c_str(), parts_text(p.parts).c_str());
     if ((parts & ~p.parts) & (PRESET_SETTINGS | PRESET_CONTROLS))
-        msg += T(" (no settings: the game has no dc_user.cfg yet - start it once)", " (без настроек: у игры ещё нет dc_user.cfg - запусти её один раз)");
+        msg += cheats_.mode ? T(" (no settings: the mode has none of its own yet)", " (без настроек: у режима пока нет своих)")
+                            : T(" (no settings: the game has no dc_user.cfg yet - start it once)", " (без настроек: у игры ещё нет dc_user.cfg - запусти её один раз)");
     return true;
 }
 
@@ -898,8 +1109,12 @@ bool App::preset_load(const std::string& name, int parts, std::string& msg) {
         return false;
     }
     parts &= p.parts;
+    // 13.12.2026 (S126, MODES_SPEC 4): This mode - the mode's mode.cfg: its cheats and settings, never the controls (the player's)
+    const bool mode = cheats_.mode, ctl_left = mode && (parts & PRESET_CONTROLS);
+    if (mode) parts &= ~PRESET_CONTROLS;
     if (!parts) {
-        msg = T("Nothing to load: the preset has none of that", "Нечего загружать: в наборе этого нет");
+        msg = ctl_left ? T("Nothing to load: a mode has no controls (they stay the player's)", "Нечего загружать: у режима нет управления (оно остаётся игрока)")
+                       : T("Nothing to load: the preset has none of that", "Нечего загружать: в наборе этого нет");
         return false;
     }
     cheats_flush();
@@ -923,7 +1138,24 @@ bool App::preset_load(const std::string& name, int parts, std::string& msg) {
         if (cheats_err_.empty()) done.push_back(T("the cheats (the game takes them at once)", "читы (игра берёт их сразу)"));
         else notdone.push_back(T("the cheats: ", "читы: ") + cheats_err_);
     }
-    if (cfgp && game_running_in(cheats_.game)) {
+    if (cfgp && mode) {   // (S126) the settings but the ones all modes share into mode.cfg (the game reads it when the mode is turned on)
+        int changed = 0, skipped = 0;
+        if (preset_apply_mode(cheats_.path, p, changed, skipped, err)) {
+            std::string s = changed ? strfmt(T("the settings - %d line(s) of mode.cfg (the game takes them when the mode is turned on)",
+                                               "настройки - строк mode.cfg: %d (игра возьмёт их при включении режима)"),
+                                             changed)
+                                    : std::string(T("the settings - as they were", "настройки - и так такие"));
+            if (skipped) s += strfmt(T(", %d common to all modes left out", ", общих для всех режимов не взято: %d"), skipped);
+            done.push_back(s);
+            if (changed && mode_on() && mode_.settings.empty()) {   // the mode's block names its settings file (as a write of its cheats)
+                mode_.settings = path_u8(cheats_.path.filename());
+                std::string e2;
+                if (!mode_write(mode_dir_, mode_, e2)) notdone.push_back(e2);
+            }
+        } else {
+            notdone.push_back(T("the settings - ", "настройки - ") + err);
+        }
+    } else if (cfgp && game_running_in(cheats_.game)) {
         notdone.push_back(parts_text(cfgp) + T(" - the game is running: close it and Load again", " - игра запущена: закрой её и загрузи снова"));
     } else if (cfgp) {
         int changed = 0;
@@ -935,6 +1167,7 @@ bool App::preset_load(const std::string& name, int parts, std::string& msg) {
         else
             notdone.push_back(parts_text(cfgp) + " - " + err);
     }
+    if (ctl_left) done.push_back(T("not the controls (a mode has none: they stay the player's)", "без управления (у режима его нет: оно остаётся игрока)"));
     msg.clear();
     if (!done.empty()) {
         msg = strfmt(T("Loaded \"%s\": ", "Загружено «%s»: "), name.c_str());
@@ -963,7 +1196,7 @@ bool App::preset_delete(const std::string& name, std::string& msg) {
 
 void App::presets_row() {
     if (!presets_read_) presets_refresh();
-    const bool can = !cheats_.game.empty() && cheats_.version <= 1;
+    const bool mode = cheats_.mode, can = (!cheats_.game.empty() || mode) && cheats_.version <= 1;   // (S126) This mode: the mode's file needs no game
     const std::string dir = path_u8(presets_dir());
     auto has_name = [&](const std::string& n) {
         for (const std::string& x : presets_)
@@ -973,8 +1206,14 @@ void App::presets_row() {
     ImGui::AlignTextToFramePadding();
     ImGui::TextUnformatted(T("Preset", "Набор"));
     if (ImGui::IsItemHovered())
-        ImGui::SetTooltip(T("Presets: the cheats, the game's settings and its controls under a name, loaded back in one step.\nKept in %s",
-                            "Наборы: читы, настройки и управление игры под именем, загружаются одним шагом.\nЛежат в %s"),
+        ImGui::SetTooltip(mode ? T("Presets: the cheats, the game's settings and its controls under a name.\nIn This mode Load puts a preset's cheats and settings "
+                                   "into the mode's mode.cfg -\nnot the controls (the player's own), nor the settings all modes share (the language, the screen\n"
+                                   "mode and size, the RetroAchievements notices, auto low graphics, the cheats preset); Save takes the mode's.\nKept in %s",
+                                   "Наборы: читы, настройки и управление игры под именем.\nВ This mode Загрузить кладёт читы и настройки набора в mode.cfg режима -\n"
+                                   "без управления (оно игрока) и без настроек, общих для всех режимов (язык, режим и размер экрана,\n"
+                                   "уведомления RetroAchievements, авто-снижение графики, набор читов); Сохранить берёт режима.\nЛежат в %s")
+                               : T("Presets: the cheats, the game's settings and its controls under a name, loaded back in one step.\nKept in %s",
+                                   "Наборы: читы, настройки и управление игры под именем, загружаются одним шагом.\nЛежат в %s"),
                           dir.c_str());
     ImGui::SameLine();
     ImGui::SetNextItemWidth(240);
@@ -1006,15 +1245,18 @@ void App::presets_row() {
     if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
         ImGui::SetTooltip("%s", !can ? T("No game to load into", "Некуда загружать: нет игры")
                                 : preset_sel_.empty() ? T("Pick a preset first", "Сначала выбери набор")
-                                                      : T("The picked preset into the game: the cheats at once, the settings and controls at its next start",
-                                                          "Выбранный набор - в игру: читы сразу, настройки и управление - при следующем запуске"));
+                                : mode ? T("The picked preset into the mode (mode.cfg): its cheats and settings - the game takes them when the mode is turned on",
+                                           "Выбранный набор - в режим (mode.cfg): читы и настройки - игра возьмёт их при включении режима")
+                                       : T("The picked preset into the game: the cheats at once, the settings and controls at its next start",
+                                           "Выбранный набор - в игру: читы сразу, настройки и управление - при следующем запуске"));
     ImGui::SameLine();
     ImGui::BeginDisabled(!can);
     if (ImGui::Button(T("Save...", "Сохранить..."))) open_save();
     ImGui::EndDisabled();
     if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
-        ImGui::SetTooltip("%s", can ? T("The cheats and the game's settings as they are now - a preset", "Читы и настройки игры, как сейчас, - набором")
-                                    : T("No game to take them from", "Неоткуда брать: нет игры"));
+        ImGui::SetTooltip("%s", !can  ? T("No game to take them from", "Неоткуда брать: нет игры")
+                                : mode ? T("The mode's cheats and settings as they are now - a preset", "Читы и настройки режима, как сейчас, - набором")
+                                       : T("The cheats and the game's settings as they are now - a preset", "Читы и настройки игры, как сейчас, - набором"));
     ImGui::SameLine();
     ImGui::BeginDisabled(preset_sel_.empty());
     if (ImGui::Button(T("Delete...", "Удалить..."))) ImGui::OpenPopup("##presetdel");
@@ -1035,7 +1277,8 @@ void App::presets_row() {
 
     if (ImGui::BeginPopup("##presetsave")) {
         if (preset_popup_ == 9) ImGui::CloseCurrentPopup();
-        ImGui::TextUnformatted(T("Save the cheats and the game's settings as a preset", "Сохранить читы и настройки игры набором"));
+        ImGui::TextUnformatted(mode ? T("Save the mode's cheats and settings as a preset", "Сохранить читы и настройки режима набором")
+                                    : T("Save the cheats and the game's settings as a preset", "Сохранить читы и настройки игры набором"));
         ImGui::SetNextItemWidth(280);
         if (ImGui::IsWindowAppearing()) ImGui::SetKeyboardFocusHere();
         const bool enter = ImGui::InputText(T("Name", "Имя"), preset_name_, sizeof preset_name_, ImGuiInputTextFlags_EnterReturnsTrue);
@@ -1044,18 +1287,22 @@ void App::presets_row() {
         ImGui::SameLine();
         ImGui::Checkbox(T("Settings", "Настройки"), &preset_save_parts_[1]);
         if (ImGui::IsItemHovered())
-            ImGui::SetTooltip("%s", T("The game's options (dc_user.cfg): screen, graphics, camera, aim, game.\nNot the gamepad of this PC",
-                                      "Параметры игры (dc_user.cfg): экран, графика, камера, прицел, игра.\nБез геймпада этого ПК"));
+            ImGui::SetTooltip("%s", mode ? T("The mode's settings (its lines of mode.cfg)", "Настройки режима (его строки mode.cfg)")
+                                         : T("The game's options (dc_user.cfg): screen, graphics, camera, aim, game.\nNot the gamepad of this PC",
+                                             "Параметры игры (dc_user.cfg): экран, графика, камера, прицел, игра.\nБез геймпада этого ПК"));
         ImGui::SameLine();
+        ImGui::BeginDisabled(mode);   // (S126) a mode has no controls
         ImGui::Checkbox(T("Controls", "Управление"), &preset_save_parts_[2]);
-        if (ImGui::IsItemHovered())
-            ImGui::SetTooltip("%s", T("Keys and buttons, layouts, the control scheme", "Клавиши и кнопки, раскладки, схема управления"));
+        ImGui::EndDisabled();
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+            ImGui::SetTooltip("%s", mode ? T("A mode has no controls: they stay the player's", "У режима нет управления: оно остаётся игрока")
+                                         : T("Keys and buttons, layouts, the control scheme", "Клавиши и кнопки, раскладки, схема управления"));
         const std::string nm = preset_name_;
         std::string why;
         const bool ok = preset_name_ok(nm, &why);
         const bool exists = ok && has_name(nm);
         const int parts = (preset_save_parts_[0] ? PRESET_CHEATS : 0) | (preset_save_parts_[1] ? PRESET_SETTINGS : 0) |
-                          (preset_save_parts_[2] ? PRESET_CONTROLS : 0);
+                          (preset_save_parts_[2] && !mode ? PRESET_CONTROLS : 0);
         if (!ok) ImGui::TextColored(kPrWarn, "%s", why.c_str());
         else if (exists) ImGui::TextColored(kPrWarn, T("Replaces the preset \"%s\"", "Заменит набор «%s»"), nm.c_str());
         else if (!parts) ImGui::TextColored(kPrWarn, "%s", T("Tick what goes in", "Отметь, что сохранить"));
@@ -1075,37 +1322,50 @@ void App::presets_row() {
         if (!preset_peek_ok_) {
             ImGui::TextColored(kPrWarn, "%s", preset_peek_err_.c_str());
         } else {
-            int nch = 0;
-            for (auto& kv : preset_peek_.cheats) {
+            // 14.12.2026 (S131): counted as the window's rows (cheats_on_count): an end of a row counts as its row
+            CheatsFile pf;
+            for (int i = 0; i < CHEAT_COUNT; i++) pf.v[i] = g_cheat_defs[i].def;
+            for (const auto& kv : preset_peek_.cheats) {
                 const int i = cheats_find(kv.first);
-                if (i > CHEAT_ON && !(g_cheat_defs[i].flags & CHEAT_HIDDEN) && cheats_clamp(i, kv.second, false) != g_cheat_defs[i].def) nch++;
+                if (i >= 0) pf.v[i] = cheats_clamp(i, kv.second, false);
             }
+            const int nch = cheats_on_count(pf);
             static const char* const kNames[3][2] = {{"Cheats", "Читы"}, {"Settings", "Настройки"}, {"Controls", "Управление"}};
+            int common = 0;   // (S126) This mode: the preset's settings all modes share are left out
+            for (const auto& kv : preset_peek_.settings) common += preset_common_key(kv.first) ? 1 : 0;
             for (int k = 0; k < 3; k++) {
-                const bool has = ((preset_peek_.parts >> k) & 1) != 0;
+                const bool has = ((preset_peek_.parts >> k) & 1) != 0, off = mode && k == 2;   // (S126) a mode has no controls
                 std::string lbl = T(kNames[k][0], kNames[k][1]);
-                if (!has) lbl += T(" - not in the preset", " - нет в наборе");
+                if (off) lbl += T(" - a mode has none (the player's own)", " - у режима его нет (оно игрока)");
+                else if (!has) lbl += T(" - not in the preset", " - нет в наборе");
                 else if (k == 0) lbl += strfmt(T(" - %d not at default", " - не по умолчанию: %d"), nch);
+                else if (k == 1 && mode)
+                    lbl += strfmt(T(" - %d line(s) into the mode, %d common to all modes left out", " - строк в режим: %d, общих для всех режимов не взято: %d"),
+                                  (int)preset_peek_.settings.size() - common, common);
                 else lbl += strfmt(T(" - %d line(s)", " - строк: %d"), (int)(k == 1 ? preset_peek_.settings.size() : preset_peek_.controls.size()));
                 lbl += "##pl" + std::to_string(k);
-                ImGui::BeginDisabled(!has);
-                ImGui::Checkbox(lbl.c_str(), &preset_load_parts_[k]);
+                bool no = false;
+                ImGui::BeginDisabled(!has || off);
+                ImGui::Checkbox(lbl.c_str(), off ? &no : &preset_load_parts_[k]);
                 ImGui::EndDisabled();
             }
             int parts = 0;
             for (int k = 0; k < 3; k++)
                 if (preset_load_parts_[k]) parts |= 1 << k;
             parts &= preset_peek_.parts;
+            if (mode) parts &= ~PRESET_CONTROLS;
             if (ImGui::GetTime() >= preset_run_at_) {
                 preset_running_ = game_running_in(cheats_.game);
                 preset_run_at_ = ImGui::GetTime() + 0.5;
             }
             ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + 460);
-            if ((parts & (PRESET_SETTINGS | PRESET_CONTROLS)) && preset_running_)
+            if ((parts & (PRESET_SETTINGS | PRESET_CONTROLS)) && preset_running_ && !mode)
                 ImGui::TextColored(kPrWarn, "%s", T("The game is running: its settings and controls can't be loaded now - close it and Load again (the cheats load now)",
                                                     "Игра запущена: настройки и управление сейчас не загрузить - закрой её и загрузи набор ещё раз (читы загрузятся сразу)"));
-            ImGui::TextDisabled("%s", T("The cheats go at once; the settings and controls - at the game's next start.",
-                                        "Читы - сразу; настройки и управление - при следующем запуске игры."));
+            ImGui::TextDisabled("%s", mode ? T("Into the mode's mode.cfg: the game reads it when the mode is turned on.",
+                                               "В mode.cfg режима: игра читает его при включении режима.")
+                                           : T("The cheats go at once; the settings and controls - at the game's next start.",
+                                               "Читы - сразу; настройки и управление - при следующем запуске игры."));
             ImGui::TextDisabled(T("What is there now is kept as the preset \"%s\".", "Что сейчас - сохранится набором «%s»."), kPresetBefore);
             ImGui::PopTextWrapPos();
             ImGui::BeginDisabled(!parts);

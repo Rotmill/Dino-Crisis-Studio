@@ -9,6 +9,8 @@
 #include <array>
 #include <cctype>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <random>
 #include <sstream>
@@ -56,13 +58,22 @@ void App::reload_room_texts(Loaded& L) {
     RoomEdit& E = L.ed;
     E.texts.clear();
     for (auto& s : L.c.room.strings) E.texts.push_back(s.text);
-    E.texts_orig = E.texts;
-    json j;
-    if (read_json_file(room_mods_dir(*L.c.file) / "texts.json", j) && j.count("texts"))
+    auto lay = [&](const fs::path& p) {   // false - the file is there and does not read
+        std::error_code ec;
+        if (p.empty() || !fs::is_regular_file(p, ec)) return true;
+        json j;
+        if (!read_json_file(p, j) || !j.is_object() || !j.count("texts") || !j["texts"].is_array()) return false;
         for (auto& t : j["texts"]) {
-            const size_t i = t.value("index", (size_t)-1);
-            if (i < E.texts.size() && t.count("text")) E.texts[i] = t["text"].get<std::string>();
+            if (!t.is_object() || !t.count("index") || !t["index"].is_number_integer() || !t.count("text") || !t["text"].is_string()) continue;   // (S182) a wrong type threw
+            const int i = t["index"].get<int>();
+            if (i >= 0 && (size_t)i < E.texts.size()) E.texts[(size_t)i] = t["text"].get<std::string>();
         }
+        return true;
+    };
+    lay(room_under_file(*L.c.file, "texts.json"));   // 13.12.2026 (S124): a game mode - the room's texts as the game has them under it
+    E.texts_orig = E.texts;
+    E.bad[0].clear();
+    if (!lay(room_mods_dir(*L.c.file) / "texts.json")) part_bad(E, 0, "texts.json", std::string());
     E.dirty_texts = false;
     // 01.11.2026: what the work folder holds now - and where the next change starts from (the reload is not a step of undo)
     if (E.hist_on) {
@@ -82,8 +93,17 @@ void App::ensure_edit(Loaded& L) {
     // враги и предметы: файл правок в mods (с копиями и убранными) или как в игре
     E.enemies = L.enemies;
     E.items = L.items;
-    if (read_json_file(md / "enemies.json", j) && j.count("enemies")) E.enemies = j["enemies"];
-    if (read_json_file(md / "items.json", j) && j.count("items")) E.items = j["items"];
+    // 13.12.2026 (S124): a game mode - a file the mode has not got is the game's under it (room_file)
+    std::error_code fec;
+    for (int k = 1; k <= 2; k++) {   // (S182) a file that does not read says so (RoomEdit::bad)
+        const char* name = k == 2 ? "items.json" : "enemies.json";
+        const char* list = k == 2 ? "items" : "enemies";
+        const fs::path p = room_file(*L.c.file, name);
+        E.bad[k].clear();
+        if (!fs::is_regular_file(p, fec)) continue;
+        if (read_json_file(p, j) && j.is_object() && j.count(list) && j[list].is_array()) (k == 2 ? E.items : E.enemies) = j[list];
+        else part_bad(E, k, name, std::string());
+    }
     // скрипт
     E.script.clear();
     {
@@ -93,6 +113,11 @@ void App::ensure_edit(Loaded& L) {
     ScriptImage im;
     std::string err;
     if (script_decompose(L.c.blocks[L.c.room_block].data, L.c.room, im, err)) E.script_orig = script_to_text(im, L.c.file->stem);
+    {   // (S124) a game mode: the script as the game has it under the mode is the room's "as in the game"
+        Bytes b;
+        const fs::path u = room_under_file(*L.c.file, "script.txt");
+        if (!u.empty() && read_file(u, b)) E.script_orig.assign(b.begin(), b.end());
+    }
     if (E.script.empty()) E.script = E.script_orig;
     E.pieces = room_pieces(L.c, E.script);   // 06.10.2026: placed pieces - from the script text (saved edits count)
     E.pieces_src = E.script;
@@ -105,6 +130,11 @@ void App::ensure_edit(Loaded& L) {
     E.dirty_texts = E.dirty_enemies = E.dirty_items = E.dirty_script = E.dirty_pieces = E.dirty_cams = false;
     E.dirty_coll = E.dirty_steps = E.dirty_ccam = E.dirty_lights = E.dirty_polys = false;
     E.msg.clear();
+    for (const std::string& b : E.bad)   // (S182) a file of the mod that does not read: said at once, over its page while it is so
+        if (!b.empty()) {
+            say_no(E, b);
+            break;
+        }
     // 01.11.2026 (STUDIO_REVIEW_1101 4.1): a script.txt of a newer Studio - this one may read it wrong or not at all; review:
     // the scenario and the pieces keep it as it is (a line over them says so), its text still edits
     E.script_newer = E.script != E.script_orig && script_text_format(E.script) > kScriptTextFormat;
@@ -121,6 +151,23 @@ bool App::save_edit(Loaded& L, int what, bool build) {
     const fs::path md = room_mods_dir(f);
     std::error_code ec;
     if (what != 7) fs::create_directories(md, ec);   // (S22g) the camera collision goes into collision\, not rooms\<room>
+    std::string bak, bad;   // bad - what was said of the file there (again when the new one is not written)
+    fs::path bad_p;
+    if (what >= 0 && what < 10 && !E.bad[what].empty()) {   // 22.12.2026 (S182): the file there did not read - aside, nothing of it lost
+        static const char* const files[10] = {"texts.json", "enemies.json", "items.json", "", "cameras.json", "collision.json", "footsteps.json", "", "lights.json",
+                                              "polygon_uv.json"};
+        fs::path p = md / files[what];
+        if (what == 6 && !fs::exists(p, ec)) p = md / "triggers.json";
+        if (*files[what] && fs::exists(p, ec)) {
+            bak = put_aside(p);
+            if (bak.empty()) {
+                E.msg = "Not saved: " + path_u8(p.filename()) + " does not read and cannot be put aside";
+                return false;
+            }
+            bad_p = p;
+        }
+        bad.swap(E.bad[what]);
+    }
     bool ok = true;
     if (what == 0) {
         json arr = json::array();
@@ -128,13 +175,13 @@ bool App::save_edit(Loaded& L, int what, bool build) {
         json j = {{"format", "dc-texts-1"}, {"room", f.stem},
                   {"about", "Texts of the room. \\n = new line, {#N} = game glyph N, {XXXX} = control code. Any length: the script is rebuilt."},
                   {"texts", arr}};
-        ok = write_text(md / "texts.json", j.dump(1));
+        ok = write_text(md / "texts.json", j.dump(1), WF_DISK);
     } else if (what == 1 || what == 2) {
         const bool it = what == 2;
         json j = it ? room_items_json(L.c) : room_enemies_json(L.c);
         // 01.11.2026: an enemy the scenario moved keeps the panel's own place in the file (the build takes the scenario's)
         j[it ? "items" : "enemies"] = it ? E.items : enemies_panel(E);
-        ok = write_text(md / (it ? "items.json" : "enemies.json"), j.dump(1));
+        ok = write_text(md / (it ? "items.json" : "enemies.json"), j.dump(1), WF_DISK);
     } else if (what == 3) {
         std::vector<ScriptAtom> atoms;
         ScriptImage im;
@@ -148,16 +195,39 @@ bool App::save_edit(Loaded& L, int what, bool build) {
             E.msg = std::string(T("Not saved: ", "Не сохранено: ")) + err;
             return false;
         }
-        if (E.script == E.script_orig) fs::remove(md / "script.txt", ec);
-        else ok = write_text(md / "script.txt", E.script);
+        ok = E.script == E.script_orig ? remove_gone(md / "script.txt") : write_text(md / "script.txt", E.script, WF_DISK);
     } else if (what == 4) ok = cams_save(L, md);   // 01.11.2026 (4.2.12): cameras.json
     else if (what == 5 || what == 6) ok = coll_save(L, md, what == 6);   // 01.11.2026 (4.2.13): collision.json, footsteps.json
     else if (what == 7) ok = ccam_save(L);   // 08.11.2026 (S22g): collision\<its name>.obj of the work package
-    else if (what == 8) ok = lights_save(L, md);   // 09.11.2026 (S32): lights.json
+    else if (what == 8) {   // 09.11.2026 (S32): lights.json
+        ok = lights_save(L, md);
+        // 21.12.2026 (S177, the game session for the player: ten rooms with his lights and no light map - "somewhere the maps are not
+        // baked, though they were re-baked many times"): the lights Save wrote get their map for the game, asked on the room's Light
+        // sources page (lights_bake_row: now when it shows, else when it shows next; a map the view leaves before its bake ends still
+        // finishes and is written). DCME_MAP_ON_SAVE=0 - as before (Bake lights, Bake all lights)
+        static const int on_save = [] {
+            const char* e = std::getenv("DCME_MAP_ON_SAVE");
+            return e && *e == '0' ? 0 : 1;
+        }();
+        if (ok && on_save && look_probe_.empty() && lights_probe_.empty() && fs::is_regular_file(md / "lights.json", ec))
+            lm_want_.insert(L.c.file);
+    }
     else if (what == 9) ok = polys_save(L, md);    // 10.11.2026 (S37): polygon_uv.json
-    if (!ok) { E.msg = T("Cannot write to the mods folder", "Не пишется в папку mods"); return false; }
+    if (!ok) {
+        if (!bad.empty()) {   // (S182, the review) the old file back in its place: it was the only one
+            put_back(bad_p, bak);
+            E.bad[what].swap(bad);
+        }
+        E.msg = "Not saved: the file does not go into " + path_u8(md) + " (the disk is full, or the file is held by another program)";
+        return false;
+    }
     edit_saved(L, what);
     E.msg = build ? T("Saved to mods, building...", "Сохранено в mods, сборка...") : T("Saved to mods", "Сохранено в mods");
+    if (!bak.empty()) E.msg += "; the old file did not read: kept as " + bak;
+    if (what == 8 && E.lights_clash) {   // 27.12.2026 (S204): lights_poll
+        E.lights_clash = false;
+        E.msg += "; the numbers changed outside the studio too are yours now";
+    }
     if (build) start_convert();
     return true;
 }
@@ -176,14 +246,27 @@ void App::revert_edit(Loaded& L, int what, bool build) {
                             T("Footsteps as in the game", "звук шагов как в игре"), "Camera collision as in the game",
                             "Light sources as in the game", "Polygon textures as in the game"};
     if (what == 7) ccam_remove(L);   // 08.11.2026 (S22g): its file is in collision\ of the work package, not in rooms\<room>
-    else fs::remove(md / files[what], ec);
-    if (what == 6) fs::remove(md / "triggers.json", ec);   // (4.2.13) the old name of footsteps.json the build still reads
+    else if (!remove_gone(md / files[what]) || (what == 6 && !remove_gone(md / "triggers.json"))) {   // (4.2.13) triggers.json: the old name of footsteps.json the build still reads
+        E.msg = std::string("Not reverted: ") + files[what] + " is held by another program";   // (S182, the review) said gone, it was still built
+        return;
+    }
+    if (what == 8) {
+        fs::remove(md / "light.dclm", ec);   // (S182) its light map goes with it
+        fs::remove(md / "shade.dcao", ec);   // (S199) and its contact shadows
+    }
+    E.bad[what].clear();
     if (what == 0) E.texts = E.texts_orig;
     else if (what == 1) {
         E.enemies = L.enemies;
+        json j;   // 13.12.2026 (S124): a game mode - as the game has it under the mode
+        if (read_json_file(room_under_file(*L.c.file, "enemies.json"), j) && j.count("enemies")) E.enemies = j["enemies"];
         E.scn_mirror.clear();
         if (E.scn_im_ok) scenario_view_sync(L);    // an enemy the scenario moves stands there again
-    } else if (what == 2) E.items = L.items;
+    } else if (what == 2) {
+        E.items = L.items;
+        json j;   // (S124)
+        if (read_json_file(room_under_file(*L.c.file, "items.json"), j) && j.count("items")) E.items = j["items"];
+    }
     else if (what == 4) E.cams = E.cams_orig;   // 01.11.2026 (4.2.12)
     else if (what == 5) E.coll = E.coll_orig;   // 01.11.2026 (4.2.13)
     else if (what == 6) E.steps = E.steps_orig;
@@ -192,7 +275,10 @@ void App::revert_edit(Loaded& L, int what, bool build) {
         E.lights = E.lights_orig;
         E.look = E.look_orig;
     }
-    else if (what == 9) E.polys.clear();            // 10.11.2026 (S37)
+    else if (what == 9) {                            // 10.11.2026 (S37)
+        E.polys.clear();
+        if (mode_on()) polys_load(L);                // 13.12.2026 (S124): a game mode - the ones the game has under the mode
+    }
     else {
         E.script = E.script_orig;
         E.script_newer = false;
@@ -229,9 +315,17 @@ void App::edit_bar(Loaded& L, int what, bool dirty) {
     // 16.11.2026 (S70, the audit's B13): and what its To last save takes back
     revert_saved_decl(dirty, "The changes of this part of the room since the last save go.", [this, &L, what] { edit_to_saved(L, what); });
     if (what == 3) script_newer_line(L.ed);
-    if (!L.ed.msg.empty() && (what == 0 || what == 3 || what >= 4)) {
+    if (what >= 0 && what < 10 && !L.ed.bad[what].empty()) {   // (S182) its file in the mod does not read
         ImGui::PushTextWrapPos(0);
-        ImGui::TextDisabled("%s", L.ed.msg.c_str());
+        ImGui::TextColored(ImVec4(1.0f, 0.65f, 0.3f, 1), "%s", L.ed.bad[what].c_str());
+        ImGui::PopTextWrapPos();
+    }
+    if (!L.ed.msg.empty() && (what < 0 || what >= 10 || L.ed.msg != L.ed.bad[what]) && (what == 0 || what == 3 || what >= 4)) {
+        const bool no = L.ed.msg.rfind("Not ", 0) == 0 || L.ed.msg.rfind("Cannot ", 0) == 0 ||   // (S182) what did not go is orange
+                        (!L.ed.msg_no.empty() && L.ed.msg == L.ed.msg_no);                       // (S204) and what say_no says, as over the view
+        ImGui::PushTextWrapPos(0);
+        if (no) ImGui::TextColored(ImVec4(1.0f, 0.65f, 0.3f, 1), "%s", L.ed.msg.c_str());
+        else ImGui::TextDisabled("%s", L.ed.msg.c_str());
         ImGui::PopTextWrapPos();
     }
 }
@@ -247,27 +341,6 @@ bool App::save_button(int n, const std::string& names) {
                                      names).c_str()
                                   : T("Every change is saved", "Все правки сохранены"));
     return r && n > 0;
-}
-
-bool App::reset_button(const char* id, bool on, const std::string& what, const char* note) {
-    bool go = false;
-    ImGui::PushID(id);
-    ImGui::BeginDisabled(job_ != nullptr || !on);
-    if (ImGui::Button(T("Revert to game...", "Сбросить как в игре..."))) ImGui::OpenPopup("reset");
-    ImGui::EndDisabled();
-    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
-        ImGui::SetTooltip("%s", on ? what.c_str() : T("As in the game already", "Уже как в игре"));
-    if (ImGui::BeginPopup("reset")) {
-        ImGui::TextUnformatted(what.c_str());
-        if (!note) ImGui::TextDisabled("%s", T("Undo brings it back.", "Undo вернёт."));
-        else if (*note) ImGui::TextDisabled("%s", note);   // 08.11.2026 (S23): Replace's files - from the Recycle Bin, not by Undo
-        if (ImGui::Button(T("Revert", "Сбросить"))) { go = true; ImGui::CloseCurrentPopup(); }
-        ImGui::SameLine();
-        if (ImGui::Button(T("Cancel", "Отмена"))) ImGui::CloseCurrentPopup();
-        ImGui::EndPopup();
-    }
-    ImGui::PopID();
-    return go;
 }
 
 std::string reset_text(bool have, const char* file) {
@@ -378,14 +451,16 @@ void App::view_script(const FileContent& c) {
 static int jint(const json& e, const char* k, int def = 0) { return e.count(k) && e[k].is_number() ? e[k].get<int>() : def; }
 
 // 06.10.2026: a new enemy is a plain ACTOR record (op 20) whatever its model came from (a roster or follower record): its
-// kind, model and motions, a place of its own, hunting (ai 1), its own death flag (make_new) - the build writes it so
+// kind, model and motions, a place of its own, its own death flag (make_new) - the build writes it so. 14.12.2026 (S132, the
+// player: "all the dinosaurs added through the studio know about Regina when you come into the room; by default they should
+// not know"): ai 0 - unaware at first, as the game's own (it was ai 1, hunting at once)
 static void enemy_as_actor(json& c) {
     if (c.value("op", std::string("20")) == "20") return;
     json n;
     for (const char* k : {"kind", "kind_name", "variant", "model", "motions", "species", "copy_of"})
         if (c.count(k)) n[k] = c[k];
     n["op"] = "20";
-    n["ai"] = 1;
+    n["ai"] = 0;
     n["hp"] = 0;
     n["death_flag"] = 0;
     n["x"] = jint(c, "x"); n["y"] = jint(c, "y"); n["z"] = jint(c, "z"); n["rotation"] = jint(c, "rotation");
@@ -457,9 +532,9 @@ std::set<int> App::flags_used(bool enemy) {
         // 10.10: mods or the package the studio works in; 01.11.2026: and every other package, on or off - two packages never
         // give one flag (killed in one, the other's enemy would never come; it looked at the work folder only)
         std::vector<fs::path> roots = {work_root() / "rooms", mods_root() / "rooms"};
-        if (!set_.mods.empty())   // a package: a folder of mods with mod.json (packs.h; the list of the packages window may be old)
+        if (!set_.mods.empty())   // a package (packs.h pack_folder; the list of the packages window may be old)
             for (auto& d : fs::directory_iterator(mods_root(), ec))
-                if (d.is_directory(ec) && fs::is_regular_file(d.path() / "mod.json", ec)) roots.push_back(d.path() / "rooms");
+                if (d.is_directory(ec) && pack_folder(d.path())) roots.push_back(d.path() / "rooms");
         std::sort(roots.begin(), roots.end());
         roots.erase(std::unique(roots.begin(), roots.end()), roots.end());
         for (const fs::path& rooms : roots) {
@@ -644,6 +719,10 @@ std::vector<App::EnemyLook> App::enemy_looks() {
 // take a look with a role: the room's own model and motions when they serve (a fighter needs a full set), else the look's
 // full set from the room that has it (the build puts it into the memory for mods)
 void App::enemy_apply_look(Loaded& L, json& e, const EnemyLook& l, bool enemy, int variant) {
+    // 14.12.2026 (S132): a fighter that stays a fighter of the same kind keeps its start (the raptor's Start: unaware / knows at
+    // once; a game record's own number); else a fighter starts unaware (ai 0), as the game's own
+    const bool keep_ai = jint(e, "kind", -1) == l.kind && e.count("ai") && e["ai"].is_number() && !(jint(e, "ai") & 0x80);
+    const int was_ai = jint(e, "ai");
     e["kind"] = l.kind;
     e["kind_name"] = l.full->kind_name;
     const json* own = nullptr;
@@ -668,14 +747,16 @@ void App::enemy_apply_look(Loaded& L, json& e, const EnemyLook& l, bool enemy, i
         e["variant"] = l.full->variant;
         e.erase("role");
     } else if (l.kind == 2) {
-        e["ai"] = enemy ? 1 : 0x80;                          // hunting / the script moves it
+        e["ai"] = enemy ? (keep_ai ? was_ai : 0) : 0x80;     // unaware at first (S132) or its own start / the script moves it
         e["variant"] = variant;
         e["role"] = enemy ? "enemy" : "scene";
     } else {
-        // 06.10.2026: the other dinosaurs keep the behaviour number and variant of the room they come from; the script
-        // takes over with bit 0x80, as with the raptor
+        // 06.10.2026: the other dinosaurs keep the variant of the room they come from; the script takes over with bit 0x80
+        // (the behaviour number of that room under it), as with the raptor. 14.12.2026 (S132): a fighter starts with ai 0 as
+        // most of the game's own (the compsognathi 14 of 17, the pteranodons all 11, the T-rex 5 of 12; the compsognathus's code
+        // reads 0 and 1 alike, the T-rex's of stage 4 only the bit 0x80), or keeps its own while it stays a fighter of its kind
         const int sai = l.full->ai >= 0 ? l.full->ai : 1;
-        e["ai"] = enemy ? (sai & 0x7F) : (sai | 0x80);
+        e["ai"] = enemy ? (keep_ai ? was_ai : 0) : (sai | 0x80);
         e["variant"] = l.full->variant;
         e["role"] = enemy ? "enemy" : "scene";
     }
@@ -697,6 +778,19 @@ int App::enemy_role(Loaded& L, const json& e) {
     for (auto& s : lib_.species)
         if (!s.actor.empty() && s.kind == jint(e, "kind") && s.key == rkey && s.look == rlook) full = std::max(full, s.nmot);
     return rmot * 2 < full ? 2 : 0;
+}
+
+// 14.12.2026 (S132, the player: "AI 0, 1, 2 - write what they are: its state? it attacks, it walks around, it just has not
+// noticed, a calm state... label them instead of AI 1, AI 2"): a raptor's start (the record's ai) by what it does. The game's
+// code (SLUS): 0 - sub 1, it stands (motion 0), its sight and hearing each frame; 1 - sub 0x19, it comes for Regina at once;
+// 2 - sub 0x1A, it plays motion 2 with its own sight and hearing each frame (func_80039930: 2-5 m, in front, past walls), then
+// sub 0x1B (motions 3 and 18, sound 63) and on into sub 0x19 or the other chase states. In the game only ST30A's raptor (s08,
+// a scene with people) has 2; motion 2 is not checked in other rooms, so 2 is kept, not offered. Another number: the game's own
+static std::string raptor_start_name(int ai) {
+    static const char* sn[3][2] = {{"calm, unaware", "спокоен, не заметил"}, {"knows, attacks", "знает, нападает"},
+                                   {"busy (game's scene)", "занят (сцена игры)"}};
+    if (ai >= 0 && ai <= 2) return T(sn[ai][0], sn[ai][1]);
+    return strfmt(T("game's own (ai %d)", "свой из игры (ai %d)"), ai);
 }
 
 void App::enemy_look_role(Loaded& L, json& e, bool& changed) {
@@ -794,6 +888,33 @@ void App::enemy_look_role(Loaded& L, json& e, bool& changed) {
             if (ImGui::IsItemHovered())
                 ImGui::SetTooltip("%s", T("Calm: never leaps. Normal: leaps now and then. Fierce: leaps often.",
                                           "Спокойный: не прыгает. Обычный: иногда прыгает. Яростный: прыгает часто."));
+            // 14.12.2026 (S132, the player: "set their starting behaviour: do they know about you at once or not; by default they
+            // should not know - only when you come near or into their sight do they see you and chase, or hear you"): the raptor's
+            // start, the record's ai, named by what it does (raptor_start_name); the distances as the main session measured them
+            // in the game (14.12). Offered: calm and knows; the game's own number (ST30A's 2) shown and kept, not offered
+            const int ai = jint(e, "ai");
+            ImGui::SetNextItemWidth(175);
+            if (ImGui::BeginCombo(T("start", "в начале"), raptor_start_name(ai).c_str())) {
+                for (int k = 0; k < 2; k++)
+                    if (ImGui::Selectable(raptor_start_name(k).c_str(), k == ai) && k != ai) { e["ai"] = k; changed = true; }
+                if (ai != 0 && ai != 1) ImGui::Selectable(raptor_start_name(ai).c_str(), true);   // the game's own, kept
+                ImGui::EndCombo();
+            }
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip("%s", T("What it does when Regina comes in.\nCalm, unaware, as the game's own raptors: it stands "
+                                          "until it sees or hears her. In front of it it notices her standing within 2.5-3.5 m, "
+                                          "walking within 5 m, running or shooting within 7 m; behind it or past a wall, closer. A "
+                                          "hit wakes it at once.\nKnows, attacks: it comes for her from anywhere in the room at once."
+                                          "\nBusy (game's scene): in the game only the raptor of ST30A's scene has it - it plays its "
+                                          "own motion until it sees or hears her, then comes for her (by the game's code; not "
+                                          "checked in the game). It is kept, not offered to other raptors.",
+                                          "Что он делает, когда Регина входит.\nСпокоен, не заметил, как рапторы игры: стоит, пока "
+                                          "не увидит или не услышит её. Перед собой замечает стоящую ближе 2,5-3,5 м, идущую ближе "
+                                          "5 м, бегущую или стреляющую ближе 7 м; сзади или за стеной - ближе. Попадание будит "
+                                          "сразу.\nЗнает, нападает: сразу идёт к ней из любой точки комнаты.\nЗанят (сцена игры): "
+                                          "в игре он только у раптора сцены ST30A - играет своё движение, пока не увидит или не "
+                                          "услышит её, потом идёт к ней (по коду игры; в игре не проверено). Остаётся как есть, "
+                                          "другим рапторам не предлагается."));
         }
     }
 }
@@ -858,7 +979,10 @@ std::vector<std::string> App::entry_titles(Loaded& L, const json& arr, int what)
 // tooltip of the line and of the (?) at its end
 void hint_line(const char* line, const char* all) {
     ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyle().Colors[ImGuiCol_TextDisabled]);
-    ImGui::TextWrapped("%s", line);
+    // (S187) the line wraps before the (?): a line as wide as the panel put it past the edge
+    ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + std::max(60.0f, ImGui::GetContentRegionAvail().x - ImGui::CalcTextSize("(?)").x - ImGui::GetStyle().ItemSpacing.x));
+    ImGui::TextUnformatted(line);
+    ImGui::PopTextWrapPos();
     const bool hov = ImGui::IsItemHovered();
     ImGui::SameLine();
     ImGui::TextUnformatted("(?)");
@@ -1014,9 +1138,11 @@ void App::placement_panel(Loaded& L, bool items) {
     json& arr = items ? E.items : E.enemies;
     edit_bar(L, items ? 2 : 1, items ? E.dirty_items : E.dirty_enemies);
     hint_line(T(move_hint(true, true, nullptr, "add here").c_str(), "Правая кнопка: добавить. Тянуть: двигать. Q/E: поворот."), edit_help(false));
+    room_add_row(L, items ? 1 : 0);   // (S187)
     bool changed = false;
     int copy_from = -1;
     const std::string add_no = add_why(L, items ? 1 : 0);   // 01.11.2026: the room takes no more (its limits)
+    const std::string add_no_q = items ? add_no : add_why(L, 0, false, nullptr, true);   // 14.12.2026 (S133): a dinosaur's copy (the queue)
     // 01.11.2026 (review): a row - the record's title as the view names it; what it is dim on the right (New, Removed, Roster,
     // Follows; their tooltips); an enemy's role by the colour of its mark (a square). The record of the pick is the one open
     // (another pick opens its own, closes the rest); the row under the mouse shows its mark yellow in the view, the row of the
@@ -1184,6 +1310,20 @@ void App::placement_panel(Loaded& L, bool items) {
                     if (e.count("rotation")) ImGui::SameLine(0, 16);
                     ImGui::TextDisabled("%s", strfmt(T("slot %d", "слот %d"), jint(e, "slot")).c_str());
                     if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", T("Its place among the room's actors in the game", "Его место среди актёров комнаты в игре"));
+                } else if (!items && added) {   // 14.12.2026 (S133): a new dinosaur over the room's 10 actor slots - the creature queue
+                    const RoomLimits lim = room_limits(L);
+                    for (size_t q = 0; q < lim.qholders.size(); q++) {
+                        if (lim.qholders[q].en != (int)i) continue;
+                        if (e.count("rotation")) ImGui::SameLine(0, 16);
+                        ImGui::TextDisabled("%s", strfmt(T("in the queue: %d of %d", "в очереди: %d из %d"), (int)q + 1, (int)lim.qholders.size()).c_str());
+                        if (ImGui::IsItemHovered())
+                            ImGui::SetTooltip("%s", T("Over the room's 10 actor slots: it comes in when a slot is free (at the entry,\n"
+                                                      "or when another one dies). Only a game with the creature queue lets it in\n"
+                                                      "(not Dino Crisis ME 1.08 or older)",
+                                                      "Сверх 10 слотов актёров комнаты: выходит, когда слот свободен (при входе\n"
+                                                      "или когда другой погибает). Его впускает только игра с очередью существ\n"
+                                                      "(не Dino Crisis ME 1.08 и раньше)"));
+                    }
                 }
                 // 06.10.2026 (player: "sort the enemies by what they are: a scene one, or a mob you fight and can kill; there are
                 // two raptors that even look different - that is all the kinds; the variants into one plain choice, like hidden
@@ -1212,10 +1352,11 @@ void App::placement_panel(Loaded& L, bool items) {
                     if (flag_pick(T("death flag", "флаг смерти"), k, 4, 4, 0, 220)) { e["death_flag"] = k % 1000; changed = true; }
                 }
             }
-            ImGui::BeginDisabled(!add_no.empty());
+            const std::string& dup_no = !items && enemy_rec_queueable(e) ? add_no_q : add_no;   // 14.12.2026 (S133): the queue
+            ImGui::BeginDisabled(!dup_no.empty());
             if (ImGui::Button(T("Duplicate", "Дублировать"))) copy_from = (int)i;
             ImGui::EndDisabled();
-            if (!add_no.empty() && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ImGui::SetTooltip("%s", add_no.c_str());
+            if (!dup_no.empty() && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ImGui::SetTooltip("%s", dup_no.c_str());
             ImGui::SameLine();
             if (added) {
                 if (ImGui::Button(T("Delete", "Удалить"))) { arr.erase(arr.begin() + (long)i); changed = true; ImGui::Unindent(8); ImGui::PopID(); break; }
@@ -1314,7 +1455,7 @@ static void pieces_sync(json& pcs, int lead) {
 
 // 01.11.2026: the pieces are of the script text: changed elsewhere (scenario, text, undo) - read from it again; a piece
 // edited here goes into the script at once (Save to mods of the pieces, of the scenario and of the script are one file)
-static void pieces_fresh(Loaded& L) {
+void pieces_fresh(Loaded& L) {   // (S193) ui_ride.cpp too
     RoomEdit& E = L.ed;
     if (E.pieces_src == E.script) return;
     E.pieces = room_pieces(L.c, E.script);
@@ -2537,6 +2678,90 @@ void App::room_mesh(Loaded& L, bool keep_view) {
     view_gen_ = v3d_.mesh_gen();    // while the view shows them
 }
 
+// 21.12.2026 (S176, the game session from his slot 8: in ST206 the box he pushed left a dark baked patch where it had stood):
+// the game draws the receiver of each of its pairs DC_ROOM_SUBST "receiver=source" with the source's model and the source's
+// map (DC_ROOM_SUBST_WHOLE, DC_ROOM_SUBST_STUDIO_MAP), so the source's map is the receiver's too. Here - the geometry (bake_sig)
+// of the groups that move in the receivers of room st: their story file calls them "moves", their display bake's "groups" holds
+// their geometry. The pairs as the game has them: RoomBake\game\dc_env.txt holds the dev's keys (none there - the game's own
+// "ST206=ST107", pt_renderer.c rsub_env; "0" - none); none while DC_ROOM_SUBST_WHOLE or DC_ROOM_SUBST_STUDIO_MAP is 0 there (the
+// receivers draw their own static with their own maps then). rooms: the receivers some group moves in ("ST206")
+static std::set<uint32_t> shared_map_moving_sigs(const fs::path& bd, const std::string& st, std::string& rooms) {
+    std::set<uint32_t> out;
+    rooms.clear();
+    if (bd.empty() || st.empty()) return out;
+    std::map<std::string, std::string> keys;
+    Bytes eb;
+    if (read_file(bd / "game" / "dc_env.txt", eb)) {
+        std::string line;
+        auto take = [&]() {
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            const size_t eq = line.find('=');
+            if (!line.empty() && line[0] != '#' && eq != std::string::npos && eq > 0) keys[line.substr(0, eq)] = line.substr(eq + 1);
+            line.clear();
+        };
+        for (uint8_t c : eb) {
+            if (c == '\n') take();
+            else line += (char)c;
+        }
+        take();
+    }
+    auto off = [&](const char* k) {
+        const auto it = keys.find(k);
+        return it != keys.end() && !it->second.empty() && it->second[0] == '0';
+    };
+    if (off("DC_ROOM_SUBST_WHOLE") || off("DC_ROOM_SUBST_STUDIO_MAP")) return out;
+    const auto ek = keys.find("DC_ROOM_SUBST");
+    const std::string e = ek != keys.end() ? ek->second : std::string("ST206=ST107");
+    if (e == "0") return out;
+    auto up = [](std::string s) {
+        for (char& c : s) c = (char)toupper((unsigned char)c);
+        return s;
+    };
+    const std::string src = up("ST" + st);
+    std::vector<std::string> recv;
+    size_t p = 0;
+    for (int pairs = 0; p < e.size() && pairs < 16;) {   // as rsub_env reads them: "a=b" pairs by , or ; (spaces between)
+        while (p < e.size() && (e[p] == ' ' || e[p] == ',' || e[p] == ';')) p++;
+        size_t q = p;
+        while (q < e.size() && e[q] != '=' && e[q] != ',' && e[q] != ';') q++;
+        if (q >= e.size() || e[q] != '=') {
+            p = q;
+            continue;
+        }
+        const std::string d = up(e.substr(p, q - p));
+        size_t r = ++q;
+        while (r < e.size() && e[r] != ',' && e[r] != ';' && e[r] != ' ') r++;
+        const std::string s = up(e.substr(q, r - q));
+        while (r < e.size() && e[r] != ',' && e[r] != ';') r++;
+        p = r;
+        if (d.empty() || s.empty()) continue;
+        pairs++;
+        if (s == src && d != src && std::find(recv.begin(), recv.end(), d) == recv.end()) recv.push_back(d);
+    }
+    auto str_of = [](const json& o, const char* k) {
+        return o.is_object() && o.contains(k) && o[k].is_string() ? o[k].get<std::string>() : std::string();
+    };
+    for (const std::string& d : recv) {
+        json sj, dj;
+        if (!read_json_file(bd / "story" / u8path(d + ".json"), sj) || !read_json_file(bd / "display" / u8path(d + ".json"), dj) ||
+            !sj.contains("groups") || !sj["groups"].is_object() || !dj.contains("groups") || !dj["groups"].is_object()) {
+            std::fprintf(stderr, "lights: %s is drawn with the map of %s, but its story file or display bake is not there - its moving "
+                                 "groups are not known%c", d.c_str(), src.c_str(), 10);
+            continue;
+        }
+        const json& dg = dj["groups"];
+        int n = 0;
+        for (auto it = sj["groups"].begin(); it != sj["groups"].end(); ++it) {
+            uint32_t sig = 0;
+            if (str_of(it.value(), "kind") != "moves" || !dg.contains(it.key()) || !hex_parse(str_of(dg[it.key()], "sig"), sig)) continue;
+            out.insert(sig);
+            n++;
+        }
+        if (n) rooms += (rooms.empty() ? "" : ", ") + d;
+    }
+    return out;
+}
+
 // 01.11.2026 (STUDIO_REVIEW_1101 4.2.10): the view's triangles ready for a ray - corner and edges in mm, the picture, whose:
 // the room mesh's first (src: the entry of all that put it - a piece, an item's model; -1 the room as it is), then the item
 // boxes (one box per item that has it, in the items' order), then the enemies
@@ -2555,6 +2780,105 @@ void App::pick_fill(Loaded& L, const std::vector<MTri>& tris, const std::vector<
     for (size_t k = (size_t)np; k < all.size(); k++)
         if (all[k].value("core_box", false)) boxes.push_back(all[k].value("index", -1));
     const size_t per_box = boxes.empty() ? 0 : (n_box - n_room) / boxes.size();
+    // 20.12.2026 (S174, the player, ST100 and ST201: "the studio shows several versions of the same things at once ... the wrecked
+    // table is baked and the whole one too; I walk in, the table is still whole, and I see the shadows of the wrecked one ... these
+    // are dynamic polygons: either you do not bake them, or you bake only their first version"): with every state of the room in
+    // the view at once (All states), a piece the room's first state (room_states.h: the room as first met) does not show is a later
+    // version - what pieces_view_off hides with that state picked. The light's bake keeps it out (lights_game). The same piece at
+    // the same place put by several commands (pieces.cpp "lead": the view draws that place once, room_tris_placed) is of the first
+    // state if any one of those commands is
+    std::vector<uint8_t> late_of((size_t)np, 0);
+    if (states_fresh(L) > 1 && !L.ed.shown_now()) {
+        const std::set<int64_t>& first = L.ed.states.list[0].shown;
+        std::vector<uint8_t> lead_first((size_t)np, 0);
+        for (int s = 0; s < np; s++) {
+            const json& p = L.ed.pieces[(size_t)s];
+            const int ld = p.value("lead", s);
+            if (ld >= 0 && ld < np && first.count(p.value("at", (int64_t)-1))) lead_first[(size_t)ld] = 1;
+        }
+        for (int s = 0; s < np; s++) {
+            const json& p = L.ed.pieces[(size_t)s];
+            const int ld = p.value("lead", s);
+            if (!p.value("item", false) && !(ld >= 0 && ld < np && lead_first[(size_t)ld])) late_of[(size_t)s] = 1;
+        }
+    }
+    // 21.12.2026 (S181): the room's body (its groups a piece puts at the room's origin: room_tris_placed draws them as the room
+    // itself, src -1) that no command of the first state creates - a later version too (late_body_groups); its triangles of the room
+    // as it is (kind 0) are kept out of the bake as the later pieces' are
+    const std::map<int, uint32_t> late_body = L.ed.shown_now() ? std::map<int, uint32_t>() : late_body_groups(L);
+    // 21.12.2026 (S176): a piece of this room whose group moves in a room the game draws with this room's map
+    // (shared_map_moving_sigs) - a piece of the room's own groups (not a copy, not another room's) whose geometry, as the disc has
+    // it (this room's display bake's "groups") or as the studio has the block now (bake_groups), is one of the moving ones there.
+    // The light's bake keeps it out as it keeps the later versions (lights_game)
+    std::vector<uint8_t> shmv_of((size_t)np, 0);
+    pick_shmv_.clear();
+    if (L.c.file && np > 0) {
+        const fs::path bd = bake_dir();
+        const std::string st = room_st(L.c.file->stem);
+        std::string rooms;
+        const std::set<uint32_t> mv = shared_map_moving_sigs(bd, st, rooms);
+        if (!mv.empty()) {
+            std::map<uint32_t, std::set<uint32_t>> sig_of;   // a group -> its geometry
+            std::set<uint32_t> copies;                       // the groups the build put the piece copies into (roombake.h)
+            json dj;
+            if (read_json_file(bd / "display" / u8path("ST" + st + ".json"), dj) && dj.is_object()) {
+                if (dj.contains("piece_copies") && dj["piece_copies"].is_object())
+                    for (auto it = dj["piece_copies"].begin(); it != dj["piece_copies"].end(); ++it) {
+                        uint32_t gp = 0;
+                        if (hex_parse(it.key(), gp)) copies.insert(gp & 0x1FFFFFu);
+                    }
+                if (dj.contains("groups") && dj["groups"].is_object())
+                    for (auto it = dj["groups"].begin(); it != dj["groups"].end(); ++it) {
+                        uint32_t gp = 0, sig = 0;
+                        const json& g = it.value();
+                        if (hex_parse(it.key(), gp) && g.is_object() && g.contains("sig") && g["sig"].is_string() &&
+                            hex_parse(g["sig"].get<std::string>(), sig))
+                            sig_of[gp & 0x1FFFFFu].insert(sig);
+                    }
+            }
+            for (const BakeGroup& g : bake_groups(L.c)) sig_of[g.gp & 0x1FFFFFu].insert(g.sig);
+            int nm = 0;
+            for (int s = 0; s < np; s++) {
+                const json& p = L.ed.pieces[(size_t)s];
+                uint32_t gp = 0;
+                if (p.value("item", false) || p.contains("from") || !p.contains("group") || !p["group"].is_string() ||
+                    !hex_parse(p["group"].get<std::string>(), gp) || copies.count(gp & 0x1FFFFFu))
+                    continue;
+                const auto it = sig_of.find(gp & 0x1FFFFFu);
+                if (it == sig_of.end()) continue;
+                for (uint32_t sg : it->second)
+                    if (mv.count(sg)) {
+                        shmv_of[(size_t)s] = 1;
+                        nm++;
+                        break;
+                    }
+            }
+            if (nm) pick_shmv_ = rooms;
+        }
+    }
+    // 22.12.2026 (S182, the player of the light maps: "without the dynamic parts, that is how a light map is to be baked: they are
+    // dynamic, that is why they come and go"): a piece the game moves, shows or takes away while Regina is in the room - every command
+    // that puts it at that place is of such a kind (kind_in_play); a group at the room's origin (the room's body, src -1) - every
+    // piece of it there. None of its shadow and bounce on the room in the bake, its own light stays (bake_out_flags)
+    std::vector<uint8_t> comes_of((size_t)np, 0);
+    std::map<int, bool> comes_body;
+    {
+        std::vector<int8_t> by_lead((size_t)np, -1);
+        for (int s = 0; s < np; s++) {
+            const json& p = L.ed.pieces[(size_t)s];
+            if (p.value("item", false)) continue;
+            const bool d = kind_in_play(piece_kind(L, p));
+            const int ld = p.value("lead", s), gi = p.value("gi", -1);
+            if (ld >= 0 && ld < np) by_lead[(size_t)ld] = by_lead[(size_t)ld] < 0 ? (d ? 1 : 0) : (by_lead[(size_t)ld] && d) ? 1 : 0;
+            if (gi < 0 || p.contains("from") || p.value("placed", false) || p.value("anim", 0) != 0) continue;
+            const auto it = comes_body.emplace(gi, d).first;
+            it->second = it->second && d;
+        }
+        for (int s = 0; s < np; s++) {
+            const int ld = L.ed.pieces[(size_t)s].value("lead", s);
+            comes_of[(size_t)s] = ld >= 0 && ld < np && by_lead[(size_t)ld] == 1;
+        }
+    }
     for (size_t i = 0; i < tris.size(); i++) {
         const MTri& t = tris[i];
         PickTri q{};
@@ -2579,8 +2903,13 @@ void App::pick_fill(Loaded& L, const std::vector<MTri>& tris, const std::vector<
         if (fx && i < fx->size()) memcpy(q.mv, (*fx)[i].mv, sizeof q.mv);   // 13.11.2026 (S52): the game's depth step of its move
         if (i < n_room) {
             const int s = i < src.size() ? src[i] : -1;
-            if (s >= 0 && s < np) { q.kind = 1; q.owner = L.ed.pieces[s].value("lead", s); }
+            if (s >= 0 && s < np) { q.kind = 1; q.owner = L.ed.pieces[s].value("lead", s); q.late = late_of[(size_t)s]; q.shmv = shmv_of[(size_t)s]; q.comes = comes_of[(size_t)s]; }
             else if (s >= np && s < (int)all.size()) { q.kind = 2; q.owner = all[s].value("index", -1); }
+            else if (s < 0) {
+                if (!late_body.empty() && late_body.count((int)t.group)) q.late = 1;   // (S181) a later version of the body
+                const auto cb = comes_body.find((int)t.group);
+                q.comes = cb != comes_body.end() && cb->second;
+            }
         } else if (i < n_box) {
             q.kind = 3;
             if (per_box) q.owner = boxes[std::min((i - n_room) / per_box, boxes.size() - 1)];
@@ -2590,6 +2919,155 @@ void App::pick_fill(Loaded& L, const std::vector<MTri>& tris, const std::vector<
         }
         pick_tris_.push_back(q);
     }
+}
+
+// 21.12.2026 (S181): --late-body-list <dir> (checks): every room of the RoomBake's display - its states and the groups of its body
+// no command of its first state creates (late_body_groups: out of the light's bake now), each with its triangles and the commands
+// that put it up; into <dir>\late_body.txt. Nothing is written anywhere else
+void App::late_body_list_all(Loaded& L) {
+    const fs::path dir = u8path(lbody_list_);
+    static double t0 = 0;
+    const double now = ImGui::GetTime();
+    std::error_code ec;
+    fs::create_directories(dir, ec);
+    if (t0 == 0) t0 = now;
+    if (!(disp_.f == L.c.file && L.ed.disp_on && !job_ && now - t0 > 2.0)) {
+        if (now - t0 > 120) {
+            write_text(dir / "late_body.txt", "FAIL no Edit Mesh within 120 s\n");
+            lbody_n_ = -1000;
+        }
+        return;
+    }
+    std::string log = "late body (S181): RoomBake " + path_u8(bake_dir()) + "; mods " + path_u8(mods_root()) + "\n";
+    std::vector<std::string> rooms;
+    const fs::path bd = bake_dir() / "display";
+    for (fs::directory_iterator it(bd, ec), e; !ec && it != e; it.increment(ec)) {
+        const std::string nm = path_u8(it->path().filename());
+        if (nm.size() == 10 && nm.compare(0, 2, "ST") == 0 && nm.compare(5, 5, ".json") == 0) rooms.push_back(nm.substr(2, 3));
+    }
+    std::sort(rooms.begin(), rooms.end());
+    int nr = 0, with = 0, ngr = 0, ntri = 0;
+    for (const std::string& st : rooms) {
+        const DiscFile* df = disc_.find("ST" + st + ".DAT");
+        Loaded* R = df ? load(df) : nullptr;
+        if (!R || !R->c.is_room) {
+            log += "ST" + st + ": no such room on the disc\n";
+            continue;
+        }
+        ensure_edit(*R);
+        pieces_fresh(*R);
+        nr++;
+        const int ns = states_fresh(*R);
+        const std::map<int, uint32_t> lb = late_body_groups(*R);
+        std::string s = strfmt("ST%s: %d states", st.c_str(), ns);
+        if (!lb.empty()) {   // the states: phase, flags, and which of these groups each creates
+            for (size_t k = 0; k < R->ed.states.list.size(); k++) {
+                const RoomState& rs = R->ed.states.list[k];
+                std::string gs;
+                for (const RoomPiece& rp : rs.pieces)
+                    for (const auto& [gi, gp] : lb)
+                        if (rp.gp == gp) gs += strfmt(" %06X%s", gp, rp.vis ? "" : "(hidden)");
+                s += strfmt("\n    state %d: phase %d, flags [%s], %d shown, shots %d;%s", (int)k, rs.phase, room_state_flags(rs).c_str(),
+                            (int)rs.shown.size(), (int)rs.shots.size(), gs.c_str());
+            }
+            s += "\n   ";
+            with++;
+            const MeshPart* mp = nullptr;   // the room mesh (as pick_fill finds it)
+            for (const MeshPart& m : R->c.meshes)
+                if (!mp && m.kind == "room" && m.block >= 0) mp = &m;
+            for (const auto& [gi, gp] : lb) {
+                int nt = 0;
+                if (mp)
+                    for (const MTri& t : mp->tris) nt += t.group == (uint16_t)gi ? 1 : 0;
+                std::string by;
+                for (const json& p : R->ed.pieces)
+                    if (p.value("gi", -1) == gi) by += strfmt("%s%d:%d", by.empty() ? "" : ",", p.value("sub", -1), p.value("slot", -1));
+                s += strfmt("; %06X %d tris (sub:slot %s)", gp, nt, by.c_str());
+                ngr++;
+                ntri += nt;
+            }
+        }
+        // 22.12.2026 (S182, the player: "without the dynamic parts, that is how the light map is to be baked: they are dynamic, they
+        // come and go"): what the map's bake has of the pieces the game changes (piece_kind), as the view of every state gives it -
+        // triangles and square metres by kind, those kept out already (bake_out_flags) apart
+        if (std::getenv("DCME_DYN_LIST")) {
+            const std::vector<MTri> VT = room_view_tris(*R);
+            std::vector<uint8_t> why;
+            bake_out_flags(*R, VT, why);
+            std::map<int, std::string> body;   // a group at the room's origin: static when any piece of it there is, else its kind
+            for (const json& p : R->ed.pieces) {
+                const int gi = p.value("gi", -1);
+                if (gi < 0 || p.value("item", false) || p.contains("from") || p.value("placed", false) || p.value("anim", 0) != 0) continue;
+                const std::string k = piece_kind(*R, p);
+                auto it = body.find(gi);
+                if (it == body.end()) body[gi] = kind_dynamic(k) ? k : std::string();
+                else if (!kind_dynamic(k)) it->second.clear();
+            }
+            struct Sum { int t = 0; double a = 0; std::set<int> g; };
+            std::map<std::string, Sum> in, out;
+            Sum all, st_;
+            for (size_t i = 0; i < VT.size() && i < pick_tris_.size(); i++) {
+                const PickTri& q = pick_tris_[i];
+                if (q.kind > 1) continue;
+                const double c0 = (double)q.e1[1] * q.e2[2] - (double)q.e1[2] * q.e2[1], c1 = (double)q.e1[2] * q.e2[0] - (double)q.e1[0] * q.e2[2],
+                             c2 = (double)q.e1[0] * q.e2[1] - (double)q.e1[1] * q.e2[0];
+                const double a = 0.5 * std::sqrt(c0 * c0 + c1 * c1 + c2 * c2) / 1e6;
+                std::string k;
+                if (q.kind == 0) {
+                    auto it = body.find((int)VT[i].group);
+                    if (it != body.end()) k = it->second;
+                } else if (q.owner >= 0 && q.owner < (int)R->ed.pieces.size()) {
+                    k = piece_kind(*R, R->ed.pieces[(size_t)q.owner]);
+                    if (!kind_dynamic(k)) k.clear();
+                }
+                all.t++;
+                all.a += a;
+                Sum& z = k.empty() ? (why[i] ? out["static"] : st_) : why[i] ? out[k] : in[k];
+                z.t++;
+                z.a += a;
+                z.g.insert((int)VT[i].group);
+            }
+            s += strfmt("\n  DYN ST%s all %d t %.1f m2; static baked %d t %.1f m2", st.c_str(), all.t, all.a, st_.t, st_.a);
+            for (int o = 0; o < 2; o++)
+                for (const auto& [k, z] : o ? out : in) {
+                    s += strfmt("; %s %s %d t %.1f m2 (%d groups)", o ? "OUT" : "BAKED", k.c_str(), z.t, z.a, (int)z.g.size());
+                }
+            // 26.12.2026 (S200): =2 - each piece and each group of the room's body besides: slot, group, the kind the story file tells and
+            // the kind it has, why its triangles are out of the bake (bake_out_flags), how many
+            if (std::string(std::getenv("DCME_DYN_LIST")) == "2") {
+                std::map<std::pair<int, int>, std::map<int, int>> by;   // (0 body: gi, 1 piece: its index) -> why -> triangles
+                for (size_t i = 0; i < VT.size() && i < pick_tris_.size(); i++) {
+                    const PickTri& q = pick_tris_[i];
+                    if (q.kind == 0) by[{0, (int)VT[i].group}][why[i]]++;
+                    else if (q.kind == 1) by[{1, q.owner}][why[i]]++;
+                }
+                const std::vector<BakeGroup> bg = bake_groups(R->c);
+                for (const auto& [key, w] : by) {
+                    std::string t;
+                    for (const auto& [x, n] : w) t += strfmt(" %d:%d", x, n);
+                    if (key.first == 0) {
+                        std::string of;
+                        for (const json& p : R->ed.pieces)
+                            if (p.value("gi", -1) == key.second && !p.value("placed", false) && p.value("anim", 0) == 0 && !p.contains("from"))
+                                of += strfmt(" k%d/%s/%s", p.value("slot", -1), piece_told(*R, p).c_str(), piece_kind(*R, p).c_str());
+                        s += strfmt("\n  G %06X%s |%s", key.second < (int)bg.size() ? bg[(size_t)key.second].gp : 0, of.c_str(), t.c_str());
+                    } else if (key.second >= 0 && key.second < (int)R->ed.pieces.size()) {
+                        const json& p = R->ed.pieces[(size_t)key.second];
+                        const int64_t at = p.value("at", (int64_t)-1);
+                        const RoomStates& rs = R->ed.states;
+                        s += strfmt("\n  P k%d %s @%lld%s sub %d %s/%s |%s%s", p.value("slot", -1), p.value("group", std::string()).c_str(), (long long)at,
+                                    p.contains("from") ? " his" : "", p.value("sub", -1), piece_told(*R, p).c_str(), piece_kind(*R, p).c_str(), t.c_str(),
+                                    rs.any.count(at) ? "" : " (no state shows it)");
+                    }
+                }
+            }
+        }
+        log += s + "\n";
+        write_text(dir / "late_body.txt", log);
+    }
+    log += strfmt("\n%d rooms read: %d with a body of a later state (%d groups, %d triangles)\n", nr, with, ngr, ntri);
+    write_text(dir / "late_body.txt", log);
+    lbody_n_ = -1000;
 }
 
 // what the view shows under a pixel of it (view px): the triangles the ray from the eye meets, nearest first - a face the
@@ -2956,6 +3434,22 @@ bool App::pick_probe_run(Loaded& L, float w, float h_px) {
         rep += "\n";
         // 10.11.2026 (S37k): what the view draws it with, and the room's video memory under its face
         rep += v3d_.tri_debug(h.tri);
+        // 13.12.2026 (S125c): the game's light of its polygon in the view (Lit as in the game) - its place in the map, the side the
+        // map was baked for and the side the eye sees (its back: the map's ambient)
+        if (v3d_.game_on && h.tri >= 0 && (size_t)h.tri < gb_light_.poly.size()) {
+            const int p = gb_light_.poly[(size_t)h.tri], f = (size_t)h.tri < gb_light_.flag.size() ? (gb_light_.flag[(size_t)h.tri] & 15) : 0;
+            const size_t o = p > 0 ? ((size_t)(p >> 8) * 1024 + (size_t)(p & 255) * 4) * 4 : 0;
+            if (p > 0 && f == 0 && o + 16 <= gb_light_.T.size() && gb_light_.T[o + 3] > 0.5f) {
+                const float* t3 = &gb_light_.T[o + 12];
+                float eye[3];
+                v3d_.eye_mm(eye);
+                const float s = t3[0] * (eye[0] - h.p[0]) + t3[1] * (eye[1] - h.p[1]) + t3[2] * (eye[2] - h.p[2]);
+                rep += strfmt("light map: polygon %d, %s, the eye on %s; the back's light (the ambient) %.3f %.3f %.3f\n", p,
+                              t3[3] < 0 ? "two-sided (both sides lit)" : "one-sided", t3[3] < 0 ? "a side of it" : s > 0 ? "its face" : "its back",
+                              gb_light_.amb[0], gb_light_.amb[1], gb_light_.amb[2]);
+            } else
+                rep += strfmt("light map: none (polygon %d, flags %d) - its painted light\n", p, f);
+        }
         if (h.tpage != 0xFFFF && h.fn >= 3) {
             int lo[2] = {255, 255}, hi[2] = {0, 0};
             for (int k = 0; k < h.fn; k++)
@@ -3288,7 +3782,7 @@ static bool find_ci(const std::string& s, const std::string& q) {
 // 02.11.2026 (4.2 rest, b2b_wording, finding 24): the codes as the font's image draws them (font_signs: {#70} is +, not a space)
 std::string item_title(int id) { return font_signs(item_name(id)); }
 
-static const char* item_group_title(int g) {
+const char* item_group_title(int g) {
     switch (g) {
     case kItemWeapon: return T("Weapons", "Оружие");
     case kItemPart: return T("Weapon parts", "Части оружия");
@@ -3391,11 +3885,12 @@ static int item_template(const json& items, int sel, bool core_only = false) {
 }
 
 // 01.11.2026: a new ACTOR record from nothing (placement.cpp: copy_of -1) - no record of the room it depends on; the look gives
-// kind, model and motions; a dinosaur comes to fight (a raptor of the normal temper), people as the game has them
+// kind, model and motions; a dinosaur comes to fight (a raptor of the normal temper), people as the game has them.
+// 14.12.2026 (S132): a dinosaur unaware at first (ai 0), as the game's own; the raptor's Start in its record
 int App::add_any_enemy(Loaded& L, const EnemyLook& l, float x, float y, float z) {
     json n = {{"op", "20"}, {"copy_of", -1}, {"x", std::clamp((int)lroundf(x / 10.0f) * 10, -32768, 32767)},
               {"y", std::clamp((int)lroundf(y), -32768, 32767)}, {"z", std::clamp((int)lroundf(z / 10.0f) * 10, -32768, 32767)},
-              {"rotation", 0}, {"ai", 1}, {"hp", 0}, {"death_flag", 0}};
+              {"rotation", 0}, {"ai", 0}, {"hp", 0}, {"death_flag", 0}};
     enemy_apply_look(L, n, l, l.kind != 1, l.kind == 2 ? 4 : l.full->variant);
     make_new(n, false);
     L.ed.enemies.push_back(n);
@@ -3432,6 +3927,7 @@ bool App::room_add_due(const Loaded& L, Kind k) {
     if (!room_add_.f) return false;
     if (frame_no - room_add_.frame > 120) {   // its page never came up (another room, another file picked): dropped
         room_add_ = RoomAdd();
+        scn_page_back_ = K_NONE;   // (S187, the review)
         return false;
     }
     return room_add_.f == L.c.file && room_add_.k == k;
@@ -3445,11 +3941,45 @@ void App::room_add_ask(Loaded& L, const RoomAdd& a) {
         room_add_.mid = true;
         room_add_.follow = a.k == K_ENEMIES || a.k == K_ITEMS;
     }
+    // (S187) a door or a zone asked for on its own page: once its line is in, back to that page with it picked
+    scn_page_back_ = a.k == K_SCRIPT && a.what == 3 && sel_.f == L.c.file && (sel_.k == K_DOORS || sel_.k == K_ZONES) ? sel_.k : K_NONE;
     if (!(sel_.f == L.c.file && sel_.k == a.k)) {
         if (sel_.f == L.c.file) keep_view_next_ = true;   // the same room: the camera stays where it looks
         select(Sel{L.c.file, a.k, -1, -1});
     }
     ImGui::CloseCurrentPopup();
+}
+
+// 22.12.2026 (S187): the list of a kind's "+" - one at the floor the view's middle looks at once its page is up (an enemy or an item
+// then follows the mouse until a click)
+void App::room_plus_items(Loaded& L, int kind) {
+    float at[3];
+    v3d_.target_mm(at);
+    ra_plus_ = true;
+    room_add_items(L, kind, at, false);
+    ra_plus_ = false;
+}
+
+// 22.12.2026 (S187, the audit 4.7, the player: "I agree with all your proposals": one row Add on every page, one rule): what the page
+// adds, a row under its hint line, as Light sources and Camera collision have it
+void App::room_add_row(Loaded& L, int kind) {
+    if (!L.c.is_room) return;
+    if (kind == 8 || kind == 9) {
+        coll_add_row(L, kind == 9);
+        return;
+    }
+    const char* what = kind == 0 ? "Enemy or person..." : kind == 1 ? "Item..." : kind == 3 ? "Door..." : "Zone...";
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextUnformatted("Add");
+    ImGui::SameLine();
+    if (ImGui::Button(strfmt("%s###addrow%d", what, kind).c_str())) ImGui::OpenPopup("##addrowl");
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("%s", kind <= 1 ? "It follows the mouse in the view until a click puts it (right click in the view: there)"
+                                          : "At the floor the view looks at (right click in the view: there)");
+    if (ImGui::BeginPopup("##addrowl")) {
+        room_plus_items(L, kind);
+        ImGui::EndPopup();
+    }
 }
 
 // the point of the "+": the floor the middle of the view looks at (none there: the ground under it)
@@ -3490,8 +4020,9 @@ void App::room_add_items(Loaded& L, int kind, const float at[3], bool on_floor) 
         room_add_ask(L, a);
     };
     if (kind == 0) {
-        std::string brief;
+        std::string brief, brief_q;
         const std::string why = add_why(L, 0, false, &brief);
+        const std::string why_q = add_why(L, 0, false, &brief_q, true);   // 14.12.2026 (S133): a dinosaur may wait in the creature queue
         std::vector<EnemyLook> looks = enemy_looks();
         std::stable_sort(looks.begin(), looks.end(), [](const EnemyLook& a, const EnemyLook& b) {
             if ((a.kind == 1) != (b.kind == 1)) return a.kind != 1;   // dinosaurs first, then people
@@ -3507,16 +4038,18 @@ void App::room_add_items(Loaded& L, int kind, const float at[3], bool on_floor) 
             const bool other = l.full && l.full->f && l.full->f->stem != L.c.file->stem;
             const std::string tag = other ? "from " + room_label(*l.full->f) : std::string();
             if (ImGui::MenuItem(strfmt("%s###e%d:%llx:%llx", l.name.c_str(), l.kind, (unsigned long long)l.key, (unsigned long long)l.look).c_str(),
-                                tag.empty() ? nullptr : tag.c_str(), false, why.empty())) {
+                                tag.empty() ? nullptr : tag.c_str(), false, (l.kind >= 2 ? why_q : why).empty())) {
                 RoomAdd a;
                 a.k = K_ENEMIES;
                 a.what = 0;
                 a.look = l;
                 ask(a);
             }
-            if (!why.empty() && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ImGui::SetTooltip("%s", why.c_str());
+            const std::string& lw = l.kind >= 2 ? why_q : why;
+            if (!lw.empty() && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ImGui::SetTooltip("%s", lw.c_str());
         }
-        if (!why.empty()) ImGui::TextDisabled("%s", brief.c_str());
+        if (!why.empty() || !why_q.empty())
+            ImGui::TextDisabled("%s", why_q.empty() ? (std::string(T("People: ", "Люди: ")) + brief).c_str() : brief_q.c_str());
         return;
     }
     if (kind == 1) {
@@ -3684,7 +4217,8 @@ int App::clip_paste(Loaded& L, int what, float x, float y, float z, bool on_floo
             return -1;
         }
         std::string brief;   // (review) the toast says it in a few words
-        if (!add_why(L, what, true, &brief).empty()) { why = T("Not pasted. ", "Не вставлено. ") + brief; return -1; }
+        const bool queue = !items && j.count("rec") && enemy_rec_queueable(j["rec"]);   // 14.12.2026 (S133): a dinosaur may wait in the queue
+        if (!add_why(L, what, true, &brief, queue).empty()) { why = T("Not pasted. ", "Не вставлено. ") + brief; return -1; }
         if (!j.count("rec") || !j["rec"].is_object()) { why = T("Not pasted: the clipboard does not read", "Не вставлено: буфер не читается"); return -1; }
         const json& rec = j["rec"];
         const bool here = j.value("room", std::string()) == L.c.file->stem && j.value("disc", std::string()) == path_u8(disc_.image_path.filename());
@@ -3746,6 +4280,9 @@ int App::clip_paste(Loaded& L, int what, float x, float y, float z, bool on_floo
                 int v = jint(rec, "variant", l->full->variant);
                 if (l->kind == 2 && role != 2 && v > 8) v = 4;   // a scene's raptor (9, 10) fights with the normal temper
                 enemy_apply_look(L, e, *l, role != 2, v);
+                // 14.12.2026 (S132): a fighter brings its start (ai: unaware / knows at once) from the room it was copied in
+                if (role != 2 && jint(rec, "kind", -1) == l->kind && rec.count("ai") && rec["ai"].is_number() && !(jint(rec, "ai") & 0x80))
+                    e["ai"] = jint(rec, "ai");
             }
             e["rotation"] = jint(rec, "rotation") & 4095;
             if (rec.count("hp") && rec["hp"].is_number()) e["hp"] = std::clamp(rec["hp"].get<int>(), 0, 65535);
@@ -3790,10 +4327,11 @@ void App::group_panel(Loaded& L, int what, const std::vector<int>& g) {
     // 02.11.2026 (b2 fixes, finding 19): Duplicate and Delete of the group as one pick's panel has them (the view does them, as
     // their keys); Duplicate off says how many fit
     if (what != 2) {
-        int nlive = 0;
-        for (int i : v) nlive += !arr[i].value("removed", false);
+        int nlive = 0, nq = 0;
+        for (int i : v)
+            if (!arr[i].value("removed", false)) { nlive++; nq += what == 0 && enemy_rec_queueable(arr[i]); }   // 14.12.2026 (S133): the queue
         std::string brief;
-        const int fit = add_fit(L, what, nlive, &brief);
+        const int fit = add_fit(L, what, nlive, &brief, nq);
         ImGui::SameLine();
         ImGui::BeginDisabled(fit < nlive || !nlive);
         if (ImGui::Button(T("Duplicate", "Дублировать"))) act_ask('D');
@@ -5407,7 +5945,7 @@ bool App::viewport_edit(bool hovered, float img_x, float img_y) {
             const json full = gj;   // clip_ is each one in turn below
             const std::string raw = clip_raw_;
             std::string brief;
-            const int fit = add_fit(*L, what, gn, &brief);
+            const int fit = add_fit(*L, what, gn, &brief, what == 0 ? enemy_clip_queueable(gj) : 0);   // 14.12.2026 (S133): the queue
             if (fit < gn) say_no(E, strfmt(T("Not pasted: %d of %d fit. ", "Не вставлено: влезает %d из %d. "), fit, gn) + brief);
             else {
                 const bool here = full.value("room", std::string()) == L->c.file->stem;
@@ -5510,7 +6048,9 @@ bool App::viewport_edit(bool hovered, float img_x, float img_y) {
         // 02.11.2026 (b2 fixes, finding 3): of the ones the view shows (a removed one is not copied)
         const std::vector<int> g = live_picks();
         std::string brief;
-        const int fit = add_fit(*L, what, (int)g.size(), &brief);
+        int nq = 0;   // 14.12.2026 (S133): the dinosaurs of them may wait in the creature queue
+        for (int i : g) nq += what == 0 && i >= 0 && i < (int)arr.size() && enemy_rec_queueable(arr[i]);
+        const int fit = add_fit(*L, what, (int)g.size(), &brief, nq);
         if (fit < (int)g.size()) say_no(E, strfmt(T("Not duplicated: %d of %d fit. ", "Не дублировано: влезает %d из %d. "), fit, (int)g.size()) + brief);
         else {
             std::vector<int> got;
@@ -5532,7 +6072,8 @@ bool App::viewport_edit(bool hovered, float img_x, float img_y) {
     } else if (what != 2 && edit_sel_ >= 0 && ((chords && ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_D)) || act == 'D')) {
         float x, y, z;
         std::string brief;
-        const std::string why = add_why(*L, what, true, &brief);   // 01.11.2026: the room takes no more - it says why
+        const bool queue = what == 0 && edit_sel_ < (int)arr.size() && enemy_rec_queueable(arr[edit_sel_]);   // 14.12.2026 (S133): the queue
+        const std::string why = add_why(*L, what, true, &brief, queue);   // 01.11.2026: the room takes no more - it says why
         if (!why.empty()) say_no(E, T("Not duplicated. ", "Не дублировано. ") + brief);
         else if (placement_point(arr[edit_sel_], items, x, y, z) && add_copy(arr, edit_sel_, items, x + 600, z)) {
             make_new(arr.back(), items);
@@ -5685,7 +6226,9 @@ bool App::viewport_edit(bool hovered, float img_x, float img_y) {
             if (ImGui::MenuItem(T("Look at them", "Показать"), "F")) act_ask('F');
             if (what != 2) {
                 std::string brief;
-                const int fit = add_fit(*L, what, n, &brief);
+                int nq = 0;   // 14.12.2026 (S133): the dinosaurs of them may wait in the creature queue
+                for (int i : edit_group_) nq += what == 0 && i >= 0 && i < (int)arr.size() && enemy_rec_queueable(arr[i]);
+                const int fit = add_fit(*L, what, n, &brief, nq);
                 const std::string dup_no = fit < n ? strfmt(T("Only %d of %d fit: %s", "Влезает только %d из %d: %s"), fit, n, brief.c_str()) : std::string();
                 // 02.11.2026 (b2 fixes, finding 18): Onto the floor only in Arrange; Delete named as the Edit menu names it
                 if (ImGui::MenuItem(T("Cut", "Вырезать"), "Ctrl+X")) act_ask('U');
@@ -5728,11 +6271,15 @@ bool App::viewport_edit(bool hovered, float img_x, float img_y) {
         // picks first, the game's items by groups; what the room has no place for is off, with the reason (add_why)
         std::string why_brief;
         const std::string why = add_why(*L, what, false, &why_brief);
+        // 14.12.2026 (S133): a dinosaur over the room's 10 actor slots may wait in the creature queue
+        const std::string why_q = what == 0 ? add_why(*L, 0, false, nullptr, true) : why;
         pop_titles = entry_titles(*L, arr, what);
-        if (mark_actions(why)) ImGui::SeparatorText(T("Add here", "Добавить сюда"));
+        if (mark_actions(what == 0 && add_on_ >= 0 && add_on_ < (int)arr.size() && enemy_rec_queueable(arr[add_on_]) ? why_q : why))
+            ImGui::SeparatorText(T("Add here", "Добавить сюда"));
         if (const json& cj = clip_get(); cj.is_object() && cj.value("what", std::string()) == (items ? "item" : "enemy")) {   // 01.11.2026
-            if (ImGui::MenuItem((T("Paste: ", "Вставить: ") + cj.value("title", std::string())).c_str(), "Ctrl+V", false, why.empty())) act_ask('P');
-            if (!why.empty() && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ImGui::SetTooltip("%s", why.c_str());
+            const std::string& cw = what == 0 && enemy_clip_queueable(cj) > 0 ? why_q : why;
+            if (ImGui::MenuItem((T("Paste: ", "Вставить: ") + cj.value("title", std::string())).c_str(), "Ctrl+V", false, cw.empty())) act_ask('P');
+            if (!cw.empty() && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ImGui::SetTooltip("%s", cw.c_str());
         }
         if (ImGui::IsWindowAppearing()) {
             snprintf(add_find_, sizeof(add_find_), "%s", add_find_req_.c_str());
@@ -5759,8 +6306,8 @@ bool App::viewport_edit(bool hovered, float img_x, float img_y) {
             shown++;
             return hit;
         };
-        auto off_tip = [&]() {
-            if (!why.empty() && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ImGui::SetTooltip("%s", why.c_str());
+        auto off_tip = [&](const std::string& w) {
+            if (!w.empty() && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ImGui::SetTooltip("%s", w.c_str());
         };
         std::vector<EnemyLook> looks;
         if (what == 0) {
@@ -5776,13 +6323,14 @@ bool App::viewport_edit(bool hovered, float img_x, float img_y) {
             const bool other = l.full && l.full->f && l.full->f->stem != L->c.file->stem;
             const std::string tag = other ? (note ? std::string(note) + ", " : std::string()) + strfmt(T("from %s", "из %s"), room_label(*l.full->f).c_str())
                                           : std::string(note ? note : "");
-            if (line(strfmt("%s###%s", l.name.c_str(), look_key(l).c_str()), tag.empty() ? nullptr : tag.c_str(), why.empty())) {
+            const std::string& lw = l.kind >= 2 ? why_q : why;   // 14.12.2026 (S133): a dinosaur may wait in the creature queue
+            if (line(strfmt("%s###%s", l.name.c_str(), look_key(l).c_str()), tag.empty() ? nullptr : tag.c_str(), lw.empty())) {
                 const int i = add_any_enemy(*L, l, add_at_[0], add_at_[1], add_at_[2]);
                 edit_sel_ = i; edit_scroll_ = true; changed = true;
                 remember(look_key(l));
                 ImGui::CloseCurrentPopup();
             }
-            if (!why.empty()) off_tip();
+            if (!lw.empty()) off_tip(lw);
             else if (ImGui::IsItemHovered())
                 ImGui::SetTooltip("%s", other ? T("Its model and motions come with it on save", "Модель и движения придут с ним при сохранении")
                                               : T("A kind of this room", "Вид этой комнаты"));
@@ -5797,7 +6345,7 @@ bool App::viewport_edit(bool hovered, float img_x, float img_y) {
                 if (i >= 0) { edit_sel_ = i; edit_scroll_ = true; changed = true; remember(strfmt("i:%d", id)); }
                 ImGui::CloseCurrentPopup();
             }
-            if (!why.empty()) off_tip();
+            if (!why.empty()) off_tip(why);
             else if (ImGui::IsItemHovered())
                 ImGui::SetTooltip("%s", T("A copy of an item record with the item you pick; it looks as that record's model",
                                           "Копия записи предмета с выбранным предметом; выглядит как модель той записи"));
@@ -5850,7 +6398,8 @@ bool App::viewport_edit(bool hovered, float img_x, float img_y) {
                 std::string tag = k == 0 && edit_sel_ >= 0 ? T("picked", "выбранный") : "";
                 if (!items && te.count("species") && te["species"].is_object())
                     tag += (tag.empty() ? "" : ", ") + strfmt(T("from %s", "из %s"), room_label(te["species"].value("room", std::string())).c_str());
-                if (line(strfmt("%s###c%d", t.c_str(), tpl[k]), tag.empty() ? nullptr : tag.c_str(), why.empty())) {
+                const std::string& cw = !items && enemy_rec_queueable(te) ? why_q : why;   // 14.12.2026 (S133): a dinosaur's copy (the queue)
+                if (line(strfmt("%s###c%d", t.c_str(), tpl[k]), tag.empty() ? nullptr : tag.c_str(), cw.empty())) {
                     if (add_copy(arr, tpl[k], items, add_at_[0], add_at_[2])) {
                         if (add_floor_) set_height(arr.back(), items, add_at_[1]);   // 01.11.2026: on the floor clicked, not at the model's height
                         make_new(arr.back(), items);
@@ -5858,7 +6407,7 @@ bool App::viewport_edit(bool hovered, float img_x, float img_y) {
                     }
                     ImGui::CloseCurrentPopup();
                 }
-                off_tip();
+                off_tip(cw);
             }
         }
         // 01.11.2026 (player: "add anything there is in the game"): every kind of the game, a room without enemies too (a record
@@ -7244,6 +7793,144 @@ void App::piece_probe() {
         snap_path = path_u8(dir / "11_reverted.png");
     }
     if (n == 152) finish();
+}
+
+// 14.12.2026 (S132): --dino-start-probe <dir> (checks; with --select <room> --item room): a dinosaur added from nothing starts
+// unaware (ai 0), a fighter; the raptor's Start (knows at once) kept through its temper and its look picked again; a scene's ai
+// 0x80, a fighter again unaware; a game raptor's own ai (1, 2) kept on its look; another kind added unaware, its scene with the
+// bit 0x80, again unaware; a raptor made another kind unaware; a roster copy made an ACTOR (enemy_as_actor) unaware; the Actors
+// page with the raptor's Start (three pictures: calm, knows, the game's own 2), the Start named by what it does (not "ai N").
+// Nothing is saved: the room's enemies are put back as they were
+void App::ds_probe() {
+    const fs::path dir = u8path(ds_probe_);
+    const int n = ++ds_probe_n_;
+    static const DiscFile* from = nullptr;
+    static json keep;
+    static bool dirty_was = false;
+    static int t = -1, ri = -1, pass = 0, fail = 0;
+    auto line = [&](const std::string& s) { ds_log_ += s + "\n"; };
+    auto check = [&](bool ok, const std::string& what) {
+        (ok ? pass : fail)++;
+        line((ok ? "PASS " : "FAIL ") + what);
+    };
+    auto finish = [&]() {
+        line(strfmt("PASS %d, FAIL %d", pass, fail));
+        if (FILE* f = fopen(path_u8(dir / "dino_start_probe.txt").c_str(), "w")) {
+            fputs(ds_log_.c_str(), f);
+            fclose(f);
+        }
+        ds_probe_n_ = -1000;
+    };
+    if (n == 2) {
+        std::error_code ec;
+        fs::create_directories(dir, ec);
+    }
+    if (n < 40) return;
+    if (n == 40) {
+        from = sel_.f;
+        Loaded* L0 = from ? load(from) : nullptr;
+        if (!L0 || !L0->c.is_room) {
+            line("no room picked (--select <room> --item room)");
+            finish();
+            return;
+        }
+    }
+    Loaded* L = from ? load(from) : nullptr;
+    if (!L) return;
+    RoomEdit& E = L->ed;
+    auto ai_of = [](const json& e) { return jint(e, "ai", -1); };
+    auto role_of = [](const json& e) { return e.value("role", std::string("-")); };
+    if (t < 0) {
+        if (!lib_.ready.load()) {   // the kinds of the game (enemy_looks)
+            if (n > 40 + 60 * 180) {
+                line("the kinds of the game not read in 3 minutes");
+                finish();
+            }
+            return;
+        }
+        t = n;
+        ensure_edit(*L);
+        keep = E.enemies;
+        dirty_was = E.dirty_enemies;
+        const std::vector<EnemyLook> looks = enemy_looks();
+        const EnemyLook* rap = nullptr;
+        const EnemyLook* other = nullptr;
+        for (const EnemyLook& l : looks) {
+            if (l.kind == 2 && !rap) rap = &l;
+            if (l.kind != 1 && l.kind != 2 && !other) other = &l;
+        }
+        line(strfmt("room %s: %d enemy records; looks %d (a raptor: %s; another kind: %s)", from->stem.c_str(), (int)E.enemies.size(),
+                    (int)looks.size(), rap ? rap->name.c_str() : "none", other ? other->name.c_str() : "none"));
+        if (!rap) {
+            line("no raptor in the catalog");
+            finish();
+            return;
+        }
+        ri = add_any_enemy(*L, *rap, 0, 0, 0);
+        check(ai_of(E.enemies[ri]) == 0 && role_of(E.enemies[ri]) == "enemy",
+              strfmt("a raptor added from nothing: ai %d, role %s (want 0, enemy: unaware, a fighter)", ai_of(E.enemies[ri]),
+                     role_of(E.enemies[ri]).c_str()));
+        E.enemies[ri]["ai"] = 1;        // Start: knows at once (as the record's Start writes it)
+        E.enemies[ri]["variant"] = 7;   // temper: fierce (as the record's temper writes it)
+        check(ai_of(E.enemies[ri]) == 1, "Start: knows at once, then the temper fierce: ai 1 kept");
+        enemy_apply_look(*L, E.enemies[ri], *rap, true, 7);   // its look picked again (the record's enemy)
+        check(ai_of(E.enemies[ri]) == 1, strfmt("its look picked again: ai %d (want 1, kept)", ai_of(E.enemies[ri])));
+        enemy_apply_look(*L, E.enemies[ri], *rap, false, 7);   // role: scene
+        check(ai_of(E.enemies[ri]) == 0x80 && role_of(E.enemies[ri]) == "scene",
+              strfmt("role scene: ai 0x%X, role %s (want 0x80, scene)", ai_of(E.enemies[ri]), role_of(E.enemies[ri]).c_str()));
+        enemy_apply_look(*L, E.enemies[ri], *rap, true, 4);   // role: enemy again
+        check(ai_of(E.enemies[ri]) == 0 && role_of(E.enemies[ri]) == "enemy",
+              strfmt("role enemy again: ai %d, role %s (want 0, enemy: unaware)", ai_of(E.enemies[ri]), role_of(E.enemies[ri]).c_str()));
+        for (int own : {1, 2}) {   // a game raptor's own start (ST401: 1, ST30A: 2) on its look picked again
+            json g = E.enemies[ri];
+            g.erase("copy_of");
+            g["ai"] = own;
+            enemy_apply_look(*L, g, *rap, true, 4);
+            check(ai_of(g) == own, strfmt("a game raptor's ai %d, its look picked again: ai %d (kept)", own, ai_of(g)));
+        }
+        if (other) {
+            const int oi = add_any_enemy(*L, *other, 600, 0, 0);
+            check(ai_of(E.enemies[oi]) == 0 && role_of(E.enemies[oi]) == "enemy",
+                  strfmt("%s added from nothing: ai %d, role %s (want 0, enemy)", other->name.c_str(), ai_of(E.enemies[oi]),
+                         role_of(E.enemies[oi]).c_str()));
+            enemy_apply_look(*L, E.enemies[oi], *other, false, other->full->variant);
+            check((ai_of(E.enemies[oi]) & 0x80) != 0 && role_of(E.enemies[oi]) == "scene",
+                  strfmt("  its role scene: ai 0x%X, role %s (want the bit 0x80, scene)", ai_of(E.enemies[oi]), role_of(E.enemies[oi]).c_str()));
+            enemy_apply_look(*L, E.enemies[oi], *other, true, other->full->variant);
+            check(ai_of(E.enemies[oi]) == 0, strfmt("  its role enemy again: ai %d (want 0)", ai_of(E.enemies[oi])));
+            json g = E.enemies[ri];
+            g["ai"] = 1;
+            enemy_apply_look(*L, g, *other, true, other->full->variant);   // a raptor that knows made another kind
+            check(ai_of(g) == 0, strfmt("a raptor with ai 1 made %s: ai %d (want 0: a new kind starts unaware)", other->name.c_str(), ai_of(g)));
+        } else line("(no other kind in the catalog)");
+        json r = {{"op", "59"}, {"kind", 2}, {"variant", 4}, {"model", "0"}, {"motions", "0"}, {"x", 100}, {"z", 200}, {"copy_of", 3}};
+        enemy_as_actor(r);
+        check(r.value("op", std::string()) == "20" && ai_of(r) == 0,
+              strfmt("a roster raptor copied (enemy_as_actor): op %s, ai %d (want 20, 0)", r.value("op", std::string()).c_str(), ai_of(r)));
+        for (int k = 0; k < 3; k++)   // the Start's names by what it does (the player 14.12: not "ai 1, ai 2")
+            check(raptor_start_name(k).find("ai ") == std::string::npos,
+                  strfmt("Start %d named: \"%s\" (want a name, no number)", k, raptor_start_name(k).c_str()));
+        check(raptor_start_name(3).find("ai 3") != std::string::npos,
+              strfmt("Start 3 (no raptor of the game has it): \"%s\" (want its number shown)", raptor_start_name(3).c_str()));
+        keep_view_next_ = true;
+        select(Sel{from, K_ENEMIES, -1, -1});
+    }
+    if (n == t + 6) {   // the added raptor's record open on the Actors page
+        edit_sel_ = ri;
+        edit_scroll_ = true;
+    }
+    if (n == t + 24) snap_path = path_u8(dir / "1_raptor_unaware.png");
+    if (n == t + 30) E.enemies[ri]["ai"] = 1;
+    if (n == t + 44) snap_path = path_u8(dir / "2_raptor_knows.png");
+    if (n == t + 46) E.enemies[ri]["ai"] = 2;   // a game raptor's own number (ST30A's)
+    if (n == t + 60) snap_path = path_u8(dir / "3_raptor_busy_ai2.png");
+    if (n == t + 66) {
+        E.enemies = keep;
+        E.dirty_enemies = dirty_was;
+        edit_sel_ = -1;
+        line(strfmt("the room's enemies put back: %d records", (int)E.enemies.size()));
+    }
+    if (n == t + 72) finish();
 }
 
 }  // namespace dc

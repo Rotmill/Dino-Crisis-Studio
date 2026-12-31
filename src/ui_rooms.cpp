@@ -4,7 +4,7 @@
 // stays the same"; "for the original mode settings are needed so that there are no extra polygons in front of the camera, so
 // that there is a cut, as in the original game... the cut radius, the cut depth, picking single polygons that must not show
 // in the shot of a particular camera".
-// One room for both modes: which pieces it draws, the player's marks on polygons (Hide, Keep, Pull, Push, Twin winner,
+// One room for both modes: which pieces it draws, the player's marks on polygons (Hide, Keep, Pull, Push,
 // Two-sided), the game's rules turned on or off for it (the game's value by default; each acts as in the game). Original and
 // Modern only look at it; Original through a camera of the game (the 4:3 frame) with the cut in front of that camera: the
 // depth (the console's H/2 by default), the radius, the polygons the player cuts or keeps in the shot, the game's cut rules.
@@ -32,6 +32,7 @@
 #include "smooth.h"     // 09.12.2026 (S113): the bake key "smooth"
 #include "twosided.h"
 #include "ui.h"
+#include "ui_pick.h"
 
 namespace dc {
 
@@ -45,7 +46,7 @@ int act_code(const std::string& m) {
     if (m == "hide" || m == "drop") return A_HIDE;
     if (m == "push" || m == "pull") return A_SHIFT;
     if (m == "two_sided" || m == "one_sided" || m == "side" || m == "side_only") return A_SIDE;
-    if (m == "twin_win" || m == "twin_lose") return A_TWIN;
+    if (m == "twin_lose") return A_TWIN;
     if (m == "keep") return A_KEEP;
     return A_OTHER;
 }
@@ -64,7 +65,7 @@ int act_rank(int a) {
 int mark_kind(const std::string& m) {
     if (m == "hide" || m == "drop" || m == "keep") return 0;
     if (m == "pull" || m == "push") return 1;
-    if (m == "twin_win" || m == "twin_lose") return 2;
+    if (m == "twin_lose") return 2;
     if (m == "two_sided" || m == "one_sided" || m == "side" || m == "side_only") return 3;   // (S77) one_sided - of its kind
     if (m == "home") return 5;
     return 4;
@@ -188,14 +189,14 @@ std::string recs_note(const std::vector<int>& recs, int cam_no) {   // a tooltip
 // a shift of the depth, I need a real shift of the geometry... really move these elements in 3D in the studio, and so it is
 // baked"): what a mark does to its polygon - Pull / Push: its move (mm in its group's own coordinates, "move" [x, y, z] added to
 // each corner of its record, as the bake moves it in the game) or, a mark with none (the rules', older ones), the value along its
-// own front; a twin that loses: 2 mm back along its front; Twin winner: the twins in its plane go 2 mm behind it; Two-sided:
+// own front; a twin that loses: 2 mm back along its front; Two-sided:
 // its back drawn. 08.11.2026 (player: "an option to put a polygon at its original position... not to suffer with push and
-// pull"): Original position ("home") - no move at all (the rules', a Twin winner's, his own), its other fixes stay
+// pull"): Original position ("home") - no move at all (the rules', his own), its other fixes stay
 // 12.11.2026 (S45, player: "the Twins rule moves the polygons a little... they must stay at their original position"): a twin
-// that loses (the rules' twin_lose, a Twin winner's twins) is not moved - zb: at its place, drawn behind by depth as the game's own
+// that loses (the rules' twin_lose) is not moved - zb: at its place, drawn behind by depth as the game's own
 // rule of twins pushes it (View3D::TriFx::zback); its "move" in the bake is for the game's bake reader of now
 // 20.11.2026 (S77): One-sided ("one_sided") - only its front, whatever makes it two-sided
-struct MarkFx { float move[3] = {0, 0, 0}; float along = 0; bool two = false, win = false, home = false, zb = false, one = false; };
+struct MarkFx { float move[3] = {0, 0, 0}; float along = 0; bool two = false, home = false, zb = false, one = false; };
 double num_of(const json& o, const char* k) {
     return o.is_object() && o.contains(k) && o[k].is_number() ? o[k].get<double>() : 0.0;
 }
@@ -217,7 +218,6 @@ void fx_add(MarkFx& f, const std::string& m, double value, const json* mk) {
     else if (m == "push") f.along -= (float)(value != 0 ? value : 2.0);
     else if (m == "two_sided") f.two = true;
     else if (m == "one_sided") f.one = true;   // (S77)
-    else if (m == "twin_win") f.win = true;
     else if (m == "home") f.home = true;
 }
 // a triangle's front in game coordinates (mm, Y down): e2 x e1 of its corners (the face the view draws with culling: the ray
@@ -386,21 +386,22 @@ bool twin_same(const MTri& a, const MTri& b) {
 // 29.11.2026 (S91): R_BODY, R_BODY_GAME - a group of the room's body the game does not draw at the room's zero (disp_body_out)
 // 02.12.2026 (S96): R_CAM_HIDE - his Hide in this camera (In camera N of the Marks), R_CAM_HIDE_GRP - its whole group's there (the
 // Cut column of Mesh groups)
+// 21.12.2026 (S180): R_DOUBLE - a double under one of its own group drawn over it (Hide doubles, doubles_of)
+// 25.12.2026 (S195): R_PAINTED - in a scene: another version of its place is painted over it at the tick (scr_painted)
 enum { R_DRAWN, R_HIDE_MINE, R_HIDE_RULE, R_UNSET, R_NEVER, R_SCRIPT, R_CUT, R_GAME, R_BACK_ORIG, R_SHAPE, R_KEY, R_LAYER, R_BODY, R_BODY_GAME,
-       R_CAM_HIDE, R_CAM_HIDE_GRP };
+       R_CAM_HIDE, R_CAM_HIDE_GRP, R_DOUBLE, R_PAINTED };
 
 // 06.11.2026 (a real shift of the geometry): the moves of the room's polygons by the marks (fx: of a polygon, or of a whole
 // piece - PolyKey{gp, 0, -1}). all - the room as drawn (game coordinates, mm), keys - their polygons. mv: each polygon's move in
-// its group's own coordinates (its marks', its piece's); twin - what a Twin winner moved its twins by before S45 (the bake writes it
-// "from" twin_win); front - each polygon's front there (its record's corners 0 1 2) and doubled area; rot - each triangle's
+// its group's own coordinates (its marks', its piece's); front - each polygon's front there (its record's corners 0 1 2) and doubled area; rot - each triangle's
 // turn (world = rot model); moved - all moved: a polygon's triangles in one place by one rounding
 struct RoomMoves {
-    std::map<PolyKey, std::array<float, 3>> mv, twin;
+    std::map<PolyKey, std::array<float, 3>> mv;
     std::map<PolyKey, std::array<float, 4>> front;
     std::vector<std::array<float, 9>> rot;
     std::vector<MTri> moved;
-    std::set<PolyKey> win, home;   // home (08.11.2026): Original position - not moved, not behind a Twin winner either
-    std::set<PolyKey> zb;          // (S45) twins that lose (theirs, their piece's), a Twin winner's twins: in place, behind by depth
+    std::set<PolyKey> home;        // (08.11.2026) Original position - not moved
+    std::set<PolyKey> zb;          // (S45) twins that lose (theirs, their piece's): in place, behind by depth
 };
 int16_t c16(float f) { return (int16_t)std::max(-32768.0f, std::min(32767.0f, f)); }
 void room_moves(const FileContent& c, const std::vector<MTri>& all, const std::vector<PolyKey>& keys, const std::map<PolyKey, MarkFx>& fx,
@@ -441,12 +442,10 @@ void room_moves(const FileContent& c, const std::vector<MTri>& all, const std::v
             any = true;
             for (int e = 0; e < 3; e++) s.move[e] += it->second.move[e];
             s.along += it->second.along;
-            s.win = s.win || it->second.win;
             s.home = s.home || it->second.home;
             s.zb = s.zb || it->second.zb;
         }
         if (!any) continue;
-        if (s.win) r.win.insert(k);
         if (s.home) {
             r.home.insert(k);
             continue;
@@ -478,49 +477,6 @@ void room_moves(const FileContent& c, const std::vector<MTri>& all, const std::v
             }
         }
     };
-    if (!r.win.empty()) {   // Twin winner: the others in its plane over it (as twin_of) - behind it by depth (S45; twin: 2 mm behind its plane, for the bake)
-        std::vector<MTri> m1;
-        place(m1);
-        std::map<PolyKey, float> need;
-        auto lo_hi = [](const MTri& t, float lo[3], float hi[3]) {
-            for (int e = 0; e < 3; e++) {
-                const float a = e == 0 ? t.v[0].x : e == 1 ? t.v[0].y : t.v[0].z, b = e == 0 ? t.v[1].x : e == 1 ? t.v[1].y : t.v[1].z,
-                            d = e == 0 ? t.v[2].x : e == 1 ? t.v[2].y : t.v[2].z;
-                lo[e] = std::min({a, b, d});
-                hi[e] = std::max({a, b, d});
-            }
-        };
-        for (size_t a = 0; a < n; a++) {
-            if (!keys[a].tq || !r.win.count(keys[a])) continue;
-            const MTri& A = m1[a];
-            float nw[3], alo[3], ahi[3];
-            if (!front_of(A, nw)) continue;
-            const float d0 = nw[0] * A.v[0].x + nw[1] * A.v[0].y + nw[2] * A.v[0].z;
-            lo_hi(A, alo, ahi);
-            for (size_t b = 0; b < n; b++) {
-                const PolyKey& kb = keys[b];
-                if (!kb.tq || piece_copy_key(kb.gp) || kb == keys[a] || r.win.count(kb) || r.home.count(kb)) continue;
-                const MTri& B = m1[b];
-                float blo[3], bhi[3];
-                lo_hi(B, blo, bhi);
-                bool out = false;
-                for (int e = 0; e < 3 && !out; e++) out = bhi[e] < alo[e] - 4 || blo[e] > ahi[e] + 4;
-                if (out || !twin_of(A, B)) continue;
-                float s = -1e30f;
-                for (const MVert& v : B.v) s = std::max(s, nw[0] * v.x + nw[1] * v.y + nw[2] * v.z - d0);
-                const float nd = s + 2.0f;   // all its corners 2 mm behind the winner's plane
-                if (nd <= 0.01f) continue;
-                auto it = need.find(kb);
-                if (it != need.end() && it->second >= nd) continue;
-                need[kb] = nd;
-                const float wv[3] = {-nd * nw[0], -nd * nw[1], -nd * nw[2]};
-                float mv[3];
-                turn_back(r.rot[b].data(), wv, mv);
-                r.twin[kb] = {mv[0], mv[1], mv[2]};
-            }
-        }
-        for (auto& kv : r.twin) r.zb.insert(kv.first);   // (S45) in place, behind it by depth (twin - the bake's "move" of them)
-    }
     place(r.moved);
 }
 
@@ -560,20 +516,16 @@ const float* turn_at(const std::vector<std::array<float, 9>>& turns, int i) { re
 
 // 06.11.2026 (player: "...and so it is baked"): the bake's moves as mm for the game - "move" [x, y, z] added to the corners of the
 // mark's record in its group's coordinates, no rule in between: a Pull / Push / twin that loses with none (the rules' decisions,
-// older marks) gets it along its own front; the twins of the player's Twin winners get theirs as marks "from" twin_win (a
-// scene's: of its own winners, over the room's marks). all - the room as composed, keys - its polygons. 12.11.2026 (S45): the
+// older marks) gets it along its own front. all - the room as composed, keys - its polygons. 12.11.2026 (S45): the
 // studio draws a twin that loses in place, behind by depth; its "move" here (2 mm back) is for the game's bake reader of now
 // (pt_renderer.c bk_load: a real move), until the game takes twin_lose as depth
 double round2(double v) { return std::round(v * 100.0) / 100.0; }
 void bake_moves(const FileContent& c, const std::vector<MTri>& all, const std::vector<PolyKey>& keys, json& f) {
     RoomMoves base;
     room_moves(c, all, keys, {}, base);   // the fronts of the polygons in their models
-    auto fill = [&](json& marks, const json* under) {
+    auto fill = [&](json& marks) {
         if (!marks.is_array()) return;
-        json keep = json::array();
-        for (const json& mk : marks)
-            if (sval(mk, "from") != "twin_win") keep.push_back(mk);
-        for (json& mk : keep) {
+        for (json& mk : marks) {
             const std::string m = sval(mk, "mark");
             PolyKey k;
             if (!is_move(m) || mk.contains("move") || !poly_from(mk, k) || !k.tq) continue;   // a whole piece: each along its own
@@ -583,42 +535,11 @@ void bake_moves(const FileContent& c, const std::vector<MTri>& all, const std::v
             const double v = m == "twin_lose" ? -2.0 : (v0 != 0 ? v0 : 2.0) * (m == "push" ? -1.0 : 1.0);
             mk["move"] = json::array({round2(v * fr->second[0]), round2(v * fr->second[1]), round2(v * fr->second[2])});
         }
-        // the player's marks (one of each kind a polygon, a scene's over the room's) moved as the view moves them, the twins
-        std::map<PolyKey, std::map<int, std::pair<const json*, bool>>> um;
-        for (int w = 0; w < 2; w++) {
-            const json* arr = w == 0 ? under : &keep;
-            if (!arr || !arr->is_array()) continue;
-            for (const json& mk : *arr) {
-                PolyKey k;
-                if (!mk.contains("from") && poly_from(mk, k)) um[k][mark_kind(sval(mk, "mark"))] = {&mk, w == 1};
-            }
-        }
-        std::map<PolyKey, MarkFx> fx;
-        bool win = false;
-        for (auto& [k, kinds] : um)
-            for (auto& [kind, e] : kinds) {
-                const std::string m = sval(*e.first, "mark");
-                if (m == "twin_win" && !e.second) continue;   // the room's winners: the room's own list has their twins
-                fx_add(fx[k], m, e.first->contains("value") ? num_of(*e.first, "value") : 2.0, e.first);
-                win = win || m == "twin_win";
-            }
-        if (win) {
-            RoomMoves rm;
-            room_moves(c, all, keys, fx, rm);
-            for (auto& [k, v] : rm.twin) {
-                json mk = poly_json(k);
-                mk["mark"] = "twin_lose";
-                mk["move"] = json::array({round2(v[0]), round2(v[1]), round2(v[2])});
-                mk["from"] = "twin_win";
-                keep.push_back(mk);
-            }
-        }
-        marks = keep;
     };
-    if (f.contains("marks")) fill(f["marks"], nullptr);
+    if (f.contains("marks")) fill(f["marks"]);
     if (f.contains("scenes") && f["scenes"].is_array())
         for (json& e : f["scenes"])
-            if (e.is_object() && e.contains("marks")) fill(e["marks"], &f["marks"]);
+            if (e.is_object() && e.contains("marks")) fill(e["marks"]);
 }
 // 12.11.2026 (S39, player: "in Display, where I edit the room's static, new rules that choose which polygon to keep and solve
 // the z-fighting between the pieces of the location, the loadable ones... give each piece its layers, its priority... the
@@ -662,6 +583,155 @@ bool layers_read(const json& D, LayerOf& lo) {   // false - none set, or Layers 
 bool layers_live(const json& D) {
     LayerOf lo;
     return layers_read(D, lo);
+}
+// 21.12.2026 (S180, the player in ST502 - one polygon picked, two UVs in Polygon texture; "two polygons are shown at one place... why
+// are they shown at all"; on S180's button: "and by default hiding such polygons is set everywhere"): the disc's rooms hold some
+// polygons twice - two of one group on the same corners, facing one way (ST502 127, the disc 3558 in 87 rooms; the later one's UV
+// often squashed or at its page's corner). The console draws a group's polygons into one slot of its ordering table, the first record
+// last (addPrim at the head; pt_renderer.c rl_ot_prio): of such doubles the first one drawn is on top, the others are never seen.
+// Hide doubles: the ones under it, when it covers them whole - no see-through command, no transparent texel (0000; an Opaque one's
+// are black) under its UV - are out, "by" it: in the view, the other pages (so the light map) and the bake (a hide, the game reads
+// it). His Hide on the one on top - the next one drawn is on top; over his Keep, as the layers' hides (two drawn on one place
+// z-fight). DCME_DOUBLES=0 - as before; the room's "doubles_hide": false (Mesh groups' Hide doubles) - off in it
+bool doubles_env() {
+    static int v = -1;
+    if (v < 0) {
+        const char* e = std::getenv("DCME_DOUBLES");
+        v = (e && *e == '0') ? 0 : 1;
+    }
+    return v != 0;
+}
+bool doubles_on(const json& D) { return doubles_env() && !layers_off(D, "doubles_hide"); }
+// a polygon's triangles (each place of it) over what lies under them on their corners: 0 - they cover it whole, 1 - see-through,
+// 2 - a transparent texel under their UV (the view's nearest texel, the corners at texel centres: a texel whose square a UV
+// triangle touches)
+int doubles_solid(const std::vector<const MTri*>& tris, const Vram& vr) {
+    std::vector<uint32_t> px;
+    for (const MTri* t : tris) {
+        if (t->code & 2) return 1;
+        if (!(t->code & 4) || t->opq) continue;   // its colour, no picture; (S47) Opaque - its 0000 black
+        double P[3][2];
+        int u0 = 255, v0 = 255, u1 = 0, v1 = 0;
+        for (int c = 0; c < 3; c++) {
+            P[c][0] = t->v[c].u;
+            P[c][1] = t->v[c].v;
+            u0 = std::min(u0, (int)t->v[c].u);
+            v0 = std::min(v0, (int)t->v[c].v);
+            u1 = std::max(u1, (int)t->v[c].u);
+            v1 = std::max(v1, (int)t->v[c].v);
+        }
+        const int w = u1 - u0 + 1, h = v1 - v0 + 1;
+        vr.decode_rect(t->tpage, clut_x(t->clut), clut_y(t->clut), u0, v0, w, h, px);
+        if (px.size() < (size_t)w * (size_t)h) return 2;
+        for (int y = v0; y <= v1; y++)
+            for (int x = u0; x <= u1; x++) {
+                if ((px[(size_t)(y - v0) * (size_t)w + (size_t)(x - u0)] >> 24) != 0) continue;
+                bool apart = false;   // the texel's square [x - 0.5, x + 0.5] x [y - 0.5, y + 0.5] apart from the UV triangle: on an edge's normal
+                for (int e = 0; e < 3 && !apart; e++) {
+                    const double nx = P[(e + 1) % 3][1] - P[e][1], ny = P[e][0] - P[(e + 1) % 3][0];
+                    if (nx == 0 && ny == 0) continue;
+                    double t0 = 1e30, t1 = -1e30;
+                    for (int c = 0; c < 3; c++) {
+                        const double d = nx * P[c][0] + ny * P[c][1];
+                        t0 = std::min(t0, d);
+                        t1 = std::max(t1, d);
+                    }
+                    const double s = nx * x + ny * y, r = 0.5 * (fabs(nx) + fabs(ny));
+                    apart = s + r < t0 - 1e-9 || s - r > t1 + 1e-9;
+                }
+                if (!apart) return 2;
+            }
+    }
+    return 0;
+}
+// the counts of doubles_of: the sets with doubles under a drawn one, the doubles out (of another texture than the one over them; with
+// a flat UV - a squashed one), the sets kept (the one on top see-through; a transparent texel under it), the sets whose one on top is
+// flat and none of those under it is
+struct DoublesNote {
+    int sets = 0, out = 0, differ = 0, flat_out = 0, see = 0, clear = 0, flat_top = 0;
+};
+bool doubles_flat(const std::vector<const MTri*>& tris) {   // its UV triangles all under half a texel
+    for (const MTri* t : tris) {
+        const double a = fabs((double)(t->v[1].u - t->v[0].u) * (double)(t->v[2].v - t->v[0].v) -
+                              (double)(t->v[2].u - t->v[0].u) * (double)(t->v[1].v - t->v[0].v));
+        if (a >= 1.0) return false;   // the doubled area
+    }
+    return true;
+}
+std::string doubles_note_text(const DoublesNote& d) {
+    return strfmt("%d sets: %d doubles out (%d of another texture, %d flat); kept: %d sets - the one on top see-through, %d - a transparent "
+                  "texel under it; %d sets - the one on top flat, none under it",
+                  d.sets, d.out, d.differ, d.flat_out, d.see, d.clear, d.flat_top);
+}
+// the doubles of the room's triangles all (keys - their polygons; a piece's copy and one with no key - none): the sets of one group's
+// polygons of one kind on the same corners (a quad's four, a triangle's three; all its places), facing one way (as the game's key: the
+// main axis of its first triangle's front and its sign - a face and its back are no doubles), in their records' order. drawn - a
+// polygon drawn otherwise; solid - doubles_solid of its triangles. out: each double out -> the one over it (the first drawn of its
+// set, when it covers them whole); note - the counts
+void doubles_of(const std::vector<MTri>& all, const std::vector<PolyKey>& keys, const std::function<bool(const PolyKey&)>& drawn,
+                const std::function<int(const std::vector<const MTri*>&)>& solid, std::map<PolyKey, PolyKey>& out, DoublesNote* note = nullptr) {
+    out.clear();
+    const size_t n = std::min(all.size(), keys.size());
+    std::map<PolyKey, std::vector<const MTri*>> tri;
+    for (size_t i = 0; i < n; i++)
+        if (keys[i].tq && !piece_copy_key(keys[i].gp)) tri[keys[i]].push_back(&all[i]);
+    using Sig = std::tuple<uint32_t, char, int, std::vector<int64_t>>;
+    std::map<Sig, std::vector<PolyKey>> sets;
+    for (const auto& [k, ts] : tri) {
+        std::vector<int64_t> c;
+        for (const MTri* t : ts)
+            for (const MVert& v : t->v)
+                c.push_back(((int64_t)(uint16_t)v.x << 32) | ((int64_t)(uint16_t)v.y << 16) | (int64_t)(uint16_t)v.z);
+        std::sort(c.begin(), c.end());
+        c.erase(std::unique(c.begin(), c.end()), c.end());
+        const MVert* v = ts[0]->v;
+        const double ax = v[1].x - v[0].x, ay = v[1].y - v[0].y, az = v[1].z - v[0].z;
+        const double bx = v[2].x - v[0].x, by = v[2].y - v[0].y, bz = v[2].z - v[0].z;
+        const double nx = ay * bz - az * by, ny = az * bx - ax * bz, nz = ax * by - ay * bx;
+        const double fx = fabs(nx), fy = fabs(ny), fz = fabs(nz);
+        const int side = (fx >= fy && fx >= fz) ? (nx > 0 ? 1 : 2) : (fy >= fz) ? (ny > 0 ? 3 : 4) : (nz > 0 ? 5 : 6);
+        sets[Sig{k.gp, k.tq, side, std::move(c)}].push_back(k);
+    }
+    for (auto& [s, ks] : sets) {
+        if (ks.size() < 2) continue;
+        std::sort(ks.begin(), ks.end());   // one group, one kind: by the record
+        size_t top = ks.size();
+        for (size_t a = 0; a < ks.size(); a++)
+            if (drawn(ks[a])) {
+                top = a;
+                break;
+            }
+        if (top >= ks.size()) continue;
+        int nd = 0;
+        for (size_t a = top + 1; a < ks.size(); a++) nd += drawn(ks[a]) ? 1 : 0;
+        if (!nd) continue;
+        if (note) note->sets++;
+        const std::vector<const MTri*>& tt = tri[ks[top]];
+        const int so = solid(tt);
+        if (so) {
+            if (note) (so == 1 ? note->see : note->clear)++;
+            continue;
+        }
+        bool any_flat = false;
+        for (size_t a = top + 1; a < ks.size(); a++) {
+            if (!drawn(ks[a])) continue;
+            out[ks[a]] = ks[top];
+            if (!note) continue;
+            note->out++;
+            const std::vector<const MTri*>& ta = tri[ks[a]];
+            bool same = ta.size() == tt.size();
+            for (size_t q = 0; same && q < ta.size(); q++) {
+                same = ta[q]->tpage == tt[q]->tpage && ta[q]->clut == tt[q]->clut;
+                for (int c = 0; same && c < 3; c++) same = ta[q]->v[c].u == tt[q]->v[c].u && ta[q]->v[c].v == tt[q]->v[c].v;
+            }
+            if (!same) note->differ++;
+            if (doubles_flat(ta)) {
+                note->flat_out++;
+                any_flat = true;
+            }
+        }
+        if (note && doubles_flat(tt) && !any_flat) note->flat_top++;
+    }
 }
 struct LayerCut {
     std::set<PolyKey> hide;                         // covered whole: not drawn
@@ -1015,7 +1085,7 @@ void bake_layers(const FileContent& c, const std::vector<MTri>& all, const std::
         PolyKey k;
         const std::string from = sval(mk, "from"), m = sval(mk, "mark");
         const bool mv = is_move(m) || m == "move";
-        if (!from.empty() && from != "twin_win" && from != "layer" && poly_from(mk, k) &&
+        if (!from.empty() && from != "layer" && poly_from(mk, k) &&
             ((lc.win.count(k) && (act_code(m) == A_HIDE || mv)) || (lc.push.count(k) && mv)))
             continue;
         keep.push_back(mk);
@@ -1037,27 +1107,6 @@ void bake_layers(const FileContent& c, const std::vector<MTri>& all, const std::
     }
     f["marks"] = keep;
 }
-// the box of box select on the screen: a point of it in the triangle, an edge of the triangle across it (Liang-Barsky)
-bool pt_in_tri2(float px, float py, const float* x, const float* y) {
-    const float d1 = (px - x[1]) * (y[0] - y[1]) - (x[0] - x[1]) * (py - y[1]);
-    const float d2 = (px - x[2]) * (y[1] - y[2]) - (x[1] - x[2]) * (py - y[2]);
-    const float d3 = (px - x[0]) * (y[2] - y[0]) - (x[2] - x[0]) * (py - y[0]);
-    return !((d1 < 0 || d2 < 0 || d3 < 0) && (d1 > 0 || d2 > 0 || d3 > 0));
-}
-bool seg_hits_box(float ax, float ay, float bx, float by, float x0, float y0, float x1, float y1) {
-    float t0 = 0, t1 = 1;
-    const float dx = bx - ax, dy = by - ay;
-    const float p[4] = {-dx, dx, -dy, dy}, q[4] = {ax - x0, x1 - ax, ay - y0, y1 - ay};
-    for (int i = 0; i < 4; i++) {
-        if (p[i] == 0) { if (q[i] < 0) return false; continue; }
-        const float r = q[i] / p[i];
-        if (p[i] < 0) t0 = std::max(t0, r);
-        else t1 = std::min(t1, r);
-        if (t0 > t1) return false;
-    }
-    return true;
-}
-
 bool fixed_rec(const CameraRec& r) {   // as ui_view.cpp fixed_cam: type 1 with an eye and a target
     const uint8_t* p = r.raw;
     return p[0] == 1 && (s16(p + 52) != s16(p + 44) || s16(p + 54) != s16(p + 46) || s16(p + 56) != s16(p + 48));
@@ -1090,13 +1139,6 @@ int rule_cat_ix(const json& e) {
         if (c == kRuleCats[i].key) return i;
     return 2;   // a category the studio does not know yet: with the room's geometry
 }
-
-// the game's rules of the cut in front of a camera of the game (Original): their values for the room are edited in the section
-// of the cut
-const char* const kCutRules[] = {"DC_ROOM_ZNEAR",         "DC_ORIG_NEAR_CLIP",     "DC_CONSOLE_CULL_WS",       "DC_ORIG_WIDE_CULL",
-                                 "DC_GAMECAM_BIGPRIM",    "DC_NATIVE_CAM_CULL",    "DC_ORIG_CONSOLE_SET",      "DC_ORIG_VZ_LIVE",
-                                 "DC_ORIG_HIDDEN_SINGLE", "DC_ORIG_HIDDEN_STICKY", "DC_ORIG_HIDDEN_KEEP",      "DC_ORIG_HIDDEN_VER_SHARE",
-                                 "DC_ORIG_WIDE_KEEP",     "DC_ORIG_WIDE_SHARE"};
 
 // a camera of the game: its eye and the unit direction it looks in
 struct Cam { float e[3] = {0, 0, 0}, d[3] = {0, 0, 1}; bool ok = false; };
@@ -1466,7 +1508,9 @@ fs::path App::bake_dir() {
 // chosen in Game and folders): Edit Mesh's Save and Bake lights write the rooms' bakes there - the mod's own data, the installer
 // builds the game with it - as before S116. A studio with none (the public one: its zip has no RoomBake) writes them into mods - the
 // bake of the package it works in, over his. --packbake-probe checks the public way with a RoomBake of its own (the base)
-bool App::bakes_in_mod() { return pb_public_ || bake_dir().empty(); }
+// 13.12.2026 (S124, MODES_SPEC 1: "the mode's bakes lie inside its folder, as a public studio's package's; the mode writes nothing
+// into RoomBake"): a game mode worked in takes the public way in his studio too - its base: RoomBake's bake (room_base_key)
+bool App::bakes_in_mod() { return pb_public_ || bake_dir().empty() || mode_on(); }
 
 // 10.12.2026 (S118, the main session: "Save in Edit Mesh ... writes into the folder of this room in the package,
 // mods\<package>\rooms\STxxx\, beside polygon_uv.json. No bake\ of its own is needed"; "over": the mod keeps only what the modder
@@ -1511,6 +1555,7 @@ std::string App::room_base_key(const std::string& st, fs::path* exe, fs::path* f
     fs::path x, f;
     if (!base_exe_.empty()) x = base_exe_;
     else if (!bake_over_.empty()) f = bake_over_ / "display" / u8path("ST" + st + ".json");
+    else if (mode_on() && !pb_public_ && !bake_dir().empty()) f = bake_dir() / "display" / u8path("ST" + st + ".json");   // (S124) his mode: over his bake
     else {
         fs::path g;
         if (!set_.mods.empty()) g = mods_root().parent_path();
@@ -1673,8 +1718,9 @@ bool App::room_bake_put(const std::string& st, json full, std::string& err, json
             err = "no RoomBake folder";
             return false;
         }
-        if (!bake_write(out, full, err)) return false;
-        if (what) *what = "Saved " + bake_where(out);
+        std::string kept;
+        if (!bake_write(out, full, err, &kept)) return false;
+        if (what) *what = "Saved " + bake_where(out) + (kept.empty() ? std::string() : "; the old file did not read: kept as " + kept);
         if (now) *now = std::move(full);
         return true;
     }
@@ -1684,17 +1730,22 @@ bool App::room_bake_put(const std::string& st, json full, std::string& err, json
         return false;
     }
     std::error_code ec;
-    const bool was = fs::is_regular_file(m, ec);
+    bool was = fs::is_regular_file(m, ec);
+    json d, b;
+    if (!room_edits_of(st, std::move(full), d, &b, err, again)) return false;
+    std::string bak;
     if (was) {
         json old;
         std::string oe;
-        if (!em_read(m, old, &oe)) {
-            err = bake_where(m) + " does not read (" + oe + "): not written over";
-            return false;
+        if (!em_read(m, old, &oe)) {   // 22.12.2026 (S182, the review): it was "not written over", and the room's Save never went through
+            bak = put_aside(m);
+            if (bak.empty()) {
+                err = bake_where(m) + " does not read (" + oe + ") and cannot be put aside";
+                return false;
+            }
+            was = false;
         }
     }
-    json d, b;
-    if (!room_edits_of(st, std::move(full), d, &b, err, again)) return false;
     if (em_empty(d)) {
         if (was) {
             const bool gone = !pb_probe_.empty() || !emn_probe_.empty() ? fs::remove(m, ec) : rep_bin(m);   // a check: no Recycle Bin
@@ -1706,9 +1757,13 @@ bool App::room_bake_put(const std::string& st, json full, std::string& err, json
         }
         if (what) *what = was ? "No edits of the room left: " + bake_where(m) + " taken away" : std::string("No edits of the room: nothing written");
     } else {
-        if (!em_write(m, d, err)) return false;
+        if (!em_write(m, d, err)) {
+            put_back(m, bak);
+            return false;
+        }
         if (what) *what = "Saved " + bake_where(m) + " (" + em_summary(d) + ")";
     }
+    if (what && !bak.empty()) *what += "; the old file did not read: kept as " + bak;
     if (now) *now = em_apply(b, d);
     return true;
 }
@@ -1726,6 +1781,15 @@ std::vector<std::string> App::room_mesh_mods(const std::string& st) {
     const bool in_pack = work_root() != m;
     std::error_code ec;
     if ((his || in_pack) && fs::is_regular_file(m / "rooms" / rel, ec)) who.push_back("the mods folder itself");
+    if (mode_on()) {   // 13.12.2026 (S124): a game mode - the layers under it (packs.cpp mods_layers)
+        for (const auto& l : mods_layers(m))
+            if (l.first != m && l.first != mode_dir_ && fs::is_regular_file(l.first / "rooms" / rel, ec)) {
+                const std::string d = path_u8(l.first.filename());
+                const int k = packs_.find(d);
+                who.push_back(k >= 0 && packs_.mods == m ? packs_.packs[(size_t)k].name : d);
+            }
+        return who;
+    }
     for (const auto& o : pack_order(m)) {
         if (!o.second) continue;
         if (!his && in_pack && !_stricmp(o.first.c_str(), set_.work.c_str())) continue;
@@ -1874,7 +1938,9 @@ const App::StoryNow& App::story_of(Loaded& L) {
         std::vector<ScriptAtom> atoms;
         Bytes mine;
         std::string err;
-        if (script_decompose(*blk, L.c.room, im, err) && script_from_text(im, E.script, atoms, err) && script_assemble(im, atoms, mine, err)) {
+        const bool read = script_decompose(*blk, L.c.room, im, err) && script_from_text(im, E.script, atoms, err);
+        if (read) script_keep_pieces(atoms);   // (S200) the player's own pieces stay, as in the game
+        if (read && script_assemble(im, atoms, mine, err)) {
             sec = std::move(mine);
             s.edited = true;
         } else s.note = "The script as edited does not read (" + err + "): the disc's is read";
@@ -1883,12 +1949,14 @@ const App::StoryNow& App::story_of(Loaded& L) {
         roots.clear();
         for (size_t i = 0; i + sizeof(CameraRec) <= E.cams.size(); i += sizeof(CameraRec)) roots.push_back(E.cams[i + 2]);
     }
-    s.dyn = room_dyn(sec, roots);
+    s.dyn = room_dyn(sec, roots, L.c.room.stage);
+    static const char* off = std::getenv("DCME_KIND_START");
+    if (!(off && *off == '0')) s.goes = room_start_goes(L.c, s.dyn);   // (S203)
     return s;
 }
 
 std::string App::kind_words(const std::string& k) {   // 13.11.2026 (S50): ui.h
-    return k == "moves"    ? "moves: an animation plays on it"
+    return k == "moves"    ? "moves: the script or an animation moves it"
            : k == "story"  ? "story: the story's flags show or hide it"
            : k == "swap"   ? "swap: another model takes its place"
            : k == "gone"   ? "gone: the game takes it away"
@@ -1922,6 +1990,8 @@ bool App::only_in_scene(Loaded& L, const json& p) {
     const std::set<int64_t>* any = L.ed.shown_any();
     const int64_t at = p.value("at", (int64_t)-1);
     if (!any || p.value("item", false) || p.contains("from") || at < 0 || at >= (int64_t)kNewPieceAt || any->count(at)) return false;
+    uint32_t gp = 0;
+    if (hex_parse(sval(p, "group"), gp) && story_of(L).goes_at(p.value("slot", -1), gp)) return false;   // (S203) the room's start itself puts it there (ST60F's corpses)
     return kind_dynamic(piece_kind(L, p));
 }
 
@@ -1934,35 +2004,49 @@ bool App::scr_holds(Loaded& L, const VmState& st, int k) {
     if (!q.alive || q.type != 0 || q.parent_cat != 0) return false;   // a stage routine moves it, it hangs on a section or an actor: the game's own
     const std::string w = group_dyn_word(L, q.gp);
     if (!(w.empty() || w == "swap" || w == "gone" || w == "entry" || w == "flags")) return false;   // the game changes it
+    if (!q.shown && !vm_hid_by_camera(st, k) && scr_hall(L, st)) return false;   // (S202) its hall is not there
     if (!st.model || q.taken) return true;   // no model (the script does not assemble): held; the model took it from the table
     for (int j = 0; j < 3; j++)
         if (q.rest_place[j] != 0 || q.rest_turn[j] != 0) return false;   // placed: only as the model took it
     return q.built;   // at the room's zero: its group in the room build at the tick's flags
 }
 
-// 13.11.2026 (S56): ui.h
-bool App::room_problem(const std::string& st) const {
-    if (st.empty() || !set_.ui.is_object() || !set_.ui.contains("problem_rooms") || !set_.ui.at("problem_rooms").is_array()) return false;
-    for (const json& v : set_.ui.at("problem_rooms"))
-        if (v.is_string() && v.get<std::string>() == st) return true;
-    return false;
+// 26.12.2026 (S202, the player in ST611, the T-Rex after the cart: "in the studio a piece of the wall is there together with the lift"):
+// a scene hides the whole station and lets a running tunnel past in its place; the station's one piece that never moves (11A710) was
+// held there by its Always (S102) - a wall going along with the cart. What a scene hides is let go while another hall stands in the
+// room's place; a camera's shot that shows another part of the room holds it as before. DCME_HALL=0 (checks) - as before
+bool App::scr_hall(Loaded& L, const VmState& st) {
+    static const char* off = std::getenv("DCME_HALL");
+    if (!scr_.tl || (off && *off == '0')) return false;
+    if (scr_.hall_tick != st.tick) {
+        scr_.hall_tick = st.tick;
+        scr_.hall = ride_hall_taken(L.c, scr_.tl->at(0), st) >= kRideHall;
+    }
+    return scr_.hall;
 }
 
-void App::room_problem_put(const std::string& st, bool on) {
-    if (st.empty()) return;
-    if (!set_.ui.is_object()) set_.ui = json::object();
-    json keep = json::array();
-    if (set_.ui.contains("problem_rooms") && set_.ui["problem_rooms"].is_array())
-        for (const json& v : set_.ui["problem_rooms"])
-            if (v.is_string() && v.get<std::string>() != st) keep.push_back(v);
-    if (on) keep.push_back(st);
-    if (keep.empty()) set_.ui.erase("problem_rooms");
-    else set_.ui["problem_rooms"] = keep;
-    save_settings();
+// 26.12.2026 (S200): ui.h - what the script moves or turns while she is in the room (RoomDyn::moved) is dynamic, whatever the story file
+// calls it: its kinds came from runs of the script that did not come to every routine (ST10D's fans "camera", ST407's "static").
+// DCME_KIND_MOVED=0 (checks) - by the story file alone, as before
+// 26.12.2026 (S203, the player of the big lift, ST60F: "there are corpses baked into its floor that are not there at the moment"): a piece the
+// room's start puts up on some of its ways only, with nothing in its place on the others, comes and goes with the story too (the file has it
+// as "entry" or, where the way hangs on the room she comes from, "static"). DCME_KIND_START=0 (checks) - as before
+std::string App::piece_kind(Loaded& L, const json& p) {
+    const std::string k = piece_told(L, p);
+    if (k == "item" || kind_in_play(k)) return k;
+    static const char* off = std::getenv("DCME_KIND_MOVED");
+    if (off && *off == '0') return k;
+    const StoryNow& s = story_of(L);
+    const int slot = p.value("slot", -1);
+    const auto m = s.dyn.moved.find(slot);
+    uint32_t gp = 0;
+    if (!hex_parse(sval(p, "group"), gp)) return k;
+    if (m != s.dyn.moved.end() && m->second.count(gp & 0x1FFFFFu)) return "moves";
+    return s.goes_at(slot, gp) ? std::string("story") : k;
 }
 
 // 13.11.2026 (S50): ui.h - the disc's commands by the story file (their group), the rest by the studio's reading of the slot
-std::string App::piece_kind(Loaded& L, const json& p) {
+std::string App::piece_told(Loaded& L, const json& p) {
     if (p.value("item", false)) return "item";
     const StoryNow& s = story_of(L);
     const int64_t at = p.value("at", (int64_t)-1);
@@ -1981,7 +2065,7 @@ std::string App::piece_kind(Loaded& L, const json& p) {
         if (!k.empty()) return k;
     }
     const std::string lab = room_dyn_slot_label(s.dyn, p.value("slot", -1));
-    return lab.empty() || lab == "never" ? "static" : lab == "swap" ? "swap" : lab == "flags" ? "entry" : "story";
+    return lab.empty() || lab == "never" || lab == "moves" ? "static" : lab == "swap" ? "swap" : lab == "flags" ? "entry" : "story";   // (S200) moves: by its group (piece_kind)
 }
 
 // 13.11.2026 (S53): ui.h. ST204: the camera routines hide slots 8 and 9 in every shot (SHOW 3 8 = 0, SHOW 3 9 = 0), event 6
@@ -2030,12 +2114,14 @@ void App::disp_open(Loaded& L) {
         disp_.groups = bake_groups(L.c);
         disp_kept_sync();   // 09.11.2026 (S28): no decisions of the room before (S93: none of its bake either)
         disp_sel_.clear();
+        disp_sel_was_.clear();
         disp_gsel_ = 0;
         disp_twins_.clear();
         disp_off_.clear();
         disp_out_.clear();   // (S38a) the pieces taken out: this room's
         disp_out_n_ = 0;
         disp_only_ = false;
+        disp_where_ = 0;   // (S186) Where of the Marks: everywhere again
         disp_shot_ = -1;
         disp_msg_.clear();
         disp_t_ = -1;
@@ -2185,6 +2271,14 @@ bool App::orig_baked_play() const {
     return s >= 0 && s < (int)scr_.shots.size() && !scr_.shots[s].scripted && scr_scene_id_now().empty();
 }
 
+// 15.12.2026 (S140, the player 15.12 with shots of the two sections: "I do not understand what they are for, never opened them";
+// then "yes, remove these sections, nothing extra in the studio"): What the game does is not on Edit Mesh, nor the line of the
+// rules' decisions; the game's calculation is off (calc_on_: no copy of the game asked in the background), Save keeps the decisions
+// the room's bake holds (S93). Shown for the checks only: a probe that turns the calculation on, DCME_DEV_PANELS=1.
+// 22.12.2026 (S183, the player: "what to remove? ... rules ... yes"): no Rules of the game and no "Its rules" of the Cut at all - no
+// room of his has a rule of its own; a bake or a mod that has them (rules_set) keeps them, the game takes them as before
+bool App::dev_panels() const { return calc_on_ || std::getenv("DCME_DEV_PANELS") != nullptr; }
+
 // 03.12.2026 (S103, the review): the game's camera clips every triangle at H/2 of its shot (pt_renderer.c rr_znear, in Original and
 // the cutscenes) - the near plane of a view through camera cam (mm)
 float App::game_near_mm(Loaded& L, int cam) {
@@ -2226,16 +2320,19 @@ int App::disp_cut_cam(Loaded& L) {
 // middle of its zones)
 bool App::disp_cam_now(Loaded& L, int cam, float e[3], float t[3]) {
     const std::vector<CameraRec> cams = cams_now(L.c);
+    // 29.12.2026 (S205): walked through it by the keys - on its way over (cams_glide_) where it is, a fixed one of type 34 or 35 with
+    // its target as far as she took it
+    const bool walked = view_cam_ == cam && view_walk_ && cams_reg_cam_ok_ && cams_reg_cam_rec_ == cam && cams_reg_f_ == L.c.file;
     // (the review) a fixed one: its record's wherever she is - the view's may be off it (look_from keeps the pitch off the vertical)
-    if (cam >= 0 && cam < (int)cams.size() && cam_kind(cams[cam].raw) == CAMK_FIXED) {
+    if (cam >= 0 && cam < (int)cams.size() && cam_kind(cams[cam].raw) == CAMK_FIXED && !(walked && cams_glide_.on)) {
         const uint8_t* p = cams[cam].raw;
-        for (int k = 0; k < 3; k++) e[k] = (float)s16(p + 52 + k * 2), t[k] = (float)s16(p + 44 + k * 2);
+        for (int k = 0; k < 3; k++) e[k] = (float)s16(p + 52 + k * 2), t[k] = (float)s16(p + 44 + k * 2) + (walked ? cams_reg_off_[k] : 0.0f);
         return e[0] != t[0] || e[1] != t[1] || e[2] != t[2];
     }
     if (scr_on_ && scr_.tl && scr_.f == L.c.file)
         if (const VmState* st = scr_state(scr_tick_))
             if (!st->cam.scripted && st->cam.rec == cam && scr_room_cam(L, *st, e, t)) return true;
-    if (view_cam_ == cam && view_walk_ && cams_reg_cam_ok_ && cams_reg_cam_rec_ == cam && cams_reg_f_ == L.c.file) {
+    if (walked) {
         memcpy(e, cams_reg_cam_, 3 * sizeof(float));
         memcpy(t, cams_reg_cam_ + 3, 3 * sizeof(float));
         return true;
@@ -3100,7 +3197,7 @@ void App::disp_delete(RoomEdit& E, json& M) {
 bool App::disp_dup(Loaded& L, json& M, bool in_place, bool jump) {
     RoomEdit& E = L.ed;
     if (scr_scene_marks_ && scr_on_) {   // Marks for a scene: the piece would be the room's, they hidden in the scene only
-        say_no(E, std::string(in_place ? "Not made a piece: " : "Not duplicated: ") + "Marks for a scene is on - a piece is of the whole room");
+        say_no(E, std::string(in_place ? "Not made a piece: " : "Not duplicated: ") + "Where is This cutscene - a piece is of the whole room");
         return false;
     }
     for (const PolyKey& k : disp_sel_)   // 05.12.2026 (S104): a placed piece's polygons - Pieces duplicates the piece itself
@@ -3597,10 +3694,6 @@ void App::disp_refresh(Loaded& L, bool keep_view) {
     {
         RoomMoves rm;
         room_moves(L.c, disp_all_, disp_all_keys_, fxm, rm);
-        for (auto& kv : rm.twin) {   // behind a Twin winner (S45: in place, by depth)
-            disp_back_.insert(kv.first);
-            disp_zb_by_[kv.first].insert("Twin winner");
-        }
         disp_zb_ = rm.zb;
         for (const auto& [k, v] : lc.push) {   // (S39) behind a higher layer's polygon
             DispMoveBy& b = disp_move_by_[k];
@@ -3683,7 +3776,7 @@ void App::disp_refresh(Loaded& L, bool keep_view) {
     // game draws them (its log of 14.11: "kept room body"). The script still decides a piece the game changes (scr_holds: moves,
     // story, hides, shows, prop, event, a stage routine's or one hanging on another), one the game's model does not have at the
     // tick or never lets in (md_group_ok: an indicator under 3 polygons, a group the script hangs on a section) and one not in
-    // Always; Force draws it. The run follows the model tick by tick, as the game builds the room at each
+    // Always; (S202) and one whose hall a scene has put another in place of (scr_hall). Force draws it. The run follows the model tick by tick, as the game builds the room at each
     // tick's flags and phase (room_vm.cpp, the end of a tick): VmSection::taken - the table's place the model took (shown two
     // ticks in a row, or a camera's shot shows its slot with it when the room is built anew: md_whole_load), ::built - assembled
     // at the room's zero and kept by the build at the tick's flags (the game's "no camera shows (the story's)", the disc's ST10B
@@ -3816,6 +3909,9 @@ void App::disp_refresh(Loaded& L, bool keep_view) {
         return !one && (two || tex_two(disp_allm_[i]));
     };
     std::vector<MTri> vis;
+    // 21.12.2026 (S180): each triangle drawn but for the view's own (the eye, Only picked) - the doubles go by it - and drawn
+    std::vector<uint8_t> sh_room(disp_all_.size(), 0), sh_view(disp_all_.size(), 0);
+    std::vector<uint64_t> marked_out;   // (S195) in a scene: what the room's marks leave out
     for (size_t i = 0; i < disp_all_.size(); i++) {
         const PolyKey& k = disp_all_keys_[i];
         bool show = true;
@@ -3880,12 +3976,67 @@ void App::disp_refresh(Loaded& L, bool keep_view) {
             auto rs = disp_res_.find(k);   // a polygon's triangles (a quad's two, its piece at two places): drawn when one is
             if (rs == disp_res_.end()) disp_res_[k] = why;
             else if (why == R_DRAWN) rs->second = R_DRAWN;
+            if (st_now && (why == R_HIDE_MINE || why == R_HIDE_RULE || why == R_NEVER || why == R_BODY || why == R_BODY_GAME || why == R_LAYER)) marked_out.push_back(ride_tri_key(disp_all_[i]));
+            sh_room[i] = show ? 1 : 0;   // (S180)
             if (disp_eye_off(k) || (disp_only_ && disp_gsel_ && k.gp != disp_gsel_)) show = false;   // (S38a: taken out - its piece's eye)
         } else if (disp_only_ && disp_gsel_) show = false;
-        if (!show) continue;
+        sh_view[i] = show ? 1 : 0;
+    }
+    // 25.12.2026 (S195, the player in ST60F's lift scene: "the light goes out in the middle of it, and it stays out though they ride
+    // on... the textures change a little"): the script makes the walls of the way anew there, painted yellow, over a dark version of
+    // the floor's walls at the same place; the console paints the later one over, the game leaves the other out (DC_ROOM_PAINTED), and
+    // the view drew both by depth - the dark one was seen. So of two versions of a place the scene shows the one the game does: all of
+    // a version painted over whole; of one painted over in part - what is, of a piece the game moves or changes (the still pieces of a
+    // baked room it draws by the bake, all of them)
+    if (st_now) {
+        std::sort(marked_out.begin(), marked_out.end());
+        marked_out.erase(std::unique(marked_out.begin(), marked_out.end()), marked_out.end());
+        const RidePainted* pt = scr_painted(L, scr_tick_, marked_out);
+        std::map<uint32_t, bool> still;
+        std::set<PolyKey> over, seen;
+        for (size_t i = 0; pt && i < disp_all_.size() && i < scr_src_.size(); i++) {
+            const int s = scr_src_[i];
+            const PolyKey& k = disp_all_keys_[i];
+            if (!sh_room[i] || !k.tq) continue;
+            bool out = s >= 0 && s < kVmSections && !pt->off[s].empty() && std::binary_search(pt->off[s].begin(), pt->off[s].end(), ride_tri_key(disp_all_[i]));
+            if (out && !pt->whole[s]) {
+                auto it = still.find(k.gp);
+                if (it == still.end()) it = still.emplace(k.gp, group_dyn_word(L, k.gp).empty()).first;
+                out = !it->second;
+            }
+            if (!out) {
+                seen.insert(k);
+                continue;
+            }
+            sh_room[i] = sh_view[i] = 0;
+            disp_hidden_.push_back((int)i);
+            over.insert(k);
+        }
+        for (const PolyKey& k : over)
+            if (!seen.count(k)) disp_res_[k] = R_PAINTED;
+    }
+    // 21.12.2026 (S180): Hide doubles - a double under one of its group drawn over it out (doubles_of: the room's triangles where the
+    // pieces stand, the marks' moves not counted)
+    disp_doubles_.clear();
+    if (doubles_on(D)) {
+        std::set<PolyKey> on;
+        for (size_t i = 0; i < disp_all_.size(); i++)
+            if (sh_room[i] && disp_all_keys_[i].tq) on.insert(disp_all_keys_[i]);
+        doubles_of(disp_all_, disp_all_keys_, [&](const PolyKey& q) { return on.count(q) > 0; },
+                   [&](const std::vector<const MTri*>& t) { return dbl_solid(L, t); }, disp_doubles_);
+        for (size_t i = 0; i < disp_all_.size(); i++) {
+            const PolyKey& k = disp_all_keys_[i];
+            if (!sh_room[i] || !k.tq || !disp_doubles_.count(k)) continue;
+            sh_view[i] = 0;
+            disp_hidden_.push_back((int)i);
+            disp_res_[k] = R_DOUBLE;
+        }
+    }
+    for (size_t i = 0; i < disp_all_.size(); i++) {
+        if (!sh_view[i]) continue;
         disp_vis_.push_back((int)i);
         vis.push_back(disp_allm_[i]);
-        disp_keys_.push_back(k);
+        disp_keys_.push_back(disp_all_keys_[i]);
     }
     // Two-sided: its back drawn (its polygon's mark or its piece's)
     disp_mesh_ = std::move(vis);
@@ -4036,6 +4187,7 @@ void App::disp_refresh(Loaded& L, bool keep_view) {
     // 09.12.2026 (S113): the bake's smoothing as the game draws it, in either type (smooth_fx); disp_mesh_ keeps the room's colours
     smooth_n_ = smooth_fx(L, disp_mesh_, nullptr, disp_mesh_sm_, disp_mesh_fx_);
     v3d_.set_mesh(disp_mesh_sm_.empty() ? disp_mesh_ : disp_mesh_sm_, room_vram(L), keep_view, &disp_mesh_fx_);
+    disp_view_gen_ = v3d_.mesh_gen();   // 14.12.2026 (S130): lights_game lights this list (the Light list over the view)
     // 07.11.2026: the cut shape orange (in the scene's view too); in a shot of the script's camera the free view also has its
     // eye's path through the shot (cyan) and a cross where it is now
     disp_lines_.clear();
@@ -4064,6 +4216,7 @@ void App::disp_refresh(Loaded& L, bool keep_view) {
     disp_pick_gen_ = pick_gen_;
     disp_key_ = disp_view_key(L);
     disp_okey_.clear();
+    if (sel_.k == K_SCRIPT) scenario_refresh(L);   // 13.12.2026 (S125): the Script page pages through - its marks over this room
 }
 
 // 29.11.2026 (S91, ST504; the player: "this room... with spoilt textures... it is unclear whether it is that room or not. It must
@@ -4107,7 +4260,7 @@ std::map<uint32_t, int> App::disp_body_out(Loaded& L, const json& D) {
 // other modes the room shows as I changed it in Display"): the room's own triangles of the other pages' view (room_view_tris: out
 // with its src, in step) as Display's Modern draws them from the same doc, saved or not - the pieces Never leaves out, what the
 // marks hide (Keep - drawn), the decisions of the rules on in Modern, the moves for real (Pull / Push; Original position - none),
-// two - the marks' Two-sided (1) and, S45, a twin that loses (twin_lose, a Twin winner's twins) in place, behind by depth (4).
+// two - the marks' Two-sided (1) and, S45, a twin that loses (twin_lose) in place, behind by depth (4).
 // Not the game's set: the other pages keep every piece of the room
 // (what the script places at another moment too); nor Original's cut, Page through or what only Display's view does (the eye,
 // Show hidden, As the game draws). The pieces of other rooms (no group of this room) stay as they are
@@ -4202,7 +4355,22 @@ void App::disp_view_compose(Loaded& L, std::vector<MTri>& out, std::vector<int>&
     // in it (its textures and All over the room's; no tick, so no group keys): ui_textures.cpp tex_scope_
     const SceneSides ss = sel_.k == K_PTEX && tex_scope_f_ == L.c.file && !tex_scope_.empty() ? scene_sides(D, tex_scope_) : SceneSides();
     auto side_of = [&](const MTri& t) { return ss.side(t.tpage, t.clut, (t.code & 4) != 0); };
-    if (never.empty() && fxm.empty() && lc.hide.empty()) {   // nothing of Display changes the room (but its two- and one-sided textures)
+    // 21.12.2026 (S180): Display's doubles out (Hide doubles; drawn - no Hide of a mark or a rule, its piece not Never, no layer's hide)
+    std::map<PolyKey, PolyKey> dbl;
+    if (doubles_on(D)) {
+        keys_of();
+        doubles_of(
+            out, keys,
+            [&](const PolyKey& k) {
+                if (bo.count(k.gp) || lc.hide.count(k)) return false;
+                auto v = visa.find(k);
+                if (v == visa.end()) v = visa.find(PolyKey{k.gp, 0, -1});
+                const int a = v != visa.end() ? v->second : (int)A_NONE;
+                return !(a == A_HIDE || (a != A_KEEP && never.count(k.gp)));
+            },
+            [&](const std::vector<const MTri*>& t) { return dbl_solid(L, t); }, dbl);
+    }
+    if (never.empty() && fxm.empty() && lc.hide.empty() && dbl.empty()) {   // nothing of Display changes the room (but its two- and one-sided textures)
         // 29.11.2026 (S91): but the room's body the game does not draw - out, nothing moved (as the full way below leaves it with
         // no marks: room_moves maps the whole room for nothing)
         if (!bo.empty()) keys_of();
@@ -4244,6 +4412,7 @@ void App::disp_view_compose(Loaded& L, std::vector<MTri>& out, std::vector<int>&
             const int a = v != visa.end() ? v->second : (int)A_NONE;
             if (a == A_HIDE || (a != A_KEEP && never.count(k.gp))) continue;
             if (lc.hide.count(k)) continue;   // (S39) covered whole by a higher layer's polygons
+            if (dbl.count(k)) continue;       // (S180) a double under one of its group
             for (const PolyKey& q : {k, PolyKey{k.gp, 0, -1}}) {
                 auto f = fxm.find(q);
                 if (f != fxm.end() && f->second.two) two_i = true;
@@ -4279,7 +4448,9 @@ void App::disp_view_compose(Loaded& L, std::vector<MTri>& out, std::vector<int>&
 }
 
 void App::disp_outlines() {
-    std::string key = disp_key_ + strfmt("|%d|", (int)disp_hl_) + (disp_twin_hov_.tq ? poly_name(disp_twin_hov_) : std::string()) + "|";
+    // 13.12.2026 (S125): the Script page pages through - its marks are the script's: the polygons' marks (Edit Mesh's) not outlined
+    const bool hl = disp_hl_ && sel_.k != K_SCRIPT;
+    std::string key = disp_key_ + strfmt("|%d|", (int)hl) + (disp_twin_hov_.tq ? poly_name(disp_twin_hov_) : std::string()) + "|";
     for (const PolyKey& k : disp_sel_) key += poly_name(k) + ",";
     if (key == disp_okey_ && (v3d_.outlines() > 0 || disp_sel_.empty())) return;
     disp_okey_ = key;
@@ -4313,7 +4484,7 @@ void App::disp_outlines() {
         if (cat == 1) put(by[A_HIDE], t, m);
         else if (cat == 2) put(by[A_CUT], t, m);
         else if (cat == 3) put(other, t, m);
-        else if (disp_hl_) {
+        else if (hl) {
             const int a = act_of(k);
             if (a > A_HIDE) put(by[a], t, m);
         }
@@ -4426,17 +4597,31 @@ void App::disp_twin_choose(RoomEdit& E, json& M, int row) {
 // box - drawn here (Keep) or not (Hide), the others at the place as they are. A polygon the player marked is his: the rules
 // leave it (their hide and their move of it go; its order among the others - his Pull / Push)
 void App::disp_twin_set(RoomEdit& E, json& M, const PolyKey& q, bool on) {
+    // 21.12.2026 (S180): a double Hide doubles takes out, drawn here - the doubles over it hidden (one of them is drawn on one place)
+    std::set<PolyKey> over;
+    if (on)
+        if (const auto d = disp_doubles_.find(q); d != disp_doubles_.end()) {
+            over.insert(d->second);
+            for (const auto& [c, by] : disp_doubles_)
+                if (by == d->second && c.tq == q.tq && c.i < q.i) over.insert(c);
+        }
     json keep = json::array();
     for (const json& mk : M) {
         PolyKey k;
-        if (poly_from(mk, k) && k == q && mark_kind(sval(mk, "mark")) == 0) continue;
+        if (poly_from(mk, k) && (k == q || over.count(k)) && mark_kind(sval(mk, "mark")) == 0) continue;
         keep.push_back(mk);
     }
     json mk = poly_json(q);
     mk["mark"] = on ? "keep" : "hide";
     keep.push_back(mk);
+    for (const PolyKey& o : over) {
+        json h = poly_json(o);
+        h["mark"] = "hide";
+        keep.push_back(h);
+    }
     M = keep;
-    E.hist_next = strfmt("Edit Mesh: %s %s", poly_name(q).c_str(), on ? "drawn (Keep)" : "not drawn (Hide)");
+    E.hist_next = strfmt("Edit Mesh: %s %s", poly_name(q).c_str(), on ? "drawn (Keep)" : "not drawn (Hide)") +
+                  (over.empty() ? std::string() : strfmt(", %d double(s) over it hidden", (int)over.size()));
 }
 void App::disp_side_one(RoomEdit& E, json& M, const PolyKey& q) {
     bool had = false;
@@ -4550,6 +4735,27 @@ void App::disp_cam_hide(RoomEdit& E, const std::vector<int>& recs, int cam_no) {
     D["cut"] = keep;
     E.hist_next = strfmt("Edit Mesh: hide in camera %d off, %d polygons", cam_no, (int)disp_sel_.size());
 }
+// 22.12.2026 (S186): Keep in the camera - drawn although its own cut (the depth, the radius, the cut shape, a rule) leaves them out;
+// again, when all the picked are kept here - off
+void App::disp_cam_keep(RoomEdit& E, const std::vector<int>& recs, int cam_no) {
+    if (disp_sel_.empty() || recs.empty()) return;
+    json& D = E.disp;
+    const CamRules cr = cam_rules_of(D, recs);
+    size_t kept = 0;
+    for (const PolyKey& k : disp_sel_) kept += cr.keep.count(k);
+    if (kept < disp_sel_.size()) {
+        disp_cam_cut(E, recs, cam_no, 0);
+        return;
+    }
+    json keep = json::array();
+    for (const json& c : arr_of(D, "cut")) {
+        PolyKey k;
+        if (rec_in(recs, c) && !cut_true(c) && poly_from(c, k) && disp_sel_.count(k)) continue;
+        keep.push_back(c);
+    }
+    D["cut"] = keep;
+    E.hist_next = strfmt("Edit Mesh: keep in camera %d off, %d polygons", cam_no, (int)disp_sel_.size());
+}
 // Two-sided here; again, when all the picked are - One-sided here; again Two-sided (as the room's Two-sided switch). Their side here
 // off: As the room or its x in the list. 06.12.2026 (S105): the side as the camera's records together show it; written to all of them
 void App::disp_cam_side(RoomEdit& E, const std::vector<int>& recs, int cam_no) {
@@ -4584,7 +4790,7 @@ std::string App::disp_why_text(const PolyKey& k) {
         if (calc_moment_gp_.count(k.gp))   // (S53)
             return "drawn: its piece changes with the story, and the save of What the game does is at another moment for it -\n"
                    "the state or the step here decides it";
-        return disp_back_.count(k) ? "drawn, behind its twin" : "drawn";
+        return disp_back_.count(k) ? "drawn, behind the one over it" : "drawn";
     }
     case R_HIDE_MINE: return "hidden: your Hide";
     case R_HIDE_RULE: {
@@ -4610,6 +4816,12 @@ std::string App::disp_why_text(const PolyKey& k) {
         if (lb != disp_lby_.end()) return strfmt("hidden: under %s (layer %d over %d)", poly_name(lb->second.over).c_str(), lb->second.up, lb->second.low);
         return "hidden: under a higher layer";
     }
+    case R_DOUBLE: {   // 21.12.2026 (S180)
+        auto d = disp_doubles_.find(k);
+        return strfmt("hidden: a double under %s - the same corners in its group, the console draws it below (Hide doubles of Mesh "
+                      "groups; draw this one - the one over it is hidden)", d != disp_doubles_.end() ? poly_name(d->second).c_str() : "its double");
+    }
+    case R_PAINTED: return "not seen at this tick: another version of this place is drawn over it, as in the game";   // 25.12.2026 (S195)
     case R_BACK_ORIG:   // 06.12.2026 (S106)
         return "its back to the camera: one-sided in Original (the game draws every texture one-sided there; Two-sided, or Two-sided "
                "in camera N, draws its back)";
@@ -4783,15 +4995,7 @@ void App::disp_box_pick(View3D& V, float x0, float y0, float x1, float y1, bool 
                 g[k][2] = (float)t.v[k].z;
             }
             const int m = V.project_poly(g, 3, x, y);   // (S53) its part before the eye, not all of it or none
-            if (m < 3) continue;
-            bool hit = false;
-            for (int k = 0; k < m && !hit; k++) hit = x[k] >= a && x[k] <= c && y[k] >= b && y[k] <= d;
-            for (int k = 0; k < m && !hit; k++) hit = seg_hits_box(x[k], y[k], x[(k + 1) % m], y[(k + 1) % m], a, b, c, d);
-            for (int k = 1; k + 1 < m && !hit; k++) {   // the box inside it (a fan of triangles)
-                const float tx[3] = {x[0], x[k], x[k + 1]}, ty[3] = {y[0], y[k], y[k + 1]};
-                hit = pt_in_tri2(a, b, tx, ty);
-            }
-            if (hit) got.insert(disp_keys_[i]);
+            if (m >= 3 && box_hits_poly(x, y, m, a, b, c, d)) got.insert(disp_keys_[i]);
         }
     if (!add) {
         disp_sel_.clear();
@@ -4800,6 +5004,20 @@ void App::disp_box_pick(View3D& V, float x0, float y0, float x1, float y1, bool 
     disp_sel_.insert(got.begin(), got.end());
     disp_box_n_ = (int)got.size();
     if (!got.empty()) disp_gsel_ = got.begin()->gp;
+}
+
+// (S185) every polygon of k's group; of a placed piece - of its copy in the view (S104)
+std::set<PolyKey> App::disp_group_of(const PolyKey& k) const {
+    std::set<PolyKey> o{k};
+    for (const BakeGroup& g : disp_.groups)
+        if (g.gp == k.gp) {
+            for (int i = 0; i < g.nt; i++) o.insert(PolyKey{g.gp, 't', i});
+            for (int i = 0; i < g.nq; i++) o.insert(PolyKey{g.gp, 'q', i});
+        }
+    if (piece_copy_key(k.gp))
+        for (const PolyKey& q : disp_all_keys_)
+            if (q.tq && q.gp == k.gp) o.insert(q);
+    return o;
 }
 
 bool App::disp_viewport(Loaded& L, bool hov, float img_x, float img_y, View3D* view) {
@@ -4839,6 +5057,9 @@ bool App::disp_viewport(Loaded& L, bool hov, float img_x, float img_y, View3D* v
     // 11.11.2026 (S38c, the player: "...and move it where I want, and how I want"): the arrows at the picked polygons' middle - a
     // drag moves them (disp_panel writes their Move marks this frame); a press of the arrows is not a pick, a box or the view's turn
     bool held = false;
+    // 22.12.2026 (S187, the review): what a double click with Ctrl adds to - the pick as its first press finds it (the arrows took that
+    // press: the one before the last ordinary click came back)
+    if (hov && ImGui::IsMouseClicked(ImGuiMouseButton_Left) && !ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) disp_sel_was_ = disp_sel_;
     if (!view) {
         ManipSpec spec;
         // 05.12.2026 (S104): no arrows on a placed piece's polygons (Pieces moves the piece)
@@ -4852,7 +5073,11 @@ bool App::disp_viewport(Loaded& L, bool hov, float img_x, float img_y, View3D* v
         // tool, in the studio's view while the view on the left looks through it (a drag: ui_cams.cpp disp_cam_drag)
         if (!manip_.busy()) cams_back_.clear();   // (a drag's start only)
         if (cam_pane_ && pane_shown_ && !scr_on_) disp_cam_handles(L, spec);
-        const ManipEnv env = manip_env(hov && !disp_box_, img_x, img_y);
+        // 22.12.2026 (S183, the audit: a double click picked the whole group only far from the polygon's middle - after the first click the
+        // arrows stand there and took the second one; on small polygons nearly always): the second press of a double click is no press of
+        // the arrows
+        const bool dbl = hov && !manip_.busy() && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left);
+        const ManipEnv env = manip_env(hov && !disp_box_ && !dbl, img_x, img_y);
         if (spec.pivot || !spec.handles.empty() || manip_.busy()) {
             const ManipOut mo = manip_.frame(env, spec, true);
             if (mo.phase != MP_NONE) {
@@ -4887,7 +5112,7 @@ bool App::disp_viewport(Loaded& L, bool hov, float img_x, float img_y, View3D* v
         const int cf = disp_cam_first(L);
         if (cf >= 0) cams_from_view(L, cf);
     }
-    if (hov && !held && !io.WantTextInput && ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {   // (S38c: Esc in a drag - the drag back)
+    if (hov && !held && !io.WantTextInput && !popup_was_ && ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {   // (S38c: Esc in a drag - the drag back)
         disp_sel_.clear();
         disp_twins_.clear();
     }
@@ -4907,21 +5132,18 @@ bool App::disp_viewport(Loaded& L, bool hov, float img_x, float img_y, View3D* v
         disp_box_img_[1] = img_y;
         took = true;
     }
-    if (hov && !held && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {   // the whole piece
+    // 22.12.2026 (S185, one set of keys for every page): a double click - its whole object, as on Light sources and Camera collision (it
+    // was its group: that one with Alt now); with Shift - added, with Ctrl - added to what was picked before its first click
+    if (hov && !held && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
         PolyKey k;
         int at = -1;
         if (pick(k, &at)) {
             disp_copy_ = at >= 0 && at < (int)scr_src_.size() ? scr_src_[at] : -1;   // 08.11.2026: the copy clicked (Page through)
-            if (!io.KeyShift) disp_sel_.clear();
+            if (io.KeyCtrl) disp_sel_ = disp_sel_was_;
+            else if (!io.KeyShift) disp_sel_.clear();
             disp_twins_.clear();
-            for (const BakeGroup& g : disp_.groups)
-                if (g.gp == k.gp) {
-                    for (int i = 0; i < g.nt; i++) disp_sel_.insert(PolyKey{g.gp, 't', i});
-                    for (int i = 0; i < g.nq; i++) disp_sel_.insert(PolyKey{g.gp, 'q', i});
-                }
-            if (piece_copy_key(k.gp))   // 05.12.2026 (S104): a placed piece - every polygon of its copy in the view
-                for (const PolyKey& q : disp_all_keys_)
-                    if (q.tq && q.gp == k.gp) disp_sel_.insert(q);
+            const std::set<PolyKey> o = io.KeyAlt ? disp_group_of(k) : disp_object_of({k});
+            disp_sel_.insert(o.begin(), o.end());
             disp_gsel_ = k.gp;
             disp_face_ = k;
         }
@@ -4981,18 +5203,15 @@ bool App::bake_places_of(Loaded& L, ScriptPlaces& pl, std::string& err) {
         pl = it->second;
         return true;
     }
-    const fs::path md = room_mods_dir(*L.c.file);
     std::error_code ec;
     bool done = false;
-    if (fs::is_directory(md, ec)) {
+    bool any_dir = false;   // 13.12.2026 (S124): the room's folders - in a game mode the ones under it too (room_dirs)
+    for (const fs::path& d : room_dirs(*L.c.file)) any_dir = any_dir || fs::is_directory(d, ec);
+    if (any_dir) {
         const fs::path tmp = calc_home() / "places", pd = tmp / u8path(stem), dat = tmp / u8path(stem + ".DAT");
         fs::remove_all(pd, ec);
         fs::create_directories(pd, ec);
-        for (const fs::directory_entry& e : fs::directory_iterator(md, ec)) {
-            const std::string x = path_u8(e.path().extension());
-            if (e.is_regular_file(ec) && (x == ".json" || x == ".txt"))
-                fs::copy_file(e.path(), pd / e.path().filename(), fs::copy_options::overwrite_existing, ec);
-        }
+        room_patch_copy(*L.c.file, pd);   // (S124) the room's .json and .txt as the game has them (a game mode: with the ones under it)
         ConvertReport rep;
         const bool ok = convert_room(disc_, *L.c.file, pd, dat, rep);
         fs::remove_all(pd, ec);
@@ -5087,6 +5306,13 @@ static std::string copies_key(const fs::path& md) {
     std::sort(fl.begin(), fl.end());
     std::string k = path_u8(md);
     for (const std::string& s : fl) k += "\n" + s;
+    return k;
+}
+
+// 13.12.2026 (S124): the key of the room's files such a build reads - the work folder's, in a game mode the layers' under it too
+std::string App::room_patch_key(const DiscFile& f) const {
+    std::string k;
+    for (const fs::path& d : room_dirs(f)) k += copies_key(d) + "\n|";
     return k;
 }
 
@@ -5709,9 +5935,9 @@ void App::packbake_probe(Loaded& L) {
             late("B again");
             return;
         }
-        check(disp_.file_mod && has(E.disp, TB, CB) && !has(E.disp, TC, CC) && E.disp == E.disp_saved,
-              "B has edits of its own: C's change not saved is not put over them, B as saved");
-        check(disp_msg_.find("has edits of its own of the room") != std::string::npos, "Edit Mesh says why: " + disp_msg_);
+        check(disp_.file_mod && has(E.disp, TB, CB) && has(E.disp, TC, CC) && E.disp != E.disp_saved,   // (S182) laid over, by records
+              "B has edits of its own: they stay, C's change not saved is laid over them, not saved yet");
+        check(disp_msg_.find("are laid over the room of") != std::string::npos, "Edit Mesh says so: " + disp_msg_);
         to_work("C", 7);
         return;
     }
@@ -5720,9 +5946,8 @@ void App::packbake_probe(Loaded& L) {
             late("C again");
             return;
         }
-        check(!has(E.disp, TC, CC) && E.disp == E.disp_saved, "C again: as the base, nothing unsaved");
-        two_sided_tex_set(E.disp, TC, CC, true);   // a change not saved, again
-        E.hist_next = "Probe: a change not saved";
+        check(!disp_.file_mod && has(E.disp, TC, CC) && !has(E.disp, TB, CB) && E.disp != E.disp_saved,
+              "C again: the change not saved is back with it, nothing of B's own came along");
         to_work("", 8);
         return;
     }
@@ -5759,9 +5984,9 @@ void App::packbake_probe(Loaded& L) {
             late("C after mods itself");
             return;
         }
-        check(!disp_.file_mod && !has(E.disp, TC, CC) && !has(E.disp, TD, CD) && E.disp == E.disp_saved,
-              "C (a mod from the game): the base, not mods itself's edits; the change not saved over them is not put over it");
-        check(disp_msg_.find("opens the room as the game has it") != std::string::npos, "Edit Mesh says why: " + disp_msg_);
+        check(!disp_.file_mod && !has(E.disp, TC, CC) && has(E.disp, TD, CD) && E.disp != E.disp_saved,
+              "C (a mod from the game): the base, not mods itself's edits; the change not saved is laid over it");
+        check(disp_msg_.find("are laid over the room of") != std::string::npos, "Edit Mesh says so: " + disp_msg_);
         const std::vector<std::string> who = room_mesh_mods(st);
         check(who.size() == 3 && in(who, "the mods folder itself"), "C: A's, B's and mods itself's edits named (" + names(who) + ")");
         check(base_sig() == base0, "RoomBake: no file of it written or changed");
@@ -5777,8 +6002,9 @@ void App::packbake_probe(Loaded& L) {
             late("A, its fix taken back");
             return;
         }
-        check(has(E.disp, TA, CA) && E.disp == E.disp_saved, "A: its edits");
-        two_sided_tex_set(E.disp, TA, CA, false);   // A's fix taken back: A as the base
+        check(has(E.disp, TA, CA) && has(E.disp, TD, CD) && E.disp != E.disp_saved, "A: its edits, the change not saved over them");
+        two_sided_tex_set(E.disp, TD, CD, false);   // the change taken back, then A's fix: A as the base
+        two_sided_tex_set(E.disp, TA, CA, false);
         E.hist_next = "Probe: A's fix taken back";
         const int r = save_all(false);
         line(strfmt("Save in A with no fix: %d (%s; %s)", r, status_.c_str(), disp_msg_.c_str()));
@@ -5838,7 +6064,7 @@ void App::packbake_probe(Loaded& L) {
         const YourBake* yb = yours_of("ST" + st);
         check(yb && yb->kind[0] == 1 && yb->where[0] == "RoomBake\\display\\ST" + st + ".json",
               "the room's mark: baked by you, " + (yb ? yb->where[0] : std::string("none")));
-        lights_bake_press(L);
+        lights_bake_write(L);
         Bytes lb;
         json lj;
         bool lok = read_file(rl, lb);
@@ -6176,7 +6402,7 @@ void App::emnoise_probe(Loaded& L) {
         A["marks"][2]["move"] = json::array({1.0, 0.0, 0.0});
         A["marks"].erase(3);
         json m3 = mk("100", "q", 3, "twin_lose");
-        m3["from"] = "twin_win";
+        m3["from"] = "layer";
         A["marks"].push_back(m3);
         json F = A;
         F["made"] = "full";
@@ -6233,23 +6459,20 @@ bool App::piece_copies_of(Loaded& L, std::map<std::string, PieceCopyPut>& put, s
         put = it->second.put;
         return true;
     }
-    const fs::path md = room_mods_dir(*L.c.file);
     const fs::path won = room_dat_won(*L.c.file);   // (review) the room the game reads: the copies as it has them
-    const std::string key = copies_key(md) + dat_stamp(won);
+    const std::string key = room_patch_key(*L.c.file) + dat_stamp(won);   // 13.12.2026 (S124): in a game mode its layers' files too
     if (it != copies_cache_.end() && it->second.key == key) {
         put = it->second.put;
         return true;
     }
     std::error_code ec;
-    if (fs::is_directory(md, ec)) {
+    bool any_dir = false;   // (S124)
+    for (const fs::path& d : room_dirs(*L.c.file)) any_dir = any_dir || fs::is_directory(d, ec);
+    if (any_dir) {
         const fs::path tmp = calc_home() / "pieces", pd = tmp / u8path(stem), dat = tmp / u8path(stem + ".DAT");
         fs::remove_all(pd, ec);
         fs::create_directories(pd, ec);
-        for (const fs::directory_entry& e : fs::directory_iterator(md, ec)) {
-            const std::string x = path_u8(e.path().extension());
-            if (e.is_regular_file(ec) && (x == ".json" || x == ".txt"))
-                fs::copy_file(e.path(), pd / e.path().filename(), fs::copy_options::overwrite_existing, ec);
-        }
+        room_patch_copy(*L.c.file, pd);   // (S124) the room's .json and .txt as the game has them (a game mode: with the ones under it)
         ConvertReport rep;
         const bool ok = convert_room(disc_, *L.c.file, pd, dat, rep);
         fs::remove_all(pd, ec);
@@ -6297,7 +6520,7 @@ void App::bake_copies_built(const std::map<std::string, std::map<std::string, Pi
             std::map<std::string, PieceCopyPut> put = kv.second;
             const fs::path won = room_dat_won(*df);
             copies_as_game_reads(*df, won, put);
-            copies_cache_[kv.first] = {copies_key(room_mods_dir(*df)) + dat_stamp(won), put};
+            copies_cache_[kv.first] = {room_patch_key(*df) + dat_stamp(won), put};
             const json before = f;
             bake_copies_in(f);
             keys = bake_copy_keys(f);
@@ -6467,6 +6690,7 @@ bool App::disp_save_room(Loaded& L, std::string& err, const fs::path& to, std::s
         // smoothed by the one rule (smooth.h) of the room the game reads (the disc's when no mod has it) - its key "smooth"
         if (smo < 0) smo = smooth_room_read(disc_, *L.c.file, mods_root(), sm, nullptr, nullptr, nullptr) ? 1 : 0;
         if (smo == 1) smooth_put(f, sm);
+        bake_doubles(L, f);   // 21.12.2026 (S180): Hide doubles - each a hide "from" double, "by" the one over it
         return f;
     };
     std::string held_note;
@@ -6500,17 +6724,154 @@ bool App::disp_save_room(Loaded& L, std::string& err, const fs::path& to, std::s
     return true;
 }
 
-// 08.11.2026 (S17, D3: one Save): the RoomBake folder asked when there is none yet - the header's Save of a room's display (was
-// Display's own Save); a checking run asks nothing
-bool App::bake_dir_ask() {
-    if (!bake_dir().empty()) return true;
-    if (!shot_path.empty()) return false;
-    const std::string p = pick_folder_dialog(win_, "The RoomBake folder (the game's export, the studio's bakes)", exe_dir_);
-    if (p.empty()) return false;
-    set_.bake = p;
-    save_settings();
-    disp_t_ = -1;
-    return true;
+// 21.12.2026 (S180): a polygon's texture and UV of the room -> doubles_solid (the view's, made again on each change of the room)
+int App::dbl_solid(Loaded& L, const std::vector<const MTri*>& t) {
+    std::string k = strfmt("%p", (const void*)L.c.file);
+    for (const MTri* m : t)
+        k += strfmt("|%04X %04X %02X %d %02X%02X %02X%02X %02X%02X", m->tpage, m->clut, m->code & 6, (int)m->opq, m->v[0].u, m->v[0].v,
+                    m->v[1].u, m->v[1].v, m->v[2].u, m->v[2].v);
+    if (const auto it = dbl_solid_.find(k); it != dbl_solid_.end()) return it->second;
+    if (dbl_solid_.size() > 200000) dbl_solid_.clear();
+    const int r = doubles_solid(t, room_vram(L));
+    dbl_solid_[k] = r;
+    return r;
+}
+
+// 21.12.2026 (S180): the bake f's marks of the doubles (Hide doubles; its "doubles_hide": false, DCME_DOUBLES=0 - none) - each a hide
+// "from" double, "by" the one over it; its old ones made again. Of the room's mesh as the disc has it (each group's own polygons, his
+// textures on them: polygon_uv.json), drawn as the bake has it: no hide of it on them (his, a rule's, a layer's) or on their group,
+// their group not Never. Save's and --doubles-bake's the same. Returns the doubles out; note - the counts (doubles_note_text)
+int App::bake_doubles(Loaded& L, json& f, std::string* note) {
+    if (note) *note = "off";
+    if (!f.is_object()) return 0;
+    if (f.contains("marks") && f["marks"].is_array()) {
+        json keep = json::array();
+        for (const json& mk : f["marks"])
+            if (sval(mk, "from") != "double") keep.push_back(mk);
+        if (keep.size() != f["marks"].size()) f["marks"] = std::move(keep);
+    }
+    if (!doubles_on(f)) return 0;
+    const MeshPart* mp = nullptr;
+    for (const MeshPart& m : L.c.meshes)
+        if (m.kind == "room" && m.block >= 0) {
+            mp = &m;
+            break;
+        }
+    if (!mp) {
+        if (note) *note = "no room mesh";
+        return 0;
+    }
+    std::vector<MTri> tris = mp->tris;
+    polys_apply(L.ed.polys, tris, tris.size());
+    const std::vector<BakeGroup> g = bake_groups(L.c);
+    std::vector<PolyKey> keys(tris.size());
+    for (size_t i = 0; i < tris.size(); i++)
+        if (!poly_of(g, tris[i], keys[i])) keys[i] = PolyKey();
+    std::set<PolyKey> hid;
+    std::set<uint32_t> never;
+    for (const json& mk : arr_of(f, "marks")) {
+        PolyKey k;
+        if (sval(mk, "mark") == "hide" && poly_from(mk, k)) hid.insert(k);
+    }
+    for (const json& p : arr_of(f, "pieces")) {
+        uint32_t gp = 0;
+        if (hex_parse(sval(p, "gp"), gp) && sval(p, "show") == "never") never.insert(gp);
+    }
+    const Vram& vr = room_vram(L);
+    DoublesNote dn;
+    std::map<PolyKey, PolyKey> out;
+    doubles_of(tris, keys, [&](const PolyKey& k) { return !never.count(k.gp) && !hid.count(k) && !hid.count(PolyKey{k.gp, 0, -1}); },
+               [&](const std::vector<const MTri*>& t) { return doubles_solid(t, vr); }, out, &dn);
+    if (!out.empty()) {
+        if (!f.contains("marks") || !f["marks"].is_array()) f["marks"] = json::array();
+        for (const auto& [k, by] : out) {
+            json mk = poly_json(k);
+            mk["mark"] = "hide";
+            mk["modes"] = "both";
+            mk["from"] = "double";
+            mk["by"] = poly_json(by);
+            f["marks"].push_back(mk);
+        }
+    }
+    if (note) *note = doubles_note_text(dn);
+    return (int)out.size();
+}
+
+// 21.12.2026 (S180): --doubles-bake <dir> (--select <a room> --item display, --bake-over <a copy of RoomBake>; never the real one):
+// Hide doubles into every bake of that RoomBake's display\ (bake_doubles: its old ones made again, the rest as it was - made_by,
+// made); a line a room into <dir>\doubles_bake.txt. --doubles-dry: none written
+void App::doubles_bake_all(Loaded& L) {
+    const fs::path dir = u8path(dbl_bake_);
+    static double t0 = 0;
+    const double now = ImGui::GetTime();
+    std::error_code ec;
+    fs::create_directories(dir, ec);
+    if (bake_over_.empty()) {
+        write_text(dir / "doubles_bake.txt", "FAIL --doubles-bake only with --bake-over (a copy of RoomBake)\n");
+        dbl_bake_n_ = -1000;
+        return;
+    }
+    if (t0 == 0) t0 = now;
+    if (!(disp_.f == L.c.file && L.ed.disp_on && !job_ && now - t0 > 2.0)) {
+        if (now - t0 > 120) {
+            write_text(dir / "doubles_bake.txt", "FAIL no Edit Mesh within 120 s\n");
+            dbl_bake_n_ = -1000;
+        }
+        return;
+    }
+    std::string log = "doubles bake (S180): RoomBake " + path_u8(bake_dir()) + "; mods " + path_u8(mods_root()) +
+                      (dbl_dry_ ? "; dry - nothing written" : "") + "\n";
+    std::vector<std::string> rooms;
+    const fs::path bd = bake_dir() / "display";
+    for (fs::directory_iterator it(bd, ec), e; !ec && it != e; it.increment(ec)) {
+        const std::string nm = path_u8(it->path().filename());
+        if (nm.size() == 10 && nm.compare(0, 2, "ST") == 0 && nm.compare(5, 5, ".json") == 0) rooms.push_back(nm.substr(2, 3));
+    }
+    std::sort(rooms.begin(), rooms.end());
+    int nr = 0, with = 0, wrote = 0, failed = 0, tot = 0;
+    for (const std::string& st : rooms) {
+        const DiscFile* df = disc_.find("ST" + st + ".DAT");
+        Loaded* R = df ? load(df) : nullptr;
+        if (!R || !R->c.is_room) {
+            log += "ST" + st + ": no such room on the disc\n";
+            failed++;
+            continue;
+        }
+        ensure_edit(*R);
+        json f;
+        std::string err;
+        if (!room_bake_doc(st, f, &err) || !f.is_object()) {
+            log += "ST" + st + ": its bake does not read (" + err + ")\n";
+            failed++;
+            continue;
+        }
+        nr++;
+        const json was = f;
+        std::string note;
+        const int out = bake_doubles(*R, f, &note);
+        tot += out;
+        with += out > 0 ? 1 : 0;
+        std::string w = "the bake as it was";
+        if (f != was) {
+            if (dbl_dry_) w = "the bake would change";
+            else {
+                json put;
+                std::string what;
+                if (room_bake_put(st, f, err, &put, &what)) {
+                    w = "written";
+                    wrote++;
+                } else {
+                    w = "NOT WRITTEN: " + err;
+                    failed++;
+                }
+            }
+        }
+        log += strfmt("ST%s: %s - %s\n", st.c_str(), note.c_str(), w.c_str());
+        write_text(dir / "doubles_bake.txt", log);
+    }
+    log += strfmt("\n%d bakes read: %d rooms with doubles out (%d in all), %d written, %d failed\n", nr, with, tot, wrote, failed);
+    write_text(dir / "doubles_bake.txt", log);
+    dbl_bake_n_ = -1000;
 }
 
 bool write_png(const fs::path& p, int w, int h, const uint32_t* rgba);   // export.cpp
@@ -6601,7 +6962,7 @@ void App::bv_probe() {
             const int y = r != disp_res_.end() ? r->second : (int)R_DRAWN;
             o.res[k] = y;
             if (tri9(disp_allm_[i]) != tri9(disp_all_[i])) o.moved.insert(k);
-            if (y == R_HIDE_MINE || y == R_HIDE_RULE || y == R_NEVER || y == R_BODY || y == R_BODY_GAME) continue;   // (S91) the body: gone on both
+            if (y == R_HIDE_MINE || y == R_HIDE_RULE || y == R_NEVER || y == R_BODY || y == R_BODY_GAME || y == R_DOUBLE) continue;   // (S91) the body: gone on both; (S180)
             o.want[k].push_back(tri9(disp_allm_[i]));
         }
         for (size_t q = 0; q < disp_vis_.size() && q < disp_keys_.size() && q < disp_mesh_fx_.size(); q++)
@@ -6818,8 +7179,6 @@ void App::fx_probe(Loaded& L) {
     };
     static std::vector<std::array<int, 3>> c0;
     static float eye0[3], tgt0[3], mid0[3], fr0[3];
-    static PolyKey twa, twb;
-    static std::vector<std::array<int, 3>> tw_b0;   // (S45) the other twin's corners before the Twin winner
     auto corners = [&](const PolyKey& k) {
         std::vector<std::array<int, 3>> o;
         for (size_t i = 0; i < disp_mesh_.size() && i < disp_keys_.size(); i++)
@@ -7095,104 +7454,8 @@ void App::fx_probe(Loaded& L) {
         disp_sel_ = s1;
     }
     if (n == 50) shot("6_box.png");
-    if (n == 51) {   // a twin pair among the drawn: the first one found
-        twa = twb = PolyKey();
-        for (size_t a = 0; a < disp_mesh_.size() && !twa.tq; a++) {
-            if (!disp_keys_[a].tq || disp_mesh_cat_[a]) continue;
-            for (size_t b = 0; b < disp_mesh_.size(); b++) {
-                if (b == a || !disp_keys_[b].tq || disp_mesh_cat_[b] || disp_keys_[b] == disp_keys_[a] || disp_keys_[b].gp == disp_keys_[a].gp) continue;
-                const MTri &A = disp_mesh_[a], &B = disp_mesh_[b];
-                bool apart = false;
-                for (int e = 0; e < 3 && !apart; e++) {
-                    auto c = [&](const MTri& t, int v) { return e == 0 ? t.v[v].x : e == 1 ? t.v[v].y : t.v[v].z; };
-                    apart = std::max({c(B, 0), c(B, 1), c(B, 2)}) < std::min({c(A, 0), c(A, 1), c(A, 2)}) - 4 ||
-                          std::min({c(B, 0), c(B, 1), c(B, 2)}) > std::max({c(A, 0), c(A, 1), c(A, 2)}) + 4;
-                }
-                if (apart || !twin_of(A, B)) continue;
-                twa = disp_keys_[a];
-                twb = disp_keys_[b];
-                break;
-            }
-        }
-        line(twa.tq ? "twins: " + poly_name(twa) + " over " + poly_name(twb) : std::string("twins: none drawn in this room"));
-        if (twa.tq) {
-            tw_b0 = corners(twb);   // (S45) the other one's corners before the winner; the view from the winner's front (n == 56)
-            for (size_t a = 0; a < disp_mesh_.size() && a < disp_keys_.size(); a++) {
-                float nf[3];
-                if (!(disp_keys_[a] == twa) || disp_mesh_cat_[a] || !front_of(disp_mesh_[a], nf)) continue;
-                const MTri& t = disp_mesh_[a];
-                const float c[3] = {(t.v[0].x + t.v[1].x + t.v[2].x) / 3.0f, (t.v[0].y + t.v[1].y + t.v[2].y) / 3.0f,
-                                    (t.v[0].z + t.v[1].z + t.v[2].z) / 3.0f};
-                const float eye[3] = {c[0] + 1500 * nf[0], c[1] + 1500 * nf[1], c[2] + 1500 * nf[2]};
-                v3d_.look_from(eye, c);
-                break;
-            }
-            json mk = poly_json(twa);
-            mk["mark"] = "twin_win";
-            M.push_back(mk);
-        }
-    }
-    if (n == 56 && twa.tq) {   // (S45) the other one in place - its corners as before the winner - drawn behind it by depth
-        const auto b1 = corners(twb);
-        int off = b1.size() == tw_b0.size() && !b1.empty() ? 0 : -1;
-        for (size_t i = 0; off >= 0 && i < b1.size(); i++)
-            for (int e = 0; e < 3; e++) off = std::max(off, std::abs(b1[i][e] - tw_b0[i][e]));
-        int zb_a = 0, zb_b = 0, pk_a = 0, pk_b = 0;
-        for (size_t a = 0; a < disp_mesh_.size() && a < disp_mesh_fx_.size() && a < disp_keys_.size(); a++) {
-            if (disp_mesh_cat_[a]) continue;
-            const int z = disp_mesh_fx_[a].zback ? 1 : 0, p = a < pick_tris_.size() && pick_tris_[a].zb ? 1 : 0;
-            if (disp_keys_[a] == twa) { zb_a += z; pk_a += p; }
-            if (disp_keys_[a] == twb) { zb_b += z; pk_b += p; }
-        }
-        line(strfmt("Twin winner %s: %s off its place %d mm, behind by depth: its triangles %d (the click list %d), the winner's %d (%d) - %s",
-                    poly_name(twa).c_str(), poly_name(twb).c_str(), off, zb_b, pk_b, zb_a, pk_a,
-                    off == 0 && zb_b > 0 && zb_b == pk_b && zb_a == 0 && pk_a == 0 ? "in place, behind, ok" : "BAD"));
-        // from the winner's front (the view of n == 51): the middles of its triangles the other one is under too - the picture, a click
-        int pts = 0, both = 0, gpu_a = 0, gpu_b = 0, clk_a = 0, clk_b = 0;
-        auto in2 = [](float px, float py, const float* x, const float* y) {
-            const float d1 = (px - x[1]) * (y[0] - y[1]) - (x[0] - x[1]) * (py - y[1]);
-            const float d2 = (px - x[2]) * (y[1] - y[2]) - (x[1] - x[2]) * (py - y[2]);
-            const float d3 = (px - x[0]) * (y[2] - y[0]) - (x[2] - x[0]) * (py - y[0]);
-            return !((d1 < 0 || d2 < 0 || d3 < 0) && (d1 > 0 || d2 > 0 || d3 > 0));
-        };
-        for (size_t a = 0; a < disp_mesh_.size() && a < disp_keys_.size(); a++) {
-            if (!(disp_keys_[a] == twa) || (a < disp_mesh_cat_.size() && disp_mesh_cat_[a])) continue;
-            const MTri& t = disp_mesh_[a];
-            float sx, sy;
-            if (!v3d_.project((t.v[0].x + t.v[1].x + t.v[2].x) / 3.0f, (t.v[0].y + t.v[1].y + t.v[2].y) / 3.0f,
-                              (t.v[0].z + t.v[1].z + t.v[2].z) / 3.0f, sx, sy))
-                continue;
-            pts++;
-            bool cov = false;
-            for (size_t b = 0; b < disp_mesh_.size() && b < disp_keys_.size() && !cov; b++) {
-                if (!(disp_keys_[b] == twb) || (b < disp_mesh_cat_.size() && disp_mesh_cat_[b])) continue;
-                float x[3], y[3];
-                bool ok = true;
-                for (int k = 0; k < 3 && ok; k++) ok = v3d_.project(disp_mesh_[b].v[k].x, disp_mesh_[b].v[k].y, disp_mesh_[b].v[k].z, x[k], y[k]);
-                cov = ok && in2(sx, sy, x, y);
-            }
-            if (!cov) continue;
-            both++;
-            for (int i : v3d_.ids_in_box((int)sx, (int)sy, (int)sx + 1, (int)sy + 1))
-                if (i >= 0 && i < (int)disp_keys_.size()) {
-                    gpu_a += disp_keys_[i] == twa ? 1 : 0;
-                    gpu_b += disp_keys_[i] == twb ? 1 : 0;
-                }
-            MeshHit h;
-            if (mesh_pick(L, sx, sy, h, false, &v3d_) && h.tri >= 0 && h.tri < (int)disp_keys_.size()) {
-                clk_a += disp_keys_[h.tri] == twa ? 1 : 0;
-                clk_b += disp_keys_[h.tri] == twb ? 1 : 0;
-            }
-        }
-        line(strfmt("  from the winner's front: its middles %d, the other one under %d of them - the picture shows the winner %d, the "
-                    "other %d; a click picks the winner %d, the other %d - %s", pts, both, gpu_a, gpu_b, clk_a, clk_b,
-                    both == 0                 ? "not under one pixel here"
-                    : gpu_b > 0 || clk_b > 0  ? "BAD"
-                    : gpu_a > 0 && clk_a > 0  ? "the winner in front, ok"
-                                              : "others in front here"));
-        shot("6b_twin_winner.png");
-        v3d_.look_from(eye0, tgt0);
-        disp_sel_ = {fx_p_};   // and a Pull on the picked one too: both kinds in the bake
+    if (n == 56) {
+        disp_sel_ = {fx_p_};   // a Pull on the picked one, in the bake
         disp_nudge(E, M, 40, nullptr, "pull");
     }
     if (n == 58) {   // the bake: its moves as mm
@@ -7201,18 +7464,13 @@ void App::fx_probe(Loaded& L) {
         const bool ok = disp_save_room(L, err, out);
         json f;
         std::string e2;
-        int moves = 0, derived = 0, legacy = 0;
+        int moves = 0, legacy = 0;
         if (ok && bake_read(out, f, e2))
             for (const json& mk : arr_of(f, "marks")) {
                 if (is_move(sval(mk, "mark"))) (mk.contains("move") ? moves : legacy)++;
-                if (sval(mk, "from") == "twin_win") {
-                    derived++;
-                    line("  derived: " + mk.dump());
-                }
                 if (!mk.contains("from")) line("  the player's: " + mk.dump());
             }
-        line(strfmt("bake %s %s: moving marks with \"move\" %d, without %d, twins \"from\" twin_win %d", ok ? "ok" : "FAILED", err.c_str(), moves,
-                    legacy, derived));
+        line(strfmt("bake %s %s: moving marks with \"move\" %d, without %d", ok ? "ok" : "FAILED", err.c_str(), moves, legacy));
         json back = bake_doc_of_file(f);
         line(strfmt("read back: the player's marks %d (the bake's own left out)", (int)arr_of(back, "marks").size()));
     }
@@ -7301,11 +7559,10 @@ void App::fx_probe(Loaded& L) {
     }
     // 08.11.2026 (player: "an option to put a polygon at its original position... not to suffer with push and pull"): Original
     // position of a drawn polygon a rule moves - its corners as the disc has them, drawn as before, the bake with no move of it
-    // and the rules' other decisions of it as before; a Pull takes it off (out of its face from the disc), on again - home;
-    // a twin of a Twin winner with it stays at its place
+    // and the rules' other decisions of it as before; a Pull takes it off (out of its face from the disc), on again - home
     static PolyKey hk, hk2;          // hk2: one a rule moves and another rule hides - hidden still, not moved
     static int hres0 = -1, hres2 = -1;
-    static std::array<int, 4> hb0, hb2;   // the bake before: its marks of the rules - moves, others; home, twin_win's
+    static std::array<int, 4> hb0, hb2;   // the bake before: its marks of the rules - moves, others; home
     auto off_disc = [&](const PolyKey& k) {   // the worst corner of its triangles off the disc's place, mm (-1 - none drawn)
         int w = -1;
         for (size_t i = 0; i < disp_all_keys_.size() && i < disp_allm_.size(); i++) {
@@ -7329,7 +7586,6 @@ void App::fx_probe(Loaded& L) {
             const std::string m = sval(mk, "mark"), from = sval(mk, "from");
             float mv[3] = {1, 1, 1};
             if (m == "home") c[2] += vec3_of(mk, "move", mv) && mv[0] == 0 && mv[1] == 0 && mv[2] == 0 ? 1 : 100;
-            else if (from == "twin_win") c[3]++;
             else if (!from.empty()) c[is_move(m) ? 0 : 1]++;
         }
         return c;
@@ -7416,21 +7672,6 @@ void App::fx_probe(Loaded& L) {
         const int off = off_disc(hk), h = own_kinds(hk, 5), p = own_kinds(hk, 1);
         line(strfmt("  on again: off the disc's place %d mm, its home %d, its Pull %d - %s", off, h, p, off == 0 && h == 1 && p == 0 ? "ok" : "BAD"));
         M = json::array();
-        if (twa.tq && twb.tq) {
-            json mk = poly_json(twa);
-            mk["mark"] = "twin_win";
-            M.push_back(mk);
-        }
-    }
-    if (n == 136 && twa.tq && twb.tq) {
-        line(strfmt("  a Twin winner %s: its twin %s off the disc's place %d mm", poly_name(twa).c_str(), poly_name(twb).c_str(), off_disc(twb)));
-        set_home(E, M, {twb}, true);
-    }
-    if (n == 142 && twa.tq && twb.tq) {
-        const int off = off_disc(twb);
-        const std::array<int, 4> b = bake_of("bake_home2.json", twb);
-        line(strfmt("  its twin with Original position: off the disc's place %d mm, the bake's twin_lose of it %d, its rules' moves %d, its home %d - %s",
-                    off, b[3], b[0], b[2], off == 0 && b[3] == 0 && b[0] == 0 && b[2] == 1 ? "ok" : "BAD"));
     }
     // 08.11.2026: a whole piece (double click) by Pull goes as one - every polygon of it the same move: along the face double
     // clicked, without one along the mean front (one way) or the largest face's; its corners in the view all go the same way
@@ -9796,7 +10037,7 @@ void App::csplit_probe(Loaded& L) {
         next(5, 0, false);
         return;
     }
-    if (step == 5) {   // a double click there 0.6 s after the drag: its whole group; (the review) its release picks no one polygon of it -
+    if (step == 5) {   // a double click there 0.6 s after the drag: its whole object (S185; it was its group); its release picks no one polygon of it -
                        // the view on the left, drawn first, let the double click go and the release picked the one under the mouse
         dt_sum += io.DeltaTime;
         if (mf == 0 && dt_sum < 0.6) return;
@@ -9805,16 +10046,11 @@ void App::csplit_probe(Loaded& L) {
         if (mf == 4) io.AddMouseButtonEvent(ImGuiMouseButton_Left, true);
         if (mf == 6) io.AddMouseButtonEvent(ImGuiMouseButton_Left, false);
         if (mf++ < 10) return;
-        std::set<PolyKey> grp;   // its group, as the double click picks it
-        for (const BakeGroup& g : disp_.groups)
-            if (g.gp == P.gp) {
-                for (int i = 0; i < g.nt; i++) grp.insert(PolyKey{g.gp, 't', i});
-                for (int i = 0; i < g.nq; i++) grp.insert(PolyKey{g.gp, 'q', i});
-            }
-        line(strfmt("a double click in the studio's view on %s: picked %zu, its group %zu", poly_name(P).c_str(), disp_sel_.size(), grp.size()));
+        const std::set<PolyKey> grp = disp_object_of({P});   // its object, as the double click picks it
+        line(strfmt("a double click in the studio's view on %s: picked %zu, its object %zu", poly_name(P).c_str(), disp_sel_.size(), grp.size()));
         check(disp_sel_ == grp && disp_gsel_ == P.gp && disp_mode_ == 0 && view_cam_ == cam && pane_shown_,
-              grp.size() > 1 ? "a double click in the studio's view picks its whole group, its release no one polygon of it"
-                             : "a double click in the studio's view picks its group (of one polygon here)");
+              grp.size() > 1 ? "a double click in the studio's view picks its whole object, its release no one polygon of it"
+                             : "a double click in the studio's view picks its object (of one polygon here)");
         snap_path = path_u8(dir / "camsplit_1b_group.png");
         next(6, 2, false);
         return;
@@ -10368,7 +10604,7 @@ void App::layer_probe(Loaded& L) {
                 } else odd++;
                 continue;
             }
-            if (from.empty() || from == "twin_win") continue;
+            if (from.empty()) continue;
             rules++;
             const bool mvm = is_move(m) || m == "move";
             if ((lc.win.count(k) && (act_code(m) == A_HIDE || mvm)) || (lc.push.count(k) && mvm)) left++;
@@ -11474,6 +11710,8 @@ void App::cfill_probe(Loaded& L) {
         case R_BODY_GAME: return "the body out";
         case R_CAM_HIDE:
         case R_CAM_HIDE_GRP: return "his Hide in a camera";
+        case R_DOUBLE: return "a double";   // (S180)
+        case R_PAINTED: return "a version painted over";   // (S195)
         }
         return "NOT IN THE VIEW";
     };
@@ -12354,13 +12592,13 @@ void App::disp_show_list(float w) {
     if (!open) return;
     checkbox("Highlight", &disp_hl_);
     if (ImGui::IsItemHovered())
-        ImGui::SetTooltip("What marks and rules do to polygons:\nred hidden, yellow moved (Pull, Push, Move), blue two-sided or side only, purple twins,\n"
+        ImGui::SetTooltip("What marks and rules do to polygons:\nred hidden, yellow moved (Pull, Push, Move), blue two-sided or side only, purple behind a higher layer,\n"
                           "green kept; grey-violet - Not in the set; white - picked;\ncyan - where what the script's last change took away stood (Script: Page through)");
     checkbox("Show all###dshowall", &disp_show_all_);
     if (ImGui::IsItemHovered())
         ImGui::SetTooltip("Every polygon of every group drawn at once, what the room hides too (outlined: red hidden,\n"
                           "orange cut, grey-violet Not in the set). A click picks a polygon with the ones at its place;\n"
-                          "Marks - At this place: which of them are drawn, each one's Pull / Push. The view only: off - the room as it is drawn");
+                          "Marks - At this place: which of them are drawn. The view only: off - the room as it is drawn");
     checkbox("Show hidden", &disp_ghost_);
     if (ImGui::IsItemHovered())
         ImGui::SetTooltip("Outline what is not drawn (and let it be picked):\nred - a mark or a rule hides it, orange - the cut of Original");
@@ -12460,6 +12698,8 @@ void App::disp_panel(Loaded& L) {
     if (!dec_probe_.empty() && dec_probe_step_ < 100) dec_probe(L);   // --dec-probe <dir> (checks, S28): the rules' decisions of the saves
     if (!pb_probe_.empty() && pb_probe_n_ >= 0) packbake_probe(L);   // --packbake-probe <dir> (checks, S116; S118): Save into the package
     if (!emn_probe_.empty() && emn_n_ >= 0) emnoise_probe(L);   // --emnoise-probe <dir> (checks, S118): every room's edits with no change
+    if (!dbl_bake_.empty() && dbl_bake_n_ >= 0) doubles_bake_all(L);   // --doubles-bake <dir> (S180): the doubles into every bake
+    if (!lbody_list_.empty() && lbody_n_ >= 0) late_body_list_all(L);   // --late-body-list <dir> (S181): the body of a later state
     const json& X = disp_.ex.j;   // the game's export of the room
     const fs::path dir = bake_dir();
     const fs::path bout = room_bake_out(disp_.st, "display");   // (S118) where Save writes: RoomBake's; a public studio's - the package's edit_mesh.json
@@ -12518,15 +12758,15 @@ void App::disp_panel(Loaded& L) {
                                                : "The base: " + from + " - your mod has no edits of this room.\n" +
                                                      "Save (Ctrl+S) writes what you change into your mod" +
                                                      (bout.empty() ? std::string() : " (" + bake_where(bout) + ")") + "; the game's room stays as it is";
-                if (!over.empty()) t += "\nThe game lays the edits of " + who + " too (on in Mod packages): the mods in their order, a later one's over an earlier one's";
+                if (!over.empty()) t += "\nThe game lays the edits of " + who + " too (on in Mods): the mods in their order, a later one's over an earlier one's";
                 ImGui::SetTooltip("%s", t.c_str());
             }
         } else if (!in_mod && !over.empty()) {
             ImGui::SameLine();
             ImGui::TextColored(warn, "%s", "(mods change it)");
             if (ImGui::IsItemHovered())
-                ImGui::SetTooltip("%s", ("The dev game lays the edits of " + who + " over RoomBake's bake of this room:\n"
-                                         "rooms\\ST" + disp_.st + "\\edit_mesh.json, on in Mod packages.\n"
+                ImGui::SetTooltip("%s", ("The game lays the edits of " + who + " over RoomBake's bake of this room:\n"
+                                         "rooms\\ST" + disp_.st + "\\edit_mesh.json, on in Mods.\n"
                                          "Save (Ctrl+S) writes RoomBake's (" + bake_where(bout) + ")").c_str());
         }
     }
@@ -12535,15 +12775,6 @@ void App::disp_panel(Loaded& L) {
         ImGui::TextColored(warn, "%s", "(does not read)");
         if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", disp_.err.c_str());
     }
-    // 13.11.2026 (S56, the player: "a checkbox to mark a problem room, so it shows red on the map"): the studio's settings keep it
-    // (ui "problem_rooms"), not the bake; the room's plate on the Map is red
-    ImGui::SameLine();
-    bool prob = room_problem(disp_.st);
-    ImGui::PushStyleColor(ImGuiCol_Text, prob ? ImVec4(1.0f, 0.45f, 0.42f, 1) : dim);
-    if (checkbox("Problem###dproblem", &prob)) room_problem_put(disp_.st, prob);
-    ImGui::PopStyleColor();
-    if (ImGui::IsItemHovered())
-        ImGui::SetTooltip("A room to come back to: red on the Map.\nYour note - kept in the studio's settings, not in the bake or the game");
     // 08.11.2026 (S17, D3: one Save): the room's bake is saved by the header's Save (Ctrl+S) with every other change.
     // 16.11.2026 (S70, the audit's B13): Back to saved of this row is To last save of the header's Revert (each change since the
     // last save goes; Undo brings them back)
@@ -12575,7 +12806,7 @@ void App::disp_panel(Loaded& L) {
                 tip += strfmt("\nThe player's marks in the game: Z-fight %d, two-sided %d", (int)arr_of(um, "zfsel").size(), (int)arr_of(um, "twosided").size());
             ImGui::SetTooltip("%s", tip.c_str());
         }
-    } else {
+    } else if (!bakes_in_mod()) {   // 30.12.2026 (S208): the export is RoomBake's - a public studio has none and needs none
         ImGui::TextColored(warn, "No export of the game for this room yet");
         if (ImGui::IsItemHovered())
             ImGui::SetTooltip("The game writes RoomBake/export/ST%s.json.\nUntil then the room is what the studio puts together,\nthe rules show their "
@@ -12610,7 +12841,7 @@ void App::disp_panel(Loaded& L) {
                 (lab == "never" ? never : story).insert(g.gp);
             }
             std::string t;
-            for (const char* k : {"hides", "shows", "prop", "swap", "flags", "story", "event"})
+            for (const char* k : {"hides", "shows", "prop", "swap", "moves", "flags", "story", "event"})
                 if (n[k]) t += strfmt("%s%d %s", t.empty() ? "" : ", ", n[k], k);
             ImGui::TextColored(story.empty() ? dim : blue, "Story: %s%s", story.empty() ? "no group the story changes" : t.c_str(),
                                SNow.note.empty() ? "" : " (the disc's script)");
@@ -12622,6 +12853,7 @@ void App::disp_panel(Loaded& L) {
                                   "  The game leaves these three to the story, as 1.07 did: a bake that draws a group always\n"
                                   "  does not hold them (the game's rule of 13.11)\n"
                                   "  swap - an event puts it in a slot, or takes its slot (removes it or puts another group there)\n"
+                                  "  moves - the script moves or turns it while she is in the room\n"
                                   "  flags - a version of the room: seen at entry in some story states, not in all\n"
                                   "  story - an event shows or hides its slot, no shot does\n"
                                   "  event - every shot hides its slot, only an event shows it (its cutscene)\n"
@@ -12680,7 +12912,7 @@ void App::disp_panel(Loaded& L) {
     }
     // 09.11.2026 (S28, the player's (a) "the calculation on saves"): the rules' decisions of a room with none in its export
     // 30.11.2026 (S93): with none of the calculation's own here, the ones the room's bake holds (the view and Save use them)
-    if (!disp_ex_dec_ && ((calc_on_ && calc_.setup().ok) || calc_dec_kept())) {
+    if (dev_panels() && !disp_ex_dec_ && ((calc_on_ && calc_.setup().ok) || calc_dec_kept())) {   // (S140) for the checks only
         const std::string none = !calc_on_ ? std::string("Ask the game off") : !calc_.setup().ok ? std::string("no copy of the game")
                                  : calc_saves_.empty() ? std::string("no save of this room")
                                  : calc_dec_used() && calc_dec_ready_ ? std::string("the game drew the room from none of its saves")
@@ -12780,140 +13012,24 @@ void App::disp_panel(Loaded& L) {
     if (ccam >= (int)cams.size()) ccam = -1;
     const int rec = ccam >= 0 ? disp_rec_of(L, ccam) : -1;
     const std::vector<int> recs = ccam >= 0 ? cam_recs(L, ccam) : std::vector<int>();   // 06.12.2026 (S105): all the records of its camera
-    // the rules of the game: the values, the catalog by env, what the export says of the room
+    // the rules of the game: the values, the catalog by env
     const auto game = disp_game_rules();
     if (!D.contains("rules") || !D["rules"].is_object()) D["rules"] = json::object();
-    json& R = D["rules"];
     std::map<std::string, const json*> cat;
     if (disp_cat_.is_array())
         for (const json& e : disp_cat_)
             if (!sval(e, "env").empty()) cat[sval(e, "env")] = &e;
-    // 06.11.2026 (the catalog's `of`, 81 of its 291: a number or a switch of another rule; the game's session: the display is
-    // the studio's, lean): it stands under that rule, whose arrow opens them, not on its own in the lists of the groups
-    auto owner_of = [&](const json& e) -> const json* {
-        const std::string o = sval(e, "of");
-        if (o.empty() || o == sval(e, "env")) return nullptr;
-        const auto it = cat.find(o);
-        return it == cat.end() || !sval(*it->second, "of").empty() ? nullptr : it->second;   // one level: a rule of its own
-    };
-    std::map<std::string, std::vector<const json*>> kids;   // a rule -> its settings
-    if (disp_cat_.is_array())
-        for (const json& e : disp_cat_)
-            if (const json* o = owner_of(e)) kids[sval(*o, "env")].push_back(&e);
-    bool tree_row = false;   // rule_row from rule_tree: the arrow of its settings follows it
-    const json made_here = disp_.ex.ok && X.contains("made_for_here") ? X["made_for_here"] : json::array();
-    const json room_own = disp_.ex.ok && X.contains("rules_room") ? X["rules_room"] : json::array();
-    const json guess = disp_.ex.ok && X.contains("rules_guess") ? X["rules_guess"] : json::array();
-    const json listed = disp_.ex.ok && X.contains("pieces_listed") && X["pieces_listed"].is_object() ? X["pieces_listed"] : json::object();
     auto pick_list = [&](const std::vector<PolyKey>& v) {   // 4.6: pick what a number of the game's calculation counts
         disp_sel_.clear();
         for (const PolyKey& k : v) disp_sel_.insert(k);
         if (!v.empty()) disp_gsel_ = v[0].gp;
         disp_ghost_ = true;   // what is not drawn is outlined
     };
-    auto rule_row = [&](const json& e) {
-        const std::string env = sval(e, "env");
-        const std::string gv = game.count(env) ? game.at(env) : std::string();
-        const bool mine = R.contains(env);
-        const std::string cur = mine && R[env].is_string() ? R[env].get<std::string>() : gv;
-        const bool flag = sval(e, "scope") == "room_list" || !(sval(e, "verdict") == "param" || sval(e, "status") == "param");
-        ImGui::PushID(env.c_str());
-        if (!flag) {
-            char buf[48];
-            snprintf(buf, sizeof buf, "%s", cur.c_str());
-            ImGui::SetNextItemWidth(64);
-            ImGui::InputTextWithHint("###v", gv.empty() ? "game" : gv.c_str(), buf, sizeof buf);
-            if (ImGui::IsItemDeactivatedAfterEdit()) {
-                E.hist_next = "Edit Mesh: rule " + env;
-                if (!buf[0] || buf == gv) R.erase(env);
-                else R[env] = std::string(buf);
-            }
-        } else {
-            bool on = rule_on(cur);
-            if (checkbox("###v", &on)) {
-                E.hist_next = "Edit Mesh: rule " + env + (on ? " on" : " off");
-                if (on == rule_on(gv)) R.erase(env);
-                else R[env] = on ? "1" : "0";
-            }
-        }
-        ImGui::SameLine();
-        std::string label = sval(e, "plain_name");
-        if (label.empty()) label = env;
-        const bool here = has_str(made_here, env) || has_str(room_own, env);
-        if (mine) ImGui::TextColored(gold, "%s *", label.c_str());
-        else if (here) ImGui::TextColored(blue, "%s", label.c_str());
-        else ImGui::TextUnformatted(label.c_str());
-        if (ImGui::IsItemHovered()) {
-            std::string tip = env + "\n" + sval(e, "note");
-            tip += strfmt("\nGroup: %s%s", kRuleCats[rule_cat_ix(e)].title,
-                          sval(e, "category").empty() ? " (the studio's guess: the catalog has no category yet)" : "");
-            if (!sval(e, "made_for").empty()) tip += "\nMade for: " + sval(e, "made_for");
-            if (const json* o = owner_of(e)) {
-                const std::string on = sval(*o, "plain_name");
-                tip += "\nA setting of: " + (on.empty() ? sval(*o, "env") : on);
-            }
-            const auto kd = kids.find(env);
-            if (kd != kids.end()) tip += strfmt("\nIts settings: %d%s", (int)kd->second.size(), tree_row ? " (the arrow opens them)" : "");
-            if (here) tip += "\nMade for this room (or its own list)";
-            tip += "\nIn the game now: " + (gv.empty() ? std::string("its own default") : gv);
-            if (has_str(guess, env)) tip += " (the code's default not read: the catalog's)";
-            if (listed.contains(env)) tip += "\nPieces: " + listed[env].dump();
-            if (disp_.ex.ok && disp_.ex.unread.count(env)) tip += "\nThe game did not read it in this room";
-            if (disp_.ex.ok && disp_.ex.no_preview.count(env)) tip += "\nNo preview: the game runs it by this value (Test in game shows it)";
-            if (mine) tip += "\nSet here (right click: back to the game's value)";
-            ImGui::SetTooltip("%s", tip.c_str());
-        }
-        if (mine && ImGui::IsItemClicked(ImGuiMouseButton_Right)) { E.hist_next = "Edit Mesh: rule " + env + " as the game"; R.erase(env); }
-        const auto rn = disp_rule_n_.find(env);
-        if (rn != disp_rule_n_.end()) {
-            ImGui::SameLine();
-            const float* c = kActCol[act_code(mark_of_act(rn->second.second))];
-            ImGui::TextColored(ImVec4(c[0], c[1], c[2], 1), "%d", rn->second.first);
-            const bool by_calc = (calc_dec_live() || calc_dec_kept()) && calc_dec_rule(env);   // 09.11.2026 (S28): made with the value set here
-            if (ImGui::IsItemHovered())
-                ImGui::SetTooltip("Polygons it decides in this room (%s)%s", rn->second.second.c_str(),
-                                  !by_calc ? "" : calc_dec_kept() ? ",\nkept in the bake from the game's calculation on the room's saves"
-                                                                  : ",\nby the game's calculation on the room's saves");
-            // 4.5 P15: a new number of a rule with decisions - they were made at the old one
-            auto fl = [](const std::string& v) { return v.empty() || v == "0" || v == "1"; };
-            if (!by_calc && !flag && cur != gv && !(fl(cur) && fl(gv))) {
-                ImGui::SameLine();
-                ImGui::TextColored(warn, "new export");
-                if (ImGui::IsItemHovered())
-                    ImGui::SetTooltip("Its decisions in this room were made at %s.\nTest in game with this value for a new export", gv.empty() ? "the default" : gv.c_str());
-            }
-        }
-        // 4.6: what turning it on does here (the game's calculation, "What each rule does here")
-        const auto ca = calc_act_.find(env);
-        if (ca != calc_act_.end() && ca->second.failed) {
-            ImGui::SameLine();
-            ImGui::TextColored(dim, "?");
-            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Turned %s, the game does not draw this room (its calculation says nothing)", ca->second.flip_on ? "on" : "off");
-        }
-        if (ca != calc_act_.end() && ca->second.done && !ca->second.failed && (!ca->second.hid.empty() || !ca->second.shown.empty())) {
-            const bool stale = calc_sweep_base_ != calc_key_;
-            const char* when = stale ? " (before your last change: find again)" : "";
-            const float* rc = kActCol[A_HIDE];
-            if (!ca->second.hid.empty()) {
-                ImGui::SameLine();
-                ImGui::TextColored(stale ? dim : ImVec4(rc[0], rc[1], rc[2], 1), "-%d", (int)ca->second.hid.size());
-                if (ImGui::IsItemHovered()) ImGui::SetTooltip("On, it hides %d polygons here%s.\nClick: pick them", (int)ca->second.hid.size(), when);
-                if (ImGui::IsItemClicked()) pick_list(ca->second.hid);
-            }
-            if (!ca->second.shown.empty()) {
-                ImGui::SameLine();
-                ImGui::TextColored(stale ? dim : good, "+%d", (int)ca->second.shown.size());
-                if (ImGui::IsItemHovered()) ImGui::SetTooltip("On, it shows %d polygons here%s.\nClick: pick them", (int)ca->second.shown.size(), when);
-                if (ImGui::IsItemClicked()) pick_list(ca->second.shown);
-            }
-        }
-        ImGui::PopID();
-    };
     scr_panel(L);   // 06.11.2026 (R5/R6): the room's script tick by tick, its scenes (ui_script_vm.cpp)
     // ---- 4.6: what the game does to the room (a copy of the dev game draws it from a save of the room)
     // 07.11.2026: each section with Pop out at the right of its header - in a window of its own (ui_view.cpp: cat_begin)
     // 07.11.2026 (player: "the interface is awful... overcomplicated"): Page through - the timeline only (with the marks of the room)
-    if (!scr_on_ && cat_begin(kCatCalc, "What the game does###dcalc", 0)) {   // (S65) folded at first, its fold kept: cat_begin
+    if (!scr_on_ && dev_panels() && cat_begin(kCatCalc, "What the game does###dcalc", 0)) {   // (S65) folded at first; (S140) for the checks only
         const CalcSetup& cs = calc_.setup();
         checkbox("Ask the game###dcon", &calc_on_);
         if (ImGui::IsItemHovered())
@@ -13082,7 +13198,7 @@ void App::disp_panel(Loaded& L) {
                     if (ImGui::Button(calc_act_.empty() ? "What each rule does here###dcsw" : "Find again###dcsw")) calc_sweep(game);
                     if (ImGui::IsItemHovered())
                         ImGui::SetTooltip("The game draws the room once for each rule of rooms turned the other way;\n"
-                                          "the rows of the rules show what it hides (red) and shows (green) here when on");
+                                          "the ones that act: what each hides (-) and shows (+) here when on, a click picks it");
                     if (!calc_act_.empty() && done < (int)calc_act_.size()) {
                         ImGui::SameLine();
                         ImGui::TextColored(dim, "stopped at %d of %d", done, (int)calc_act_.size());
@@ -13109,7 +13225,16 @@ void App::disp_panel(Loaded& L) {
                             last = std::get<0>(r);
                             ImGui::TextColored(dim, "%s", kRuleCats[last].title);
                         }
-                        rule_row(*std::get<2>(r));
+                        const std::string env = sval(*std::get<2>(r), "env"), pn = sval(*std::get<2>(r), "plain_name");
+                        const CalcAct& ca = calc_act_.at(env);
+                        ImGui::TextUnformatted((pn.empty() ? env : pn).c_str());
+                        if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s\n%s", env.c_str(), sval(*std::get<2>(r), "note").c_str());
+                        ImGui::SameLine();
+                        ImGui::TextColored(dim, "-%d", (int)ca.hid.size());
+                        if (ImGui::IsItemClicked()) pick_list(ca.hid);
+                        ImGui::SameLine();
+                        ImGui::TextColored(good, "+%d", (int)ca.shown.size());
+                        if (ImGui::IsItemClicked()) pick_list(ca.shown);
                     }
                     ImGui::PopID();
                     ImGui::TreePop();
@@ -13183,31 +13308,14 @@ void App::disp_panel(Loaded& L) {
             if (ImGui::IsItemHovered())
                 ImGui::SetTooltip("Not drawn in this shot: a polygon with a corner within this distance of the camera (0 - none)%s",
                                   recs_note(recs, cams[ccam].raw[2]).c_str());
-            if (!disp_sel_.empty()) {
-                if (ImGui::Button("Draw here although cut###dcs")) disp_cam_cut(E, recs, cams[ccam].raw[2], 0);
-                if (ImGui::IsItemHovered()) ImGui::SetTooltip("The picked polygons are drawn in this shot although the depth, the radius, the cut shape or a rule cuts them");
-            }
-            if (ImGui::TreeNodeEx("Its rules (for the room)###dcutr", ImGuiTreeNodeFlags_SpanAvailWidth)) {
-                ImGui::PushID("cutr");
-                if (baked) ImGui::TextColored(dim, "The baked room on a room camera: the game applies none of them (as in Modern)");
-                int n = 0;
-                for (const char* env : kCutRules) {
-                    auto it = cat.find(env);
-                    if (it == cat.end()) continue;
-                    rule_row(*it->second);
-                    n++;
-                }
-                if (!n) ImGui::TextColored(dim, "No rules catalog");
-                ImGui::PopID();
-                ImGui::TreePop();
-            }
-            ImGui::TreePop();
+            ImGui::TreePop();   // (S186) the picked drawn here although cut - Keep of the Marks, Where: Camera N
         }
         cat_end(kCatCut);
     }
     // ---- R4 marks of the room (both modes, every shot)
     if (!D.contains("marks") || !D["marks"].is_array()) D["marks"] = json::array();
-    // 06.11.2026 (R6): with "Marks for <scene>" of Script - the picked scene's own marks and pieces (its entry made by the first)
+    // 06.11.2026 (R6): with Where: This cutscene (S186; was "Marks for <scene>" of Script) - the picked scene's own marks and pieces
+    // (its entry made by the first)
     const bool for_scene = scr_scene_marks_ && scr_on_ && scr_.tl && scr_scene_ >= 0 && scr_scene_ < (int)scr_.tl->scenes.size();
     const std::string scene_id = for_scene ? scr_.tl->scenes[scr_scene_].id : std::string();
     json* SE = for_scene ? scr_scene_entry(D, false) : nullptr;
@@ -13230,8 +13338,14 @@ void App::disp_panel(Loaded& L) {
             disp_sel_.clear();
             disp_twins_.clear();
         }
-        if (!disp_sel_.empty() && !manip_.busy() && (act == 'X' || (keys && !io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_Delete, false))))
-            disp_delete(E, M);
+        if (!disp_sel_.empty() && !manip_.busy() && (act == 'X' || (keys && !io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_Delete, false)))) {
+            const bool in_cam = !for_scene && disp_where_ == 1 && rec >= 0, in_shot = !for_scene && disp_where_ == 2 && scr_shot_now() >= 0;
+            if (in_cam) disp_cam_cut(E, recs, cams[ccam].raw[2], 1);   // (S186) as Hide of the row: at the place Where says
+            else if (in_shot) scr_shot_act(E, 0, 1, disp_where_tick_);
+            else disp_delete(E, M);
+            disp_sel_.clear();
+            disp_twins_.clear();
+        }
         // 11.11.2026 (S38d): Ctrl+D over the view or the panel, Edit > Duplicate and the right button's - a piece of them beside them;
         // the right button's Make piece - at their place, they hidden
         if (!disp_sel_.empty() && !manip_.busy() && (act == 'D' || act == 'P' || (keys && ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_D))))
@@ -13352,9 +13466,73 @@ void App::disp_panel(Loaded& L) {
     const std::string mhead = for_scene ? strfmt("Marks of scene %s (%d)###dmarks", scene_id.c_str(), (int)M.size())
                                         : strfmt("Marks of the room (%d)###dmarks", (int)M.size());
     if (cat_begin(kCatMarks, mhead, ImGuiTreeNodeFlags_DefaultOpen)) {
-        if (disp_sel_.empty())
-            ImGui::TextColored(dim, "Click a polygon in the view (the ones at its place come with it; Shift - one more,\nAlt - the whole object, Alt+Shift - one more or out, double click - the group or a placed piece);\na box: Ctrl and a drag - every polygon under it, behind too; a drag alone turns the view");
-        else {
+        // ---- (S186) Where the marks hold: only while there is another place than everywhere - Original looks through a camera (S96: "for a
+        // particular camera... to say that in this view these polygons are hidden or one-sided"), a cutscene runs (S76). 22.12.2026
+        // (S187, the review): with nothing picked too - the list below is of that place; the one chosen not there now (the playhead out of
+        // the cutscene, Modern) - everywhere until it is back
+        const VmScene* w_sc = nullptr;
+        const int w_shot = scr_shot_now(&w_sc);
+        const int where = for_scene ? 3 : (disp_where_ == 1 && rec < 0) || (disp_where_ == 2 && w_shot < 0) ? 0 : disp_where_;
+        const int cam_n = ccam >= 0 ? cams[ccam].raw[2] : 0;
+        auto where_row = [&] {
+            if (rec < 0 && !w_sc) return;
+            const ImGuiStyle& gst = ImGui::GetStyle();
+            const float w_r = ImGui::GetCursorScreenPos().x + ImGui::GetContentRegionAvail().x;
+            ImGui::AlignTextToFramePadding();
+            ImGui::TextColored(dim, "Where");
+            auto place = [&](int v, const std::string& name, const std::string& tip) {
+                const float w = ImGui::GetFrameHeight() + gst.ItemInnerSpacing.x + ImGui::CalcTextSize(name.c_str()).x;
+                if (ImGui::GetItemRectMax().x + gst.ItemSpacing.x + w <= w_r) ImGui::SameLine();
+                if (ImGui::RadioButton((name + strfmt("###dwhere%d", v)).c_str(), where == v) && where != v) {
+                    disp_where_ = v == 3 ? 0 : v;
+                    scr_scene_marks_ = v == 3;
+                    if (v == 3 && w_sc) scr_scene_ = (int)(w_sc - scr_.tl->scenes.data());
+                }
+                if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", tip.c_str());
+            };
+            place(0, "Everywhere", "Hide, Keep, Two-sided and Clear marks hold in every camera, in Original and in Modern\n(in the game too, by the bake)");
+            if (rec >= 0)
+                place(1, strfmt("Camera %d", cam_n), strfmt("Only while Original looks through camera %d - in the game too, by the bake%s", cam_n, recs_note(recs, cam_n).c_str()));
+            if (w_shot >= 0)
+                place(2, "This shot", strfmt("Only in the cutscene's shot at the playhead (%s, ticks %d-%d): a row of the timeline", scr_shot_label(L, w_shot).c_str(),
+                                             scr_.shots[(size_t)w_shot].from, scr_.shots[(size_t)w_shot].to));
+            if (w_sc)
+                place(3, "This cutscene", strfmt("While the cutscene %s runs, over the room's marks: its own list below, Pull, Push\nand Move too; Duplicate and Make piece are of the whole room", w_sc->id.c_str()));
+            if (where == 2) {
+                checkbox(strfmt("from tick %d on###dwtick", scr_tick_).c_str(), &disp_where_tick_);
+                if (ImGui::IsItemHovered()) ImGui::SetTooltip("On: from the playhead's tick to the next change of it; off: the whole shot");
+            }
+            if (where == 3 && w_sc)   // the ticks its marks hold at (its entry made by the first mark)
+                if (json* e = scr_scene_entry(D, false)) {
+                    const int len = std::max(0, w_sc->to - w_sc->from);
+                    int f = ival(*e, "from", 0), to = ival(*e, "to", len);
+                    ImGui::AlignTextToFramePadding();
+                    ImGui::TextColored(dim, "its ticks");
+                    ImGui::SameLine();
+                    ImGui::SetNextItemWidth(60);
+                    if (ImGui::InputInt("###dsef", &f, 0, 0)) {
+                        E.hist_next = "Edit Mesh: " + w_sc->id + " from";
+                        (*e)["from"] = std::clamp(f, 0, len);
+                    }
+                    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Its marks from this tick of the cutscene (0 - its first)");
+                    ImGui::SameLine();
+                    ImGui::SetNextItemWidth(60);
+                    if (ImGui::InputInt("###dset", &to, 0, 0)) {
+                        E.hist_next = "Edit Mesh: " + w_sc->id + " to";
+                        (*e)["to"] = std::clamp(to, 0, len);
+                    }
+                    if (ImGui::IsItemHovered()) ImGui::SetTooltip("To this tick (%d - its last)", len);
+                }
+        };
+        if (disp_sel_.empty()) {
+            hint_line("Click a polygon. Shift: one more. Double click: its object (Alt: its group). Ctrl+drag: a box",
+                      "A click in the view picks a polygon and the ones at its place; Shift - one more or out.\n"
+                      "A double click (or Alt+click): the whole object; with Alt - its group or placed piece; with Shift - added.\n"
+                      "Ctrl+drag: a box - every polygon under it, behind too. A drag alone turns the view. Esc: none.\n\n"
+                      "The same ones are picked on Light sources, Camera collision and in Polygon texture; on those two pages\n"
+                      "the same keys with Ctrl held (a click alone picks a light or a face there)");
+            where_row();
+        } else {
             ImGui::Text("Picked: %d", (int)disp_sel_.size());
             if (ImGui::IsItemHovered()) ImGui::SetTooltip("F over the view: the view close to them");   // (S37z)
             // 05.12.2026 (S104, the player: "...or in a piece too some function, to pick all the polygons of this piece and edit
@@ -13365,9 +13543,9 @@ void App::disp_panel(Loaded& L) {
                 ImGui::SameLine();
                 ImGui::TextColored(gold, "%d of a placed piece", ncopy);
                 if (ImGui::IsItemHovered())
-                    ImGui::SetTooltip("Polygons of a piece's copy in the room. Hide, Keep, Two-sided / One-sided and In camera N of them go\n"
-                                      "to the game by the bake (Save), at every place of the piece: pieces of the same polygons share one copy.\n"
-                                      "Pull, Push, Move, Twin winner, Layer and their groups' Show are of the room's own polygons (the piece\n"
+                    ImGui::SetTooltip("Polygons of a piece's copy in the room. Hide, Keep, Two-sided / One-sided of them, everywhere or in a camera,\n"
+                                      "go to the game by the bake (Save), at every place of the piece: pieces of the same polygons share one copy.\n"
+                                      "Pull, Push, Move, Layer and their groups' Show are of the room's own polygons (the piece\n"
                                       "moves on Pieces). A copy the build puts into the memory for mods takes no marks: Save says so");
             }
             // 13.11.2026 (S51, the main session's 4.9 T3): the picked on pieces the game changes - a mark holds only while
@@ -13396,18 +13574,10 @@ void App::disp_panel(Loaded& L) {
                     }
                 }
             }
-            ImGui::SameLine();
-            if (ImGui::SmallButton("Unpick")) {
-                disp_sel_.clear();
-                disp_twins_.clear();
-            }
-            // 11.11.2026 (S38a, the player: "if I hide a whole group, the picked polygons stay visible... or take them out
-            // separately"): the picked - a piece of their own in Mesh groups
-            ImGui::SameLine();
-            if (ImGui::SmallButton("Take out")) disp_take_out();
-            if (ImGui::IsItemHovered())
-                ImGui::SetTooltip("The picked as a group of their own in Mesh groups: its own eye draws them,\n"
-                                  "also with their groups hidden (the studio's view, not baked)");
+            // 22.12.2026 (S186, the audit: "about 26 buttons with a polygon picked; Pull, Push, Two-sided and Original position three
+            // times each, 13 ways to hide"; the player: "what to merge - I agree with all you propose"): what is picked, the ones at its
+            // place (they pick only, their box draws one or not), Where, the one row of Hide, Keep, Two-sided and Clear marks at that
+            // place, then what moves them - in every camera
             // 11.11.2026 (S38b, the player: "pick the whole object, a chair say, and delete it"): the whole objects of the picked
             ImGui::SameLine();
             if (ImGui::SmallButton("Object")) {
@@ -13418,29 +13588,337 @@ void App::disp_panel(Loaded& L) {
             if (ImGui::IsItemHovered())
                 ImGui::SetTooltip("The whole object of the picked: the parts near them (a chair - its seat, back, post and legs,\n"
                                   "of any group), not the floor, a wall or a desk; a part over 1.2 m - itself alone.\n"
-                                  "Alt+click in the view - the same at once; Alt+Shift+click - one more, or out");
-            // 15.11.2026 (S65, the audit's A6): Delete went from this row - it put the very mark of Hide below (Hide (Del)); the Del
-            // key, Edit > Delete and the right button's menu hide the picked as before
-            // 11.11.2026 (S38d, the player: "...or duplicate it, and move it where I want, and how I want"): a piece of them
-            if (ImGui::SmallButton("Duplicate###ddup")) disp_dup(L, M, false);
-            if (ImGui::IsItemHovered())
-                ImGui::SetTooltip("A copy of the picked beside them - a piece of its own (in the game too, by the build),\n"
-                                  "picked on Pieces: its arrows move it, its rings turn it. Ctrl+D - the same; Ctrl+Z - back");
+                                  "A double click in the view - the same at once (with Shift - added)");
             ImGui::SameLine();
-            if (ImGui::SmallButton("Make piece###dpiece")) disp_dup(L, M, true);
-            if (ImGui::IsItemHovered())
-                ImGui::SetTooltip("The picked as a piece of their own in their place, the originals hidden: on Pieces it moves and turns\n"
-                                  "as a whole (its arrows, its rings; in the game too, by the build). Ctrl+Z - back");
-            // 15.11.2026 (S65, the audit's A5: the right button's menu was the only way into Polygon texture): its button here. The
-            // right button's last polygon is let go first - the window takes the view's pick, not what was clicked in another room
-            ImGui::SameLine();
-            if (ImGui::SmallButton("Polygon texture...###dpolytex")) {
-                tex_hit_ = MeshHit();
-                poly_open();
+            if (ImGui::SmallButton("Group###dpgrp")) {
+                std::set<uint32_t> done;
+                const std::set<PolyKey> s = disp_sel_;
+                for (const PolyKey& q : s)
+                    if (done.insert(q.gp).second) {
+                        const std::set<PolyKey> g = disp_group_of(q);
+                        disp_sel_.insert(g.begin(), g.end());
+                    }
+                disp_twins_.clear();
             }
             if (ImGui::IsItemHovered())
-                ImGui::SetTooltip("The picked polygons as one: a texture put from its strip goes on all of them as one unwrap,\n"
-                                  "the others stay as they are. The right button's menu in the view opens it too");
+                ImGui::SetTooltip("The whole mesh groups of the picked (a row of Mesh groups), or their placed pieces.\n"
+                                  "A double click with Alt in the view - the same at once");
+            // 11.11.2026 (S38a, the player: "if I hide a whole group, the picked polygons stay visible... or take them out
+            // separately"): the picked - a piece of their own in Mesh groups
+            ImGui::SameLine();
+            if (ImGui::SmallButton("Take out")) disp_take_out();
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip("The picked as a group of their own in Mesh groups: its own eye draws them,\n"
+                                  "also with their groups hidden (the studio's view, not baked)");
+            ImGui::SameLine();
+            if (ImGui::SmallButton("None###dunpick")) {
+                disp_sel_.clear();
+                disp_twins_.clear();
+            }
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Nothing picked (Esc)");
+            // 07.11.2026 (player: "the z-fighting polygons are shown under the menu, I choose the one drawn... show all again,
+            // change my mind and draw the other one"): the clicked polygon and the ones at its place, of every piece
+            bool at_place = disp_twins_.size() >= 2;
+            if (at_place) {
+                bool any = false;
+                for (const PolyKey& q : disp_twins_) any = any || disp_sel_.count(q) > 0;
+                at_place = any;
+            }
+            if (at_place) {
+                ImGui::TextColored(gold, "At this place: %d", (int)disp_twins_.size());
+                if (ImGui::IsItemHovered())
+                    ImGui::SetTooltip("The clicked polygon and the ones in its plane over it, of every group (they z-fight).\n"
+                                      "The box - drawn here (Keep), off - not drawn (Hide).\n"
+                                      "A name - that one alone picked, with Shift - one more or out, double click - only it drawn here:\n"
+                                      "the buttons below act on the picked (Pull or Push parts them).\n"
+                                      "The row under the mouse - thick yellow in the view");
+                ImGui::SameLine();
+                if (ImGui::SmallButton("All###dtwall")) disp_sel_ = std::set<PolyKey>(disp_twins_.begin(), disp_twins_.end());
+                if (ImGui::IsItemHovered()) ImGui::SetTooltip("Pick them all again");
+                // 07.11.2026 (player: "let me pick several polygons at one place that I can draw and keep, and push, pull each
+                // one"): a box a row - several drawn
+                for (size_t r = 0; r < disp_twins_.size(); r++) {
+                    const PolyKey& q = disp_twins_[r];
+                    ImGui::PushID((int)r + 9000);
+                    auto rs = disp_res_.find(q);
+                    bool on = rs != disp_res_.end() && rs->second == R_DRAWN;
+                    if (checkbox("###dtwon", &on)) disp_twin_set(E, M, q, on);
+                    if (ImGui::IsItemHovered()) {
+                        disp_twin_hov_ = q;
+                        ImGui::SetTooltip("%s", on ? "Drawn here: off - not drawn (Hide)" : "Draw it here too (Keep)");
+                    }
+                    std::string mine, side;   // the player's own hide / keep and two-sided of it, its move, its Original position
+                    float mv[3] = {0, 0, 0};
+                    bool moved = false, hm = false;
+                    for (const json& mk : M) {
+                        PolyKey k;
+                        if (!poly_from(mk, k) || !(k == q)) continue;
+                        const int kind = mark_kind(sval(mk, "mark"));
+                        if (kind == 0) mine = sval(mk, "mark");
+                        if (kind == 3) side = sval(mk, "mark");
+                        if (kind == 5) hm = true;
+                        if (kind == 1) {
+                            own_move(mk, q, disp_front_, mv);
+                            moved = true;
+                        }
+                    }
+                    ImGui::SameLine();
+                    std::string line = poly_name(q);   // its move next to it (+ out of its face, - in): the row's end may be past the edge
+                    if (moved) {
+                        auto f = disp_front_.find(q);
+                        const float along = f != disp_front_.end() ? mv[0] * f->second[0] + mv[1] * f->second[1] + mv[2] * f->second[2] : 0.0f;
+                        const float len = sqrtf(mv[0] * mv[0] + mv[1] * mv[1] + mv[2] * mv[2]);
+                        line += fabsf(along) >= 0.05f ? strfmt("  %+.1f mm", along) : strfmt("  moved %.1f mm", len);
+                    }
+                    std::string ruled;   // (S187) the game's rule that moves it or puts it behind: its name in the row's tooltip
+                    if (hm) line += "  original position";
+                    else {
+                        if (auto mb = disp_move_by_.find(q); mb != disp_move_by_.end()) {   // moved by a rule
+                            std::string by;
+                            for (const std::string& s : mb->second.by) by += (by.empty() ? "" : ", ") + s;
+                            line += strfmt("  %+.1f mm by the game", mb->second.along);
+                            ruled = "Moved by the game's rule " + by;
+                        }
+                        if (auto zb = disp_zb_by_.find(q); zb != disp_zb_by_.end()) {   // (S45) in place, behind by depth
+                            std::string by;
+                            for (const std::string& s : zb->second) by += (by.empty() ? "" : ", ") + s;
+                            line += "  behind the others";
+                            ruled = "In its place, drawn behind the others there by the game's rule " + by;
+                        }
+                    }
+                    if (!side.empty()) line += side == "one_sided" ? "  one-sided" : "  two-sided";
+                    std::string why = disp_why_text(q);
+                    if (auto rr = disp_res_.find(q); rr != disp_res_.end() && rr->second == R_HIDE_RULE) {   // (S187) the rule's name: in the tooltip
+                        ruled += (ruled.empty() ? "" : "\n") + std::string("Hidden by the game's rule ") + (why.size() > 8 ? why.substr(8) : why);
+                        why = "hidden by the game";
+                    } else if (rr != disp_res_.end() && rr->second == R_KEY)
+                        why = "hidden here by its row of the timeline";
+                    line += "  " + why + (mine == "keep" ? ", your Keep" : "") + (r == 0 ? "  (clicked)" : "");
+                    if (ImGui::Selectable(line.c_str(), disp_sel_.count(q) > 0, ImGuiSelectableFlags_AllowDoubleClick)) {
+                        if (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) disp_twin_choose(E, M, (int)r);   // only it drawn here
+                        if (ImGui::GetIO().KeyShift) {   // (S186) one more, or out
+                            if (!disp_sel_.erase(q)) disp_sel_.insert(q);
+                        } else
+                            disp_sel_ = std::set<PolyKey>{q};
+                        disp_gsel_ = q.gp;
+                    }
+                    if (ImGui::IsItemHovered()) disp_twin_hov_ = q;
+                    if (!ruled.empty() && ImGui::IsItemHovered()) ImGui::SetTooltip("%s", ruled.c_str());
+                    ImGui::PopID();
+                }
+            }
+            const size_t nsel = disp_sel_.size();
+            where_row();
+            // a polygon has one mark of each kind of the player (hide / keep, a move, two-sided): a button puts its kind's on the
+            // picked; again, when all of them have it - takes it off
+            auto mark = [&](const char* name) {
+                const int kind = mark_kind(name);
+                size_t has = 0;
+                for (const json& mk : M) {
+                    PolyKey k;
+                    if (poly_from(mk, k) && disp_sel_.count(k) && sval(mk, "mark") == name) has++;
+                }
+                const bool off = has >= disp_sel_.size();
+                E.hist_next = strfmt(off ? "Edit Mesh: %s off, %d polygons" : "Edit Mesh: %s, %d polygons", name, (int)disp_sel_.size());
+                json keep = json::array();
+                for (const json& mk : M) {
+                    PolyKey k;
+                    if (poly_from(mk, k) && disp_sel_.count(k) && mark_kind(sval(mk, "mark")) == kind) continue;
+                    keep.push_back(mk);
+                }
+                if (!off)
+                    for (const PolyKey& k : disp_sel_) {
+                        json mk = poly_json(k);
+                        mk["mark"] = name;
+                        keep.push_back(mk);
+                    }
+                M = keep;
+            };
+            // what all the picked have at the place: the button lit (again - off)
+            bool h_all = false, k_all = false, s2_all = false, s1_all = false;
+            int others = 0;
+            size_t c_grp = 0, c_grp1 = 0;
+            if (where == 1) {   // 06.12.2026 (S105): the rules of all the records of its camera, as the game applies them; the buttons write to all of them
+                const CamRules cr = cam_rules_of(D, recs);
+                const std::set<PolyKey> hid = shot_hidden_of(D, recs, disp_sel_);
+                size_t one = 0, two = 0, kept = 0;
+                for (const PolyKey& k : disp_sel_) {
+                    c_grp += k.tq && !hid.count(k) && cr.hidden(k) ? 1 : 0;   // (the review) hidden here by their whole group (the Cut column of Mesh groups)
+                    kept += cr.keep.count(k);
+                    const int s = cr.side_of(k);
+                    one += s == 1;
+                    two += s == 2;
+                    c_grp1 += k.tq && s == 1 && cr.side_of(k, false) == 2;   // (S105) his Two-sided here, its whole group's One-sided wins
+                }
+                h_all = hid.size() >= nsel;
+                k_all = kept >= nsel;
+                s1_all = one >= nsel;
+                s2_all = two >= nsel;
+            } else if (where == 2)
+                scr_shot_has(D, h_all, s1_all, others);
+            else {
+                std::set<PolyKey> h, k2, s2, s1;
+                for (const json& mk : M) {
+                    PolyKey k;
+                    if (!poly_from(mk, k) || !disp_sel_.count(k)) continue;
+                    const std::string m = sval(mk, "mark");
+                    if (m == "hide") h.insert(k);
+                    if (m == "keep") k2.insert(k);
+                    if (m == "two_sided") s2.insert(k);
+                    if (m == "one_sided") s1.insert(k);
+                }
+                h_all = h.size() >= nsel;
+                k_all = k2.size() >= nsel;
+                s2_all = s2.size() >= nsel;
+                s1_all = s1.size() >= nsel;
+            }
+            const std::string at_w = where == 1   ? strfmt("while Original looks through camera %d", cam_n)
+                                     : where == 2 ? disp_where_tick_ ? strfmt("from tick %d to its next change", scr_tick_) : std::string("while this shot runs")
+                                     : where == 3 ? std::string("while the cutscene runs")
+                                                  : std::string("in every camera, in Original and Modern");
+            const char* const by_bake = " - in the game too, by the bake";
+            auto lit = [](const char* label, bool on) {
+                if (on) push_on_color();
+                const bool r = ImGui::Button(label);
+                if (on) ImGui::PopStyleColor();
+                return r;
+            };
+            if (lit("Hide (Del)###dhide", h_all)) {
+                if (where == 1) disp_cam_hide(E, recs, cam_n);
+                else if (where == 2) scr_shot_act(E, 0, -1, disp_where_tick_);
+                else mark("hide");
+            }
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip("%s", (h_all ? "Hidden " + at_w + ". Click - drawn as before"
+                                               : "Not drawn " + at_w + by_bake + ".\nAgain - drawn as before. Del - the same, and the pick goes; Ctrl+Z - back").c_str());
+            ImGui::SameLine();
+            ImGui::BeginDisabled(where == 2);
+            if (lit("Keep###dkeep", k_all)) {
+                if (where == 1) disp_cam_keep(E, recs, cam_n);
+                else mark("keep");
+            }
+            ImGui::EndDisabled();
+            if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+                ImGui::SetTooltip("%s", (where == 2   ? std::string("A shot hides or shows only what the room draws: Keep - Everywhere or This cutscene")
+                                         : where == 1 ? "Drawn " + at_w + " although its depth, radius, cut shape or a rule cuts them" + (k_all ? ". Click - off" : "")
+                                                      : "Drawn " + at_w + " although a rule or the cut hides them" + (k_all ? ". Click - off" : "")).c_str());
+            ImGui::SameLine();
+            // 20.11.2026 (S77, the player: "on the Two-sided button... a switch: clicked once - two-sided, clicked again - one-sided"):
+            // Two-sided, again One-sided, again Two-sided; lit while all the picked have one of them, its name the one they have
+            if (lit(s1_all || where == 2 ? "One-sided###dside" : "Two-sided###dside", s1_all || s2_all)) {
+                if (where == 1) disp_cam_side(E, recs, cam_n);
+                else if (where == 2) scr_shot_act(E, 1, -1, disp_where_tick_);
+                else disp_side_toggle(E, M);
+            }
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip("%s", (where == 2 ? (s1_all ? "One-sided " + at_w + ". Click - as the room has it"
+                                                              : "Only their front is drawn " + at_w + ", whatever makes them two-sided (a mark, their texture, see-through)")
+                                         : s1_all   ? "One-sided " + at_w + ": only their front, whatever makes them two-sided (their texture, see-through)" + by_bake + ".\nClick - Two-sided"
+                                         : s2_all   ? "Two-sided " + at_w + ": their back is drawn too, where the game draws every texture one-sided as well" + by_bake + ".\nClick - One-sided"
+                                                    : "Two-sided: their back is drawn too, " + at_w + by_bake + ".\nAgain - One-sided: only their front; again - Two-sided. Off - Clear marks").c_str());
+            ImGui::SameLine();
+            if (ImGui::Button("Clear marks")) {
+                if (where == 1) disp_cam_cut(E, recs, cam_n, -1);
+                else if (where == 2) scr_shot_act(E, 2, 0, disp_where_tick_);
+                else {
+                    E.hist_next = strfmt("Edit Mesh: clear marks, %d polygons", (int)disp_sel_.size());
+                    json keep = json::array();
+                    for (const json& mk : M) {
+                        PolyKey k;
+                        if (poly_from(mk, k) && disp_sel_.count(k)) continue;
+                        keep.push_back(mk);
+                    }
+                    M = keep;
+                }
+            }
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip("%s", (where == 1   ? strfmt("The picked as the room has them in camera %d: their Hide, Keep and side of this camera off", cam_n)
+                                         : where == 2 ? "The picked as the room has them " + at_w
+                                                      : std::string("The marks of the picked go: Hide, Keep, their side, Pull, Push, Move, Original position")).c_str());
+            if (c_grp) {
+                ImGui::TextColored(dim, "%zu of them hidden in this camera by their whole group", c_grp);
+                if (ImGui::IsItemHovered()) ImGui::SetTooltip("The Cut column of Mesh groups: this row leaves that");
+            }
+            if (c_grp1) {   // (S105) the game: one-sided wins where a record has both
+                ImGui::TextColored(ImVec4(1.0f, 0.62f, 0.3f, 1), "%zu of the picked stay one-sided here: their whole group is", c_grp1);
+                if (ImGui::IsItemHovered())
+                    ImGui::SetTooltip("Their whole group is One-sided in camera %d: the game draws them one-sided (one-sided wins).\n"
+                                      "The group's x in the list below takes its side here off", cam_n);
+            }
+            if (others) {
+                ImGui::TextColored(dim, "%d of them hidden here by another row of the timeline", others);
+                if (ImGui::IsItemHovered()) ImGui::SetTooltip("A row holds the polygons it was made with: pick them (a click on the row) to change it");
+            }
+            // ---- what moves them: in every camera (with This cutscene - while it runs)
+            ImGui::Separator();
+            // 06.11.2026 (player: "a real shift of the geometry... really move these elements in 3D"): Pull / Push - out of their
+            // faces or into them by the step, the picked ones of a piece together along their mean front (each along its own
+            // where they face many ways); Move - along the world's axes. Each one's move is its mark's "move": mm in its piece's
+            // own coordinates, added to its corners - as the view draws it and the bake gives the game
+            ImGui::BeginDisabled(all_copy);   // 05.12.2026 (S104): a placed piece moves on Pieces
+            if (ImGui::Button("Pull")) disp_nudge(E, M, (float)disp_value_, nullptr, "pull");
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip("Out of its face by the step: its corners move (in the game too, by the bake); again - farther.\n"
+                                  "A whole group goes as one, along the face you double clicked;\n"
+                                  "the picked ones of a group - along their mean front");
+            ImGui::SameLine();
+            if (ImGui::Button("Push")) disp_nudge(E, M, -(float)disp_value_, nullptr, "push");
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Into its face by the step; again - farther");
+            ImGui::SameLine();
+            ImGui::SetNextItemWidth(80);
+            if (ImGui::InputInt("mm###dval", &disp_value_, 1, 10)) disp_value_ = std::clamp(disp_value_, 1, 2000);
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("The step of Pull and Push");
+            {   // 08.11.2026 (player: "an option to put a polygon at its original position... by this checkbox, not to suffer with
+                // push and pull"): on - the picked as the disc has them, whoever moved them; their other fixes stay
+                std::set<PolyKey> hs, own;
+                for (const json& mk : M) {
+                    PolyKey k;
+                    if (!poly_from(mk, k) || !disp_sel_.count(k)) continue;
+                    const int kind = mark_kind(sval(mk, "mark"));
+                    if (kind == 5) hs.insert(k);
+                    if (kind == 1) own.insert(k);
+                }
+                bool home = !disp_sel_.empty() && hs.size() >= disp_sel_.size();
+                ImGui::SameLine();
+                if (checkbox("Original position###dhome", &home)) set_home(E, M, disp_sel_, home);
+                if (ImGui::IsItemHovered()) {
+                    std::set<std::string> by;
+                    int moved = 0;
+                    for (const PolyKey& k : disp_sel_) {
+                        auto b = disp_move_by_.find(k);
+                        if (b != disp_move_by_.end()) by.insert(b->second.by.begin(), b->second.by.end());
+                        if (own.count(k)) by.insert("your Pull / Push");
+                        moved += b != disp_move_by_.end() || own.count(k) ? 1 : 0;
+                    }
+                    std::string w;
+                    for (const std::string& s : by) w += (w.empty() ? "" : ", ") + s;
+                    ImGui::SetTooltip("As the disc has them: no rule and no Pull / Push moves them (in the game too, by the bake);\n"
+                                      "their other fixes stay. Off - as before; a Pull, Push or Move of one takes it off.\n%s",
+                                      moved ? strfmt("Of the picked %d moved now, by %s", moved, w.c_str()).c_str() : "None of the picked is moved now");
+                }
+            }
+            if (!disp_sel_.empty()) {   // Move: the first picked one's move along the world's axes; a change moves all the picked by as much
+                const PolyKey& k0 = *disp_sel_.begin();
+                float cur[3] = {0, 0, 0}, w[3] = {0, 0, 0};
+                for (const json& mk : M) {
+                    PolyKey q;
+                    if (poly_from(mk, q) && q == k0 && mark_kind(sval(mk, "mark")) == 1) { own_move(mk, k0, disp_front_, cur); break; }
+                }
+                int t0 = -1;
+                for (size_t i = 0; i < disp_all_keys_.size() && t0 < 0; i++)
+                    if (disp_all_keys_[i] == k0) t0 = (int)i;
+                turn_mul(turn_at(disp_turn_, t0), cur, w);
+                float v[3] = {w[0], w[1], w[2]};
+                ImGui::SetNextItemWidth(220);
+                if (ImGui::DragFloat3("Move###dmove", v, 0.25f, -5000.0f, 5000.0f, "%.1f")) {
+                    const float dw[3] = {v[0] - w[0], v[1] - w[1], v[2] - w[2]};
+                    if (fabsf(dw[0]) + fabsf(dw[1]) + fabsf(dw[2]) > 1e-4f) disp_nudge(E, M, 0, dw, "move");
+                }
+                if (ImGui::IsItemHovered())
+                    ImGui::SetTooltip("Its move along the world's X, Y (down), Z in mm (the first picked one's);\na change moves all the picked by as much. Ctrl+click - type it");
+            }
+            ImGui::EndDisabled();
+            if (all_copy) ImGui::TextColored(dim, "Pull, Push, Move: a placed piece moves on Pieces");
             // 12.11.2026 (S39, player: "...a function to put a particular polygon on top, to give a particular polygon, a group of
             // polygons, a higher layer"): the picked's own layer over their pieces'; Piece's - their pieces' layers again
             {
@@ -13480,325 +13958,32 @@ void App::disp_panel(Loaded& L) {
                     }
                 }
             }
-            // 07.11.2026 (player: "the z-fighting polygons are shown under the menu, I choose the one drawn... show all again,
-            // change my mind and draw the other one"): the clicked polygon and the ones at its place, of every piece
-            bool at_place = disp_twins_.size() >= 2;
-            if (at_place) {
-                bool any = false;
-                for (const PolyKey& q : disp_twins_) any = any || disp_sel_.count(q) > 0;
-                at_place = any;
-            }
-            if (at_place) {
-                ImGui::TextColored(gold, "At this place: %d", (int)disp_twins_.size());
-                if (ImGui::IsItemHovered())
-                    ImGui::SetTooltip("The clicked polygon and the ones in its plane over it, of every group (they z-fight).\n"
-                                      "The box - drawn here (Keep), off - not drawn (Hide): several can be drawn, then Pull or Push\n"
-                                      "one of them out of the others (+2.0 mm by its name - out of its face by as much, - into it).\n"
-                                      "A name - pick that one alone (the buttons below act on it), double click - only it drawn here.\n"
-                                      "Its row under the mouse - thick yellow in the view");
-                ImGui::SameLine();
-                if (ImGui::SmallButton("All###dtwall")) disp_sel_ = std::set<PolyKey>(disp_twins_.begin(), disp_twins_.end());
-                if (ImGui::IsItemHovered()) ImGui::SetTooltip("Pick them all again");
-                ImGui::SameLine();
-                if (ImGui::SmallButton("Reset###dtwreset")) disp_twin_choose(E, M, -1);
-                if (ImGui::IsItemHovered()) ImGui::SetTooltip("Your Hide, Keep and twin marks of these go: as the room and the rules have them");
-                // 07.11.2026 (player: "let me pick several polygons at one place that I can draw and keep, and push, pull each
-                // one"): a box a row - several drawn; its own Pull / Push (by the step below) and Two-sided
-                for (size_t r = 0; r < disp_twins_.size(); r++) {
-                    const PolyKey& q = disp_twins_[r];
-                    ImGui::PushID((int)r + 9000);
-                    auto rs = disp_res_.find(q);
-                    bool on = rs != disp_res_.end() && rs->second == R_DRAWN;
-                    if (checkbox("###dtwon", &on)) disp_twin_set(E, M, q, on);
-                    if (ImGui::IsItemHovered()) {
-                        disp_twin_hov_ = q;
-                        ImGui::SetTooltip("%s", on ? "Drawn here: off - not drawn (Hide)" : "Draw it here too (Keep)");
-                    }
-                    std::string mine, side;   // the player's own hide / keep and two-sided of it, its move, its Original position
-                    float mv[3] = {0, 0, 0};
-                    bool moved = false, hm = false;
-                    for (const json& mk : M) {
-                        PolyKey k;
-                        if (!poly_from(mk, k) || !(k == q)) continue;
-                        const int kind = mark_kind(sval(mk, "mark"));
-                        if (kind == 0) mine = sval(mk, "mark");
-                        if (kind == 3) side = sval(mk, "mark");
-                        if (kind == 5) hm = true;
-                        if (kind == 1) {
-                            own_move(mk, q, disp_front_, mv);
-                            moved = true;
-                        }
-                    }
-                    const std::set<PolyKey> one{q};
-                    ImGui::SameLine();
-                    if (ImGui::SmallButton("Pull###dtwpl")) disp_nudge(E, M, (float)disp_value_, nullptr, "pull", &one);
-                    if (ImGui::IsItemHovered()) {
-                        disp_twin_hov_ = q;
-                        ImGui::SetTooltip("This one out of its face by %d mm (the step below): over the others here; again - farther", disp_value_);
-                    }
-                    ImGui::SameLine();
-                    if (ImGui::SmallButton("Push###dtwps")) disp_nudge(E, M, -(float)disp_value_, nullptr, "push", &one);
-                    if (ImGui::IsItemHovered()) {
-                        disp_twin_hov_ = q;
-                        ImGui::SetTooltip("This one into its face by %d mm: under the others here; again - farther", disp_value_);
-                    }
-                    ImGui::SameLine();
-                    const bool two = side == "two_sided";
-                    if (two) push_on_color();
-                    if (ImGui::SmallButton("Two-sided###dtw2s")) disp_side_one(E, M, q);   // (S65) was "2-sided": one name
-                    if (two) ImGui::PopStyleColor();
-                    if (ImGui::IsItemHovered()) {
-                        disp_twin_hov_ = q;
-                        ImGui::SetTooltip("%s", two ? "Two-sided: its back drawn too (on; again - off)" : "Two-sided: its back drawn too");
-                    }
-                    ImGui::SameLine();   // 08.11.2026 (player: "...return the polygon's original position, not suffer with push and pull")
-                    if (hm) push_on_color();
-                    if (ImGui::SmallButton("Original position###dtwhome")) set_home(E, M, one, !hm);   // (S65) was "Home": one name
-                    if (hm) ImGui::PopStyleColor();
-                    if (ImGui::IsItemHovered()) {
-                        disp_twin_hov_ = q;
-                        ImGui::SetTooltip("%s", hm ? "Original position: as the disc has it (on; again - off)"
-                                                   : "Original position: as the disc has it - no rule, Twin winner or Pull / Push moves it\n"
-                                                     "or puts it behind its twin; its other fixes stay");
-                    }
-                    ImGui::SameLine();
-                    std::string line = poly_name(q);   // its move next to it (+ out of its face, - in): the row's end may be past the edge
-                    if (moved) {
-                        auto f = disp_front_.find(q);
-                        const float along = f != disp_front_.end() ? mv[0] * f->second[0] + mv[1] * f->second[1] + mv[2] * f->second[2] : 0.0f;
-                        const float len = sqrtf(mv[0] * mv[0] + mv[1] * mv[1] + mv[2] * mv[2]);
-                        line += fabsf(along) >= 0.05f ? strfmt("  %+.1f mm", along) : strfmt("  moved %.1f mm", len);
-                    }
-                    if (hm) line += "  original position";
-                    else {
-                        if (auto mb = disp_move_by_.find(q); mb != disp_move_by_.end()) {   // moved by a rule
-                            std::string by;
-                            for (const std::string& s : mb->second.by) by += (by.empty() ? "" : ", ") + s;
-                            line += strfmt("  %+.1f mm by ", mb->second.along) + by;
-                        }
-                        if (auto zb = disp_zb_by_.find(q); zb != disp_zb_by_.end()) {   // (S45) in place, behind by depth
-                            std::string by;
-                            for (const std::string& s : zb->second) by += (by.empty() ? "" : ", ") + s;
-                            line += "  in place, behind by depth (" + by + ")";
-                        }
-                    }
-                    line += "  " + disp_why_text(q) + (mine == "keep" ? ", your Keep" : "") + (r == 0 ? "  (clicked)" : "");
-                    if (ImGui::Selectable(line.c_str(), disp_sel_.size() == 1 && disp_sel_.count(q) > 0, ImGuiSelectableFlags_AllowDoubleClick)) {
-                        if (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) disp_twin_choose(E, M, (int)r);   // only it drawn here
-                        disp_sel_.clear();
-                        disp_sel_.insert(q);
-                        disp_gsel_ = q.gp;
-                    }
-                    if (ImGui::IsItemHovered()) disp_twin_hov_ = q;
-                    ImGui::PopID();
-                }
-            }
-            // a polygon has one mark of each kind of the player (hide / keep, a move, twin, two-sided): a button puts its kind's on
-            // the picked; again, when all of them have it - takes it off
-            auto mark = [&](const char* name) {
-                const int kind = mark_kind(name);
-                size_t has = 0;
-                for (const json& mk : M) {
-                    PolyKey k;
-                    if (poly_from(mk, k) && disp_sel_.count(k) && sval(mk, "mark") == name) has++;
-                }
-                const bool off = has >= disp_sel_.size();
-                E.hist_next = strfmt(off ? "Edit Mesh: %s off, %d polygons" : "Edit Mesh: %s, %d polygons", name, (int)disp_sel_.size());
-                json keep = json::array();
-                for (const json& mk : M) {
-                    PolyKey k;
-                    if (poly_from(mk, k) && disp_sel_.count(k) && mark_kind(sval(mk, "mark")) == kind) continue;
-                    keep.push_back(mk);
-                }
-                if (!off)
-                    for (const PolyKey& k : disp_sel_) {
-                        json mk = poly_json(k);
-                        mk["mark"] = name;
-                        keep.push_back(mk);
-                    }
-                M = keep;
-            };
-            struct B { const char* label; const char* mark; const char* tip; };
-            // 15.11.2026 (S65, the audit's A6): Hide is the one button for it (Delete of the Picked row put this very mark)
-            static const B bs[] = {{"Hide (Del)###dhide", "hide",
-                                    "Not drawn, in both modes - in the game too, by the bake (again - drawn as before).\n"
-                                    "Del - the same, and the pick goes; Ctrl+Z - back"},
-                                   {"Keep", "keep", "Drawn although a rule or the cut hides it"},
-                                   {"Two-sided", "two_sided", "Its back is drawn too"},
-                                   {"Twin winner", "twin_win", "Of the ones in its plane over it this one wins: they stay in place,\n"
-                                                                "drawn behind it by depth (as the game draws a twin that loses)"}};
-            // 20.11.2026 (S77, the player: "on the Two-sided button... a switch: clicked once - two-sided, clicked again -
-            // one-sided"): Two-sided, again One-sided, again Two-sided (disp_side_toggle); lit while all the picked have one of
-            // them, its name the one they have
-            std::set<PolyKey> s2, s1;
-            for (const json& mk : M) {
-                PolyKey k;
-                if (!poly_from(mk, k) || !disp_sel_.count(k)) continue;
-                const std::string m = sval(mk, "mark");
-                if (m == "two_sided") s2.insert(k);
-                if (m == "one_sided") s1.insert(k);
-            }
-            const bool all2 = !disp_sel_.empty() && s2.size() >= disp_sel_.size(), all1 = !disp_sel_.empty() && s1.size() >= disp_sel_.size();
-            for (int i = 0; i < 4; i++) {
-                if (i) ImGui::SameLine();
-                if (i == 2) {
-                    const bool lit = all2 || all1;
-                    if (lit) push_on_color();
-                    if (ImGui::Button(all1 ? "One-sided###dside" : "Two-sided###dside")) disp_side_toggle(E, M);
-                    if (lit) ImGui::PopStyleColor();
-                    if (ImGui::IsItemHovered())
-                        ImGui::SetTooltip("%s", all1 ? "One-sided: only its front, whatever makes it two-sided (its texture, see-through) -\n"
-                                                       "in the game too, by the bake. Click - Two-sided"
-                                              : all2 ? "Two-sided: its back drawn too - in Original and in a cutscene with the bars as well, where\n"
-                                                       "the game draws every texture one-sided. Click - One-sided: only its front, whatever makes\n"
-                                                       "it two-sided (its texture, see-through)"
-                                                     : "Two-sided: its back drawn too; again - One-sided: only its front, whatever makes it\n"
-                                                       "two-sided (its texture, see-through); again - Two-sided.\n"
-                                                       "In Original and in a cutscene with the bars the game draws every texture one-sided:\n"
-                                                       "Two-sided keeps its back there. The mark off: its x in the list below or Clear marks");
-                    continue;
-                }
-                const bool off = i == 3 && ncopy > 0;   // 05.12.2026 (S104): no Twin winner of a placed piece's polygons
-                ImGui::BeginDisabled(off);
-                if (ImGui::Button(bs[i].label)) mark(bs[i].mark);
-                ImGui::EndDisabled();
-                if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
-                    ImGui::SetTooltip("%s%s", bs[i].tip, off ? "\nOff: polygons of a placed piece are picked" : "");
-            }
-            // 02.12.2026 (S96, the player: "I cannot, for a particular camera, remove or somehow edit polygons... to say that in this
-            // view these polygons are hidden or one-sided. As I can do now with the cutscenes"): In camera N - the picked only in this
-            // shot of Original: Hide here, Two-sided / One-sided here (as the room's switch), As the room; the list below the marks
-            if (rec >= 0 && !for_scene) {   // (S97: in Page through too)
-                const int ic_n = cams[ccam].raw[2];
-                const size_t ic_sel = disp_sel_.size();
-                // 06.12.2026 (S105): the rules of all the records of its camera, as the game applies them; the buttons write to all of them
-                const CamRules ic_cr = cam_rules_of(D, recs);
-                const std::set<PolyKey> ic_hid = shot_hidden_of(D, recs, disp_sel_);
-                size_t ic_grp = 0;   // (the review) of the picked, hidden here by their whole group (the Cut column of Mesh groups)
-                for (const PolyKey& k : disp_sel_) ic_grp += k.tq && !ic_hid.count(k) && ic_cr.hidden(k) ? 1 : 0;
-                const std::string ic_gtip = ic_grp ? strfmt("\n%zu of the picked are hidden here by their whole group (the Cut column of Mesh\n"
-                                                            "groups): this row leaves that", ic_grp)
-                                                   : std::string();
-                size_t ic_one = 0, ic_two = 0, ic_grp1 = 0;   // (S105) ic_grp1: his Two-sided here, its whole group's One-sided wins
-                for (const PolyKey& k : disp_sel_) {
-                    const int s = ic_cr.side_of(k);
-                    ic_one += s == 1;
-                    ic_two += s == 2;
-                    ic_grp1 += k.tq && s == 1 && ic_cr.side_of(k, false) == 2;
-                }
-                ImGui::AlignTextToFramePadding();
-                ImGui::Text("In camera %d:", ic_n);
-                if (ImGui::IsItemHovered())
-                    ImGui::SetTooltip("For the picked, only while Original looks through camera %d - in the game too, by the bake.\n"
-                                      "The marks above stand in every camera and in Modern%s", ic_n, recs_note(recs, ic_n).c_str());
-                ImGui::SameLine();
-                const bool ic_hl = ic_hid.size() >= ic_sel;
-                if (ic_hl) push_on_color();
-                if (ImGui::Button("Hide###dchide")) disp_cam_hide(E, recs, ic_n);
-                if (ic_hl) ImGui::PopStyleColor();
-                if (ImGui::IsItemHovered())
-                    ImGui::SetTooltip("%s", ((ic_hl ? strfmt("Hidden in camera %d. Click - their Hide here off: as the room here\n"
-                                                            "(the game's own cut acts again where it cuts them)", ic_n)
-                                                   : strfmt("Not drawn while Original looks through camera %d - in the game too, by the bake;\n"
-                                                            "in the other cameras and in Modern as before. Again - their Hide here off", ic_n)) +
-                                                ic_gtip).c_str());
-                ImGui::SameLine();
-                const bool ic_all1 = ic_one >= ic_sel, ic_all2 = ic_two >= ic_sel;
-                if (ic_all1 || ic_all2) push_on_color();
-                if (ImGui::Button(ic_all1 ? "One-sided###dcside" : "Two-sided###dcside")) disp_cam_side(E, recs, ic_n);
-                if (ic_all1 || ic_all2) ImGui::PopStyleColor();
-                if (ImGui::IsItemHovered())
-                    ImGui::SetTooltip("%s", (ic_all1 ? strfmt("One-sided in camera %d: only its front, whatever makes it two-sided (its mark, its texture,\n"
-                                                              "see-through, a cutscene) - in the game too, by the bake. Click - Two-sided here", ic_n)
-                                             : ic_all2 ? strfmt("Two-sided in camera %d: its back drawn too, whatever makes it one-sided - in the game too,\n"
-                                                                "by the bake. Click - One-sided here", ic_n)
-                                                       : strfmt("Two-sided while Original looks through camera %d: its back drawn too, whatever makes it\n"
-                                                                "one-sided; again - One-sided here: only its front; again - Two-sided. In the game too, by\n"
-                                                                "the bake; in the other cameras and in Modern as before. Off - As the room", ic_n))
-                                                .c_str());
-                ImGui::SameLine();
-                if (ImGui::Button("As the room###dcroom")) disp_cam_cut(E, recs, ic_n, -1);
-                if (ImGui::IsItemHovered())
-                    ImGui::SetTooltip("%s", (strfmt("The picked in camera %d as the room has them: their Hide, side and Draw here although cut\n"
-                                                    "of this camera off", ic_n) + ic_gtip).c_str());
-                if (ic_grp1) {   // (S105) the game: one-sided wins where a record has both
-                    ImGui::TextColored(ImVec4(1.0f, 0.62f, 0.3f, 1), "%zu of the picked stay one-sided here: their whole group is", ic_grp1);
-                    if (ImGui::IsItemHovered())
-                        ImGui::SetTooltip("Their whole group is One-sided in camera %d: the game draws them one-sided (one-sided wins).\n"
-                                          "The group's x in the list below takes its side here off", ic_n);
-                }
-            }
-            // 06.11.2026 (player: "a real shift of the geometry... really move these elements in 3D"): Pull / Push - out of their
-            // faces or into them by the step, the picked ones of a piece together along their mean front (each along its own
-            // where they face many ways); Move - along the world's axes. Each one's move is its mark's "move": mm in its piece's
-            // own coordinates, added to its corners - as the view draws it and the bake gives the game
-            ImGui::BeginDisabled(all_copy);   // 05.12.2026 (S104): a placed piece moves on Pieces
-            if (ImGui::Button("Pull")) disp_nudge(E, M, (float)disp_value_, nullptr, "pull");
+            // 11.11.2026 (S38d, the player: "...or duplicate it, and move it where I want, and how I want"): a piece of them
+            if (ImGui::Button("Duplicate###ddup")) disp_dup(L, M, false);
             if (ImGui::IsItemHovered())
-                ImGui::SetTooltip("Out of its face by the step: its corners move (in the game too, by the bake); again - farther.\n"
-                                  "A whole group (double click) goes as one, along the face you double clicked;\n"
-                                  "the picked ones of a group - along their mean front");
+                ImGui::SetTooltip("A copy of the picked beside them - a piece of its own (in the game too, by the build),\n"
+                                  "picked on Pieces: its arrows move it, its rings turn it. Ctrl+D - the same; Ctrl+Z - back");
             ImGui::SameLine();
-            if (ImGui::Button("Push")) disp_nudge(E, M, -(float)disp_value_, nullptr, "push");
-            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Into its face by the step; again - farther");
+            if (ImGui::Button("Make piece###dpiece")) disp_dup(L, M, true);
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip("The picked as a piece of their own in their place, the originals hidden: on Pieces it moves and turns\n"
+                                  "as a whole (its arrows, its rings; in the game too, by the build). Ctrl+Z - back");
+            // 15.11.2026 (S65, the audit's A5: the right button's menu was the only way into Polygon texture): its button here. The
+            // right button's last polygon is let go first - the window takes the view's pick, not what was clicked in another room
             ImGui::SameLine();
-            ImGui::SetNextItemWidth(80);
-            if (ImGui::InputInt("mm###dval", &disp_value_, 1, 10)) disp_value_ = std::clamp(disp_value_, 1, 2000);
-            if (ImGui::IsItemHovered()) ImGui::SetTooltip("The step of Pull and Push");
-            {   // 08.11.2026 (player: "an option to put a polygon at its original position... by this checkbox, not to suffer with
-                // push and pull"): on - the picked as the disc has them, whoever moved them; their other fixes stay
-                std::set<PolyKey> hs, own;
-                for (const json& mk : M) {
-                    PolyKey k;
-                    if (!poly_from(mk, k) || !disp_sel_.count(k)) continue;
-                    const int kind = mark_kind(sval(mk, "mark"));
-                    if (kind == 5) hs.insert(k);
-                    if (kind == 1) own.insert(k);
-                }
-                bool home = !disp_sel_.empty() && hs.size() >= disp_sel_.size();
-                ImGui::SameLine();
-                if (checkbox("Original position###dhome", &home)) set_home(E, M, disp_sel_, home);
-                if (ImGui::IsItemHovered()) {
-                    std::set<std::string> by;
-                    int moved = 0;
-                    for (const PolyKey& k : disp_sel_) {
-                        auto b = disp_move_by_.find(k);
-                        if (b != disp_move_by_.end()) by.insert(b->second.by.begin(), b->second.by.end());
-                        if (own.count(k)) by.insert("your Pull / Push");
-                        moved += b != disp_move_by_.end() || own.count(k) ? 1 : 0;
-                    }
-                    std::string w;
-                    for (const std::string& s : by) w += (w.empty() ? "" : ", ") + s;
-                    ImGui::SetTooltip("As the disc has them: no rule, Twin winner or Pull / Push moves them (in the game too, by the bake);\n"
-                                      "their other fixes stay. Off - as before; a Pull, Push or Move of one takes it off.\n%s",
-                                      moved ? strfmt("Of the picked %d moved now, by %s", moved, w.c_str()).c_str() : "None of the picked is moved now");
-                }
+            if (ImGui::Button("Polygon texture...###dpolytex")) {
+                tex_hit_ = MeshHit();
+                poly_open();
             }
-            if (!disp_sel_.empty()) {   // Move: the first picked one's move along the world's axes; a change moves all the picked by as much
-                const PolyKey& k0 = *disp_sel_.begin();
-                float cur[3] = {0, 0, 0}, w[3] = {0, 0, 0};
-                for (const json& mk : M) {
-                    PolyKey q;
-                    if (poly_from(mk, q) && q == k0 && mark_kind(sval(mk, "mark")) == 1) { own_move(mk, k0, disp_front_, cur); break; }
-                }
-                int t0 = -1;
-                for (size_t i = 0; i < disp_all_keys_.size() && t0 < 0; i++)
-                    if (disp_all_keys_[i] == k0) t0 = (int)i;
-                turn_mul(turn_at(disp_turn_, t0), cur, w);
-                float v[3] = {w[0], w[1], w[2]};
-                ImGui::SetNextItemWidth(220);
-                if (ImGui::DragFloat3("Move###dmove", v, 0.25f, -5000.0f, 5000.0f, "%.1f")) {
-                    const float dw[3] = {v[0] - w[0], v[1] - w[1], v[2] - w[2]};
-                    if (fabsf(dw[0]) + fabsf(dw[1]) + fabsf(dw[2]) > 1e-4f) disp_nudge(E, M, 0, dw, "move");
-                }
-                if (ImGui::IsItemHovered())
-                    ImGui::SetTooltip("Its move along the world's X, Y (down), Z in mm (the first picked one's);\na change moves all the picked by as much. Ctrl+click - type it");
-            }
-            ImGui::EndDisabled();
-            if (all_copy) ImGui::TextColored(dim, "Pull, Push, Move: a placed piece moves on Pieces");
-            std::set<uint32_t> gps;   // R1: the groups of the picked into the room or out of it
-            for (const PolyKey& k : disp_sel_)
-                if (!piece_copy_key(k.gp)) gps.insert(k.gp);   // (S104) a placed piece's: no group of the room
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip("The picked polygons as one: a texture put from its strip goes on all of them as one unwrap,\n"
+                                  "the others stay as they are. The right button's menu in the view opens it too");
+            // R1: Show of the groups of the picked (S85: Game, Show, Hide; Show kN - the copy clicked): in Page through only, where Mesh
+            // groups with its Show is not drawn (S186)
+            std::set<uint32_t> gps;
+            if (scr_on_)
+                for (const PolyKey& k : disp_sel_)
+                    if (!piece_copy_key(k.gp)) gps.insert(k.gp);   // (S104) a placed piece's: no group of the room
             auto show_all = [&](int m) {   // (S85) 0 Game, 1 Show, 2 Hide
                 for (uint32_t g : gps) {
                     if (m == 0) set_game(g);
@@ -13806,8 +13991,6 @@ void App::disp_panel(Loaded& L) {
                 }
                 E.hist_next = strfmt("Edit Mesh: %d groups %s", (int)gps.size(), show_word(m, -1).c_str());
             };
-            // 15.11.2026 (S65, the audit's A6): one list, as Show of Mesh groups below; its value - what the groups of the picked
-            // have now (mixed: they differ). 21.11.2026 (S85): Game / Show / Hide as there; Show kN - the copy clicked in Page through
             if (!gps.empty()) {   // (S104) none: a placed piece's polygons alone
                 int cm = 0, ck = -1;
                 bool mixed = false, first = true;
@@ -13830,7 +14013,7 @@ void App::disp_panel(Loaded& L) {
                     if (ImGui::Selectable((show_word(0, -1) + "###dpgame").c_str(), !mixed && cm == 0)) show_all(0);
                     if (ImGui::Selectable("Show###dpforce", !mixed && cm == 1 && ck < 0)) show_all(1);
                     if (ImGui::Selectable("Hide###dpnever", !mixed && cm == 2)) show_all(2);
-                    const VmState* cst = scr_on_ && disp_copy_ >= 0 && disp_copy_ < kVmSections && gps.size() == 1 ? scr_state(scr_tick_) : nullptr;
+                    const VmState* cst = disp_copy_ >= 0 && disp_copy_ < kVmSections && gps.size() == 1 ? scr_state(scr_tick_) : nullptr;
                     if (cst && cst->sec[disp_copy_].alive && cst->sec[disp_copy_].gp == *gps.begin()) {
                         if (ImGui::Selectable(strfmt("Show k%d###dpforcek", disp_copy_).c_str(), !mixed && cm == 1 && ck == disp_copy_))
                             set_show(*gps.begin(), "force", disp_copy_);
@@ -13842,17 +14025,6 @@ void App::disp_panel(Loaded& L) {
                 }
                 if (!show_open && ImGui::IsItemHovered()) ImGui::SetTooltip("The groups of the picked, as Show of Mesh groups:\n%s", show_tip);
             }
-            if (ImGui::Button("Clear marks")) {
-                E.hist_next = strfmt("Edit Mesh: clear marks, %d polygons", (int)disp_sel_.size());
-                json keep = json::array();
-                for (const json& mk : M) {
-                    PolyKey k;
-                    if (poly_from(mk, k) && disp_sel_.count(k)) continue;
-                    keep.push_back(mk);
-                }
-                M = keep;
-            }
-            if (ImGui::IsItemHovered()) ImGui::SetTooltip("The marks of the picked polygons go (their moves too)");
         }
         if (!M.empty()) {
             const ImVec2 l0 = ImGui::GetCursorScreenPos();   // 07.11.2026: its bottom edge - drag: taller (list_grip)
@@ -13869,7 +14041,8 @@ void App::disp_panel(Loaded& L) {
                         PolyKey k;
                         poly_from(mk, k);
                         const std::string mname = sval(mk, "mark");
-                        std::string line = poly_name(k) + "  " + (mname == "home" ? std::string("Original position") : mname);
+                        std::string line = poly_name(k) + "  " + (mname == "home" ? "Original position" : mname == "hide" ? "hidden" : mname == "keep" ? "kept"   // (S187)
+                                                                  : mname == "two_sided" ? "two-sided" : mname == "one_sided" ? "one-sided" : mname);
                         float mv[3];
                         if (mname == "home") {
                         } else if (vec3_of(mk, "move", mv)) line += strfmt("  %.4g mm (%.1f %.1f %.1f)", num_of(mk, "value"), mv[0], mv[1], mv[2]);   // (S38c: 390, not 3.9e+02)
@@ -14022,6 +14195,26 @@ void App::disp_panel(Loaded& L) {
             else if (disp_layers_on_) ImGui::TextColored(dim, "nothing under");
             else ImGui::TextColored(dim, "all on one layer");
         }
+        {   // 21.12.2026 (S180, the player: "and by default hiding such polygons is set everywhere"): the doubles - a polygon under one of
+            // its own group on the same corners, the console never shows it - hidden; off in this room - drawn, as before
+            bool dbl = !layers_off(D, "doubles_hide");
+            if (checkbox("Hide doubles###ddoubles", &dbl)) {
+                if (dbl) D.erase(std::string("doubles_hide"));
+                else D["doubles_hide"] = false;
+                E.hist_next = dbl ? "Edit Mesh: doubles hidden" : "Edit Mesh: doubles drawn";
+            }
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip("Doubles: the disc's rooms hold some polygons twice - two of one group on the same corners. The console\n"
+                                  "draws the first one over the others, so they are never seen; with depth they z-fight and show their\n"
+                                  "other texture. On: each one under the first is hidden - in the view, the other pages and the bake\n"
+                                  "(the game too). Not where the one on top is see-through or has transparent texels: what is under it\n"
+                                  "shows. At this place: draw another one of them - the one over it is hidden. Off: all drawn, as before");
+            ImGui::SameLine();
+            if (!doubles_env()) ImGui::TextColored(dim, "off (DCME_DOUBLES=0)");
+            else if (!dbl) ImGui::TextColored(dim, "off in this room");
+            else if (disp_doubles_.empty()) ImGui::TextColored(dim, "none here");
+            else ImGui::TextColored(dim, "%d hidden", (int)disp_doubles_.size());
+        }
         // (the review) Original keeps its 7 columns as the shots of Page through go by (Cut off in a shot of the script's camera)
         const bool orig = disp_mode_ == 0, cut_on = orig && rec >= 0;
         std::set<uint32_t> cut_g;   // this shot's cut of whole pieces
@@ -14154,6 +14347,28 @@ void App::disp_panel(Loaded& L) {
                         gkind = "event";
                     }
                 }
+                if (!gkind.empty() && !kind_in_play(gkind)) {   // 26.12.2026 (S200): as piece_kind has its pieces
+                    std::string sl;
+                    std::set<int> who;
+                    for (const auto& [x, gs] : SNow.dyn.moved)
+                        if (const auto m = gs.find(g.gp); m != gs.end()) {
+                            sl += strfmt("%s%d", sl.empty() ? "" : ", ", x);
+                            who.insert(m->second.begin(), m->second.end());
+                        }
+                    if (!sl.empty()) {
+                        std::string by;
+                        for (int x : who) by += strfmt("%s%d", by.empty() ? "" : ", ", x);
+                        ev_tip = strfmt("The story file calls it %s; the script moves or turns it in slot %s (routine %s)", gkind.c_str(), sl.c_str(), by.c_str());
+                        gkind = "moves";
+                    }
+                    for (const auto& [x, gs] : SNow.goes)   // (S203)
+                        if (sl.empty() && gs.count(g.gp)) {
+                            ev_tip = strfmt("The story file calls it %s; the room's start puts it in slot %d on some of its ways only, and nothing "
+                                            "takes its place on the others: its light and shadow are not baked", gkind.c_str(), x);
+                            gkind = "story";
+                            break;
+                        }
+                }
                 const bool g_dyn = gkind.empty() ? !dlab.empty() && dlab != "never" : kind_dynamic(gkind);
                 const std::string word = !gkind.empty() ? gkind : dlab;
                 if (!word.empty()) {
@@ -14244,180 +14459,6 @@ void App::disp_panel(Loaded& L) {
     }
     if (for_scene && !SP && !scene_pieces.empty())
         if (json* e = scr_scene_entry(D, true)) (*e)["pieces"] = scene_pieces;
-    // ---- R3 rules of the game for the room
-    if (!rules_probe_.empty() && rules_probe_n_ >= 0) ImGui::SetNextItemOpen(true, ImGuiCond_Always);   // checks: the lists
-    if (!scr_on_ && cat_begin(kCatRules, strfmt("Rules of the game (%d set here)###drules", (int)R.size()), 0)) {
-        if (!disp_cat_.is_array())
-            ImGui::TextColored(warn, "No rules catalog: %s", dir.empty() ? "choose the RoomBake folder" : path_u8(dir / "rules_catalog.json").c_str());
-        else {
-            ImGui::SetNextItemWidth(170);
-            ImGui::InputTextWithHint("###drfind", "Find a rule", disp_rfind_, sizeof disp_rfind_);
-            // 06.11.2026 (player: "filters are needed"): only what the sweep found acting here
-            auto acts = [&](const json& e) {
-                const auto a = calc_act_.find(sval(e, "env"));
-                return a != calc_act_.end() && a->second.done && !a->second.failed && (!a->second.hid.empty() || !a->second.shown.empty());
-            };
-            int acting_n = 0;
-            for (const json& e : disp_cat_) acting_n += acts(e) ? 1 : 0;
-            const bool only_act = disp_acts_only_ && acting_n > 0;
-            ImGui::SameLine();
-            ImGui::BeginDisabled(acting_n == 0);
-            bool oa = only_act;
-            if (checkbox("Acts here", &oa)) disp_acts_only_ = oa;
-            ImGui::EndDisabled();
-            if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
-                if (acting_n) ImGui::SetTooltip("Only the %d rules that change what the game draws here", acting_n);
-                else ImGui::SetTooltip("What the game does: What each rule does here first");
-            }
-            ImGui::SameLine();
-            checkbox("All", &disp_all_rules_);
-            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Also the rules not about the level's geometry and the ones not needed (debug, unused)");
-            std::string rf = disp_rfind_;
-            for (char& ch : rf) ch = (char)tolower((unsigned char)ch);
-            auto found = [&](const json& e) {
-                if (only_act && !acts(e)) return false;
-                if (rf.empty()) return true;
-                std::string hay = sval(e, "env") + " " + sval(e, "plain_name");
-                for (char& ch : hay) ch = (char)tolower((unsigned char)ch);
-                return hay.find(rf) != std::string::npos;
-            };
-            // a rule's settings (the catalog's `of`) under it: all of them when the rule is found, else the ones found; its
-            // arrow opens them, by itself while a filter finds one of them
-            const bool filtering = only_act || !rf.empty();
-            const bool probe = !rules_probe_.empty() && rules_probe_n_ >= 0;
-            if (probe) rules_log_.clear();
-            auto kids_found = [&](const json& e) {
-                std::vector<const json*> v;
-                const auto kd = kids.find(sval(e, "env"));
-                if (kd == kids.end()) return v;
-                const bool all = !only_act && found(e);
-                for (const json* k : kd->second)
-                    if (all || found(*k)) v.push_back(k);
-                return v;
-            };
-            auto row_found = [&](const json& e) { return found(e) || !kids_found(e).empty(); };
-            auto rule_tree = [&](const json& e) {
-                const std::string env = sval(e, "env");
-                const auto kd = kids.find(env);
-                tree_row = kd != kids.end();
-                rule_row(e);
-                tree_row = false;
-                if (kd == kids.end()) return;
-                const std::vector<const json*> v = kids_found(e);
-                bool hit = false, set = false;
-                for (const json* k : kd->second) {
-                    hit = hit || (filtering && found(*k));
-                    set = set || R.contains(sval(*k, "env"));
-                }
-                const bool open = hit || disp_rule_open_.count(env) > 0;
-                ImGui::SameLine();
-                ImGui::PushID(env.c_str());
-                // a plain arrow, as the groups' (not a button of the theme: it reads as "run")
-                ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0, 0, 0, 0));
-                ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImGui::GetStyleColorVec4(ImGuiCol_HeaderHovered));
-                ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImGui::GetStyleColorVec4(ImGuiCol_HeaderActive));
-                const bool click = ImGui::ArrowButton("kids", open ? ImGuiDir_Down : ImGuiDir_Right);
-                ImGui::PopStyleColor(3);
-                if (click && !hit) {
-                    if (open) disp_rule_open_.erase(env);
-                    else disp_rule_open_.insert(env);
-                }
-                if (ImGui::IsItemHovered()) {
-                    std::string t = strfmt("%d settings of this rule (numbers and switches)", (int)kd->second.size());
-                    if (hit) t += "\nOpen while the filter finds some of them";
-                    for (const json* k : kd->second)
-                        if (R.contains(sval(*k, "env")))
-                            t += "\nSet here: " + (sval(*k, "plain_name").empty() ? sval(*k, "env") : sval(*k, "plain_name"));
-                    ImGui::SetTooltip("%s", t.c_str());
-                }
-                ImGui::PopID();
-                ImGui::SameLine();
-                ImGui::TextColored(set ? gold : dim, "%d%s", (int)kd->second.size(), set ? " *" : "");
-                if (probe) rules_log_ += strfmt("    %s: %d settings, %s\n", env.c_str(), (int)kd->second.size(), open ? (hit ? "open (found)" : "open") : "closed");
-                if (!open || v.empty()) return;
-                ImGui::Indent();
-                for (const json* k : v) {
-                    rule_row(*k);
-                    if (probe) rules_log_ += "      " + sval(*k, "env") + "\n";
-                }
-                ImGui::Unindent();
-            };
-            // the fixes made for this room and its own lists first
-            std::vector<const json*> here;
-            for (const json* l : {&made_here, &room_own})
-                for (const json& x : *l) {
-                    if (!x.is_string()) continue;
-                    auto it = cat.find(x.get<std::string>());
-                    if (it != cat.end() && row_found(*it->second) && std::find(here.begin(), here.end(), it->second) == here.end()) here.push_back(it->second);
-                }
-            if (probe) {
-                rules_log_ += strfmt("  Made for this room (%d):", (int)here.size());
-                for (const json* e : here) rules_log_ += " " + sval(*e, "env");
-                rules_log_ += "\n";
-            }
-            if (!here.empty() &&
-                ImGui::TreeNodeEx(strfmt("Made for this room (%d)###drhere", (int)here.size()).c_str(), ImGuiTreeNodeFlags_DefaultOpen | ImGuiTreeNodeFlags_SpanAvailWidth)) {
-                ImGui::PushID("here");
-                for (const json* e : here) rule_tree(*e);
-                ImGui::PopID();
-                ImGui::TreePop();
-            }
-            auto cat_shown = [&](int ci) { return !kRuleCats[ci].extra || disp_all_rules_ || only_act; };   // a rule that acts here shows whatever its group
-            for (int ci = 0; ci < kRuleCatN; ci++) {
-                const RuleCat& c = kRuleCats[ci];
-                if (!cat_shown(ci)) continue;
-                std::vector<const json*> rows;
-                for (const json& e : disp_cat_) {
-                    const json* o = owner_of(e);
-                    if (o && cat_shown(rule_cat_ix(*o))) continue;   // under its rule (alone only while its rule's group is not shown)
-                    if (rule_cat_ix(e) == ci && row_found(e)) rows.push_back(&e);
-                }
-                if (probe) {
-                    rules_log_ += strfmt("  %s (%d):", c.title, (int)rows.size());
-                    for (const json* e : rows) rules_log_ += " " + sval(*e, "env");
-                    rules_log_ += "\n";
-                }
-                if (rows.empty()) continue;
-                if (ci == 0 && !rules_probe_.empty() && rules_probe_n_ < 0) ImGui::SetScrollHereY(0.05f);   // checks: Main on the shot
-                // while a filter is on the groups have their own open state, open at first
-                if (!ImGui::TreeNodeEx(strfmt("%s (%d)###drc%s%s", c.title, (int)rows.size(), c.key, filtering ? "f" : "").c_str(),
-                                       (c.open || filtering ? ImGuiTreeNodeFlags_DefaultOpen : 0) | ImGuiTreeNodeFlags_SpanAvailWidth))
-                    continue;
-                for (const json* e : rows) rule_tree(*e);
-                ImGui::TreePop();
-            }
-            // --rules-probe <txt> (checks): the lists as they open, a rule's settings opened, a setting found, All
-            if (probe) {
-                rules_probe_n_++;
-                const char* stage = rules_probe_n_ == 3 ? "as it opens" : rules_probe_n_ == 5 ? "DC_VARIANT_ZONE opened"
-                                  : rules_probe_n_ == 7 ? "found zone_tol" : rules_probe_n_ == 9 ? "All" : nullptr;
-                if (stage) {
-                    if (FILE* f = fopen(rules_probe_.c_str(), rules_probe_n_ == 3 ? "w" : "a")) {
-                        int nk = 0;
-                        for (const auto& kv : kids) nk += (int)kv.second.size();
-                        fprintf(f, "stage %s (ST%s): the catalog %d, settings under rules %d (%d rules)\n%s", stage, disp_.st.c_str(),
-                                (int)disp_cat_.size(), nk, (int)kids.size(), rules_log_.c_str());
-                        fclose(f);
-                    }
-                }
-                if (rules_probe_n_ == 3) disp_rule_open_.insert("DC_VARIANT_ZONE");
-                if (rules_probe_n_ == 5) {
-                    disp_rule_open_.clear();
-                    snprintf(disp_rfind_, sizeof disp_rfind_, "%s", "zone_tol");
-                }
-                if (rules_probe_n_ == 7) {
-                    disp_rfind_[0] = 0;
-                    disp_all_rules_ = true;
-                }
-                if (rules_probe_n_ == 9) {   // the shot: Main with DC_VARIANT_ZONE's settings open
-                    disp_all_rules_ = false;
-                    disp_rule_open_.insert("DC_VARIANT_ZONE");
-                    rules_probe_n_ = -1;
-                }
-            }
-        }
-        cat_end(kCatRules);
-    }
     if (!disp_msg_.empty()) ImGui::TextColored(disp_msg_.rfind("Saved", 0) == 0 ? good : warn, "%s", disp_msg_.c_str());
     if (const auto hn = disp_held_.find(disp_.st); hn != disp_held_.end()) {   // 05.12.2026 (S104): Save held some of them
         ImGui::TextColored(warn, "%s", hn->second.c_str());

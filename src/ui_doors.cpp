@@ -755,6 +755,14 @@ json dz_zone(const ScriptAtom& a) {   // the line's zone as placement_overlay dr
 }
 }  // namespace
 
+// 22.12.2026 (S187): the event of a line - its own, else the one it stands in (a line just added has none until the script is saved)
+static int line_event(const RoomEdit& E, int i) {
+    if (E.scn_atoms[(size_t)i].sub >= 0) return E.scn_atoms[(size_t)i].sub;
+    for (const ScnRegion& r : E.scn.regions)
+        if (i >= r.first && i < r.end && !r.subs.empty()) return r.subs[0];
+    return -1;
+}
+
 bool App::dz_rows(Loaded& L, bool doors, std::vector<int>& out) {
     out.clear();
     if (!L.c.is_room) return false;
@@ -1198,6 +1206,7 @@ void App::dz_panel(Loaded& L) {
                       "A side goes straight out or in, the zone's other sides keep their lines.\n"
                       "F or Look at it: the view onto the picked one.\n"
                       "The items' zones are in Items. Show in Script: the line among the others of its event.");
+    room_add_row(L, doors ? 3 : 4);   // (S187)
     script_newer_line(E);
     std::vector<int> rows;
     if (!dz_rows(L, doors, rows)) {
@@ -1235,9 +1244,10 @@ void App::dz_panel(Loaded& L) {
         ScriptAtom& a = E.scn_atoms[pick];
         const ScnOp* o = scn_op(a);
         std::set<int> subs;   // the events of the lines: named after the line when there are more than one
-        for (int i : rows) subs.insert(E.scn_atoms[i].sub);
-        auto su = sub_ui.find(a.sub);
-        const std::string ev = su != sub_ui.end() ? su->second : nm.sub(a.sub);
+        for (int i : rows) subs.insert(line_event(E, i));
+        const int own = line_event(E, pick);
+        auto su = sub_ui.find(own);
+        const std::string ev = su != sub_ui.end() ? su->second : nm.sub(own);
         std::string t = scn_line_phrase(a, nm);
         if (subs.size() > 1) t += "  (" + ev + ")";
         ImGui::PushStyleColor(ImGuiCol_Header, ImVec4(0.56f, 0.32f, 0.14f, 1));
@@ -1390,7 +1400,7 @@ bool App::line_titles(Loaded& L, const std::vector<int>& rows, DzTitleCache& C, 
         ScnCtx nm;
         scn_ctx_room(L, nm, rn, sub_title);
         std::set<int> subs;
-        for (int i : rows) subs.insert(L.ed.scn_atoms[i].sub);
+        for (int i : rows) subs.insert(line_event(L.ed, i));
         for (int i : rows) {
             const ScriptAtom& a = L.ed.scn_atoms[i];
             DzRow r;
@@ -1398,8 +1408,9 @@ bool App::line_titles(Loaded& L, const std::vector<int>& rows, DzTitleCache& C, 
             r.key = scn_key(a);
             r.title = scn_line_phrase(a, nm);
             if (subs.size() > 1) {
-                auto su = sub_ui.find(a.sub);
-                r.title += "  (" + (su != sub_ui.end() ? su->second : nm.sub(a.sub)) + ")";
+                const int own = line_event(L.ed, i);
+                auto su = sub_ui.find(own);
+                r.title += "  (" + (su != sub_ui.end() ? su->second : nm.sub(own)) + ")";
             }
             C.rows.push_back(r);
         }
@@ -3097,10 +3108,14 @@ void App::ra_probe() {
     }
     if (n == lim + 6) {
         const std::vector<EnemyLook> looks = enemy_looks();
+        // 14.12.2026 (S133): added dinosaurs over the 10 slots wait in the creature queue - the slots' limit is a person's
+        size_t lk = 0;
+        for (size_t q = 0; q < looks.size(); q++)
+            if (looks[q].kind == 1) { lk = q; break; }
         int added = 0;
         std::string why = add_why(*L, 0);
         while (why.empty() && added < 16 && !looks.empty()) {
-            if (add_any_enemy(*L, looks[0], 0, 0, 0) < 0) break;
+            if (add_any_enemy(*L, looks[lk], 0, 0, 0) < 0) break;
             added++;
             why = add_why(*L, 0);
         }

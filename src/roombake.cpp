@@ -1,7 +1,9 @@
 // Room display bake: the shared keys, the game's export read, the bake written (roombake.h; ROOM_DISPLAY_PLAN.md section 4)
 #include "roombake.h"
+#include "pieces.h"   // (S203) piece_rot
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <climits>
 #include <cstdio>
@@ -31,6 +33,35 @@ std::vector<BakeGroup> bake_groups(const FileContent& c) {
         out.push_back(g);
     }
     return out;
+}
+
+std::vector<BakeGroup> sky_groups(const FileContent& c) {   // (S190) roombake.h
+    static const bool off = [] {
+        const char* e = std::getenv("DCME_BAKE_SKY");
+        return e && *e == '1';
+    }();
+    if (off) return {};
+    std::vector<BakeGroup> g = bake_groups(c);
+    if (g.empty()) return g;
+    const Bytes& d = c.blocks[(size_t)c.room_block].data;
+    bool any = false;
+    for (BakeGroup& m : g) {
+        int lo = 0, hi = 0;
+        auto corners = [&](size_t o, uint32_t n) {
+            for (uint32_t k = 0; k < n; k++, o += 8) {
+                if (o + 2 > d.size()) return;
+                const int x = (int16_t)(d[o] | (d[o + 1] << 8));
+                lo = std::min(lo, x);
+                hi = std::max(hi, x);
+            }
+        };
+        for (uint32_t i = 0; i < m.nt; i++) corners(m.tri_off + (size_t)i * 40u, 3);
+        for (uint32_t i = 0; i < m.nq; i++) corners(m.quad_off + (size_t)i * 52u, 4);
+        if (lo < -30000 && hi > 30000) any = true;
+        else m = BakeGroup();
+    }
+    if (!any) g.clear();
+    return g;
 }
 
 // the contract: x, y, z (s16, low byte first) of vertex n of a record at +8n; all triangles in order, then all quads
@@ -312,6 +343,58 @@ json bake_doc_new() {
             {"shot_cut", json::object()}, {"scenes", json::array()}};
 }
 
+// 22.12.2026 (S183, the player: "what to remove? Twin winner ... yes"; before, 09.12: "I do not like the rules of twins at all"): no
+// Twin winner any more. A bake made with it reads as his own marks: the winner's mark goes; a polygon the bake put behind it
+// ("from": "twin_win", with its "move") - his Push by that very move, so the game has it where it was. None for a double Hide doubles
+// takes out (a hide "from" double) and for one with an Original position of his own; his own Pull or Push of it - the two together, as
+// the game added them (S187, the review)
+static std::string word_of(const json& o, const char* k) {   // a text field of a mark, none - empty
+    const auto it = o.find(k);
+    return it != o.end() && it->is_string() ? it->get<std::string>() : std::string();
+}
+static json own_marks(const json& marks) {
+    json out = json::array();
+    std::set<PolyKey> home, dbl;
+    std::map<PolyKey, size_t> own;   // his Pull or Push of a polygon: its place in out
+    bool win = false;
+    for (const json& k : marks) {
+        const std::string m = word_of(k, "mark");
+        if (k.contains("from")) {
+            PolyKey p;
+            if (word_of(k, "from") == "double" && poly_from(k, p)) dbl.insert(p);
+            continue;
+        }
+        if (m == "twin_win") {
+            win = true;
+            continue;
+        }
+        PolyKey p;
+        if ((m == "pull" || m == "push") && poly_from(k, p)) own[p] = out.size();
+        if (m == "home" && poly_from(k, p)) home.insert(p);
+        out.push_back(k);
+    }
+    if (win)
+        for (const json& k : marks) {
+            PolyKey p;
+            if (word_of(k, "from") != "twin_win" || !k.contains("move") || !poly_from(k, p) || home.count(p) || dbl.count(p)) continue;
+            if (const auto at = own.find(p); at != own.end()) {
+                json& o = out[at->second];
+                const json& b = k["move"];
+                if (o.contains("move") && o["move"].is_array() && o["move"].size() == 3 && b.is_array() && b.size() == 3)
+                    for (size_t i = 0; i < 3; i++)
+                        if (o["move"][i].is_number() && b[i].is_number())
+                            o["move"][i] = std::round((o["move"][i].get<double>() + b[i].get<double>()) * 1000.0) / 1000.0;
+                continue;
+            }
+            json mk = poly_json(p);
+            mk["mark"] = "push";
+            mk["value"] = 2.0;
+            mk["move"] = k["move"];
+            out.push_back(mk);
+        }
+    return out;
+}
+
 json bake_doc_of_file(const json& file) {
     // 21.11.2026 (S81): the file's names of its cutscenes back to the studio's (bake_places_in)
     json named;
@@ -328,21 +411,14 @@ json bake_doc_of_file(const json& file) {
     json d = bake_doc_new();
     if (!f.is_object()) return d;
     if (f.contains("pieces") && f["pieces"].is_array()) d["pieces"] = f["pieces"];
-    if (f.contains("marks") && f["marks"].is_array())
-        for (const json& k : f["marks"])
-            if (!k.contains("from")) d["marks"].push_back(k);
+    if (f.contains("marks") && f["marks"].is_array()) d["marks"] = own_marks(f["marks"]);
     if (f.contains("rules_set") && f["rules_set"].is_array() && f.contains("rules") && f["rules"].is_object())
         for (const json& k : f["rules_set"])
             if (k.is_string() && f["rules"].contains(k.get<std::string>())) d["rules"][k.get<std::string>()] = str_of(f["rules"][k.get<std::string>()]);
     if (f.contains("scenes") && f["scenes"].is_array()) {   // (06.11.2026: a scene's marks "from" - the bake's own, as the room's)
         d["scenes"] = f["scenes"];
         for (json& e : d["scenes"])
-            if (e.is_object() && e.contains("marks") && e["marks"].is_array()) {
-                json keep = json::array();
-                for (const json& k : e["marks"])
-                    if (!k.contains("from")) keep.push_back(k);
-                e["marks"] = keep;
-            }
+            if (e.is_object() && e.contains("marks") && e["marks"].is_array()) e["marks"] = own_marks(e["marks"]);
     }
     // Original's cut of the shots back into the player's settings
     if (f.contains("orig_cut") && f["orig_cut"].is_array())
@@ -380,7 +456,7 @@ json bake_doc_of_file(const json& file) {
                 }
             }
         }
-    for (const char* k : {"layers", "poly_layers", "layers_on", "layers_hide"})   // 12.11.2026 (S39): the pieces' layers
+    for (const char* k : {"layers", "poly_layers", "layers_on", "layers_hide", "doubles_hide"})   // 12.11.2026 (S39): the pieces' layers
         if (f.contains(k)) d[k] = f.at(std::string(k));
     if (f.contains("two_sided_tex") && f["two_sided_tex"].is_array()) d["two_sided_tex"] = f["two_sided_tex"];   // (S58)
     if (f.contains("one_sided_tex") && f["one_sided_tex"].is_array()) d["one_sided_tex"] = f["one_sided_tex"];   // (S78)
@@ -688,7 +764,7 @@ json bake_file(const json& doc, const std::string& st, const std::vector<BakeGro
     f["scenes"] = doc.value("scenes", json::array());
     // 12.11.2026 (S39): the pieces' layers as the player set them (the game reads past them: their marks "from" layer are
     // ui_rooms.cpp bake_layers')
-    for (const char* k : {"layers", "poly_layers", "layers_on", "layers_hide"})
+    for (const char* k : {"layers", "poly_layers", "layers_on", "layers_hide", "doubles_hide"})
         if (doc.is_object() && doc.contains(k)) f[k] = doc.at(std::string(k));
     // 13.11.2026 (S58): the room's two-sided textures (the game: pt_renderer.c bk_tex_two)
     if (doc.is_object() && doc.contains("two_sided_tex") && doc["two_sided_tex"].is_array() && !doc["two_sided_tex"].empty())
@@ -715,13 +791,23 @@ bool bake_read(const fs::path& f, json& file, std::string& err) {
     return true;
 }
 
-bool bake_write(const fs::path& f, const json& file, std::string& err) {
+bool bake_write(const fs::path& f, const json& file, std::string& err, std::string* kept) {
+    std::string bak;
+    Bytes b;
     std::error_code ec;
-    fs::create_directories(f.parent_path(), ec);
-    const fs::path tmp = fs::path(f).concat(".tmp");
-    if (!write_text(tmp, file.dump(1) + "\n")) { err = "cannot write " + path_u8(tmp); return false; }
-    fs::rename(tmp, f, ec);   // MSVC: MoveFileEx with MOVEFILE_REPLACE_EXISTING
-    if (ec) { err = "cannot rename " + path_u8(tmp) + ": " + ec.message(); fs::remove(tmp, ec); return false; }
+    if (fs::is_regular_file(f, ec) && read_file(f, b) && !b.empty()) {   // (S182, the review) one that does not read: aside, nothing of it lost
+        const json old = json::parse(b.begin(), b.end(), nullptr, false);
+        if (!old.is_object()) {
+            bak = put_aside(f);
+            if (bak.empty()) { err = path_u8(f) + " does not read and cannot be put aside"; return false; }
+        }
+    }
+    if (!write_text(f, file.dump(1) + "\n", WF_DISK | WF_WHOLE)) {   // (S182) the game reads it: whole or none
+        put_back(f, bak);
+        err = "cannot write " + path_u8(f);
+        return false;
+    }
+    if (kept) *kept = bak;
     return true;
 }
 
@@ -781,7 +867,7 @@ std::string bake_state(const json* f, const RoomExport* e, const std::vector<Bak
         why = strfmt("The calculation on the room's saves decides otherwise now (%d decisions;\na new save or a rule set here): Save again", calc_n);
         return "Out of date";
     }
-    why = "The dev game takes it when it enters the room";
+    why = "The game takes it when it enters the room";
     if (!f->contains("from_export")) why += ".\nMade with no export of the game: the room's pieces and your marks";
     else if (f->value("from_data", std::string()) == "settings")
         why += ".\nMade from the rules of the room only: the game's shots, sets and the rules' decisions\nby polygon come with its calculation (4.6)";
@@ -1061,7 +1147,415 @@ struct DynSec {
 };
 struct DynOp { int64_t pc; char k; int slot; uint32_t v; };
 struct DynSt { uint32_t g[64]; uint8_t v[64]; int nf, steps; };
+
+// 26.12.2026 (S200): where a jump goes: FOR 09 / 17 (its end), JUMP 0C, BRANCH 0E - so far on; NEXT 0A - so far back
+int64_t dyn_jump(const DynSec& S, int64_t pc) { return S.b8(pc) == 0x0A ? pc - S.s16(pc + 2) : pc + S.s16(pc + 2); }
+
+// the commands of a routine the game can come to, by their place (its jumps followed: no text or data behind it)
+std::vector<int64_t> dyn_flow(const DynSec& S, int64_t from, int64_t end) {
+    std::set<int64_t> met;
+    std::vector<int64_t> todo{from};
+    while (!todo.empty() && met.size() < 8000) {
+        int64_t pc = todo.back();
+        todo.pop_back();
+        while (pc >= from && pc + 4 <= end && met.insert(pc).second) {
+            const int op = S.b8(pc), sz = S.size(pc);
+            if (op == 0x04 || op == 0x05 || op == 0x10 || op == 0x11 || (op == 0x28 && S.b8(pc + 2) >= 12)) break;
+            if (op == 0x09 || op == 0x0A || op == 0x0C || op == 0x0E || op == 0x17) {
+                todo.push_back(dyn_jump(S, pc));
+                if (op == 0x0C || (op == 0x0E && S.b8(pc + 1) == 0)) break;
+            }
+            if (!sz) break;
+            pc += sz;
+        }
+    }
+    return std::vector<int64_t>(met.begin(), met.end());
+}
+
+// 26.12.2026 (S200): roombake.h RoomDyn::moved
+void dyn_moved(const DynSec& S, const std::vector<int64_t>& subpc, const std::vector<int64_t>& subend, const std::vector<char>& init,
+               const std::vector<char>& camsub, const std::vector<int>& cam_roots, int stage,
+               std::map<int, std::map<uint32_t, std::set<int>>>& out) {
+    constexpr int kStill = 12;   // mm: a patch of the light map; what goes no farther and back stands
+    const int n = (int)subpc.size();
+    std::vector<std::vector<int64_t>> L((size_t)n);
+    for (int i = 0; i < n; i++) L[(size_t)i] = dyn_flow(S, subpc[(size_t)i], subend[(size_t)i]);
+    auto cls = [&](int i) { return i == 0 || init[(size_t)i] ? 'i' : camsub[(size_t)i] ? 's' : 'e'; };
+    // the routines the game comes to
+    std::vector<char> on((size_t)n, 0);
+    std::vector<int> todo;
+    auto go = [&](int i) {
+        if (i < 0 || i >= n || on[(size_t)i]) return;
+        on[(size_t)i] = 1;
+        todo.push_back(i);
+    };
+    go(0);
+    for (int c : cam_roots) go(c);
+    while (!todo.empty()) {
+        const int i = todo.back();
+        todo.pop_back();
+        for (int64_t pc : L[(size_t)i]) {
+            const int op = S.b8(pc);
+            if (op == 0x01 || op == 0x05 || op == 0x0F) go(S.s16(pc + 2));   // FORK, RESTART, CALL
+            else if (op == 0x28 && S.b8(pc + 2) == 3) go(S.s16(pc + 30));    // a run zone: Regina walks in
+            else if (op == 0x5B) go(S.b8(pc + 27));                          // a follower's
+        }
+    }
+    struct Start { int sub; size_t at; int op; };
+    std::vector<std::vector<Start>> by((size_t)n);              // a routine -> the commands that start it
+    std::map<int, std::map<uint32_t, bool>> made;               // slot -> its groups; true - only cameras' routines put it, at the room's zero
+    for (int i = 0; i < n; i++) {
+        if (!on[(size_t)i]) continue;
+        for (size_t k = 0; k < L[(size_t)i].size(); k++) {
+            const int64_t pc = L[(size_t)i][k];
+            const int op = S.b8(pc);
+            if (op == 0x01 || op == 0x05 || op == 0x0F) {
+                const int to = S.s16(pc + 2);
+                if (to >= 0 && to < n) by[(size_t)to].push_back({i, k, op});
+            } else if (op == 0x23) {
+                const uint32_t g = S.u32(pc + 8) & 0x1FFFFFu;
+                const bool body = cls(i) == 's' && !S.u32(pc + 12) && !S.u32(pc + 16) && !S.u32(pc + 20);
+                const auto it = made[S.b8(pc + 1)].emplace(g, body).first;
+                it->second = it->second && body;
+                if (S.b8(pc + 2)) out[S.b8(pc + 1)][g].insert(i);   // made with an animation or a routine of the stage that moves it
+            }
+        }
+    }
+    // the group in the slot when command `at` of routine s runs: made there before it by s or by what starts s; else each put there
+    std::function<void(int, size_t, int, std::set<int>&, std::set<uint32_t>&)> own = [&](int s, size_t at, int sl, std::set<int>& met, std::set<uint32_t>& g) {
+        for (size_t m = at; m-- > 0;) {
+            const int64_t pc = L[(size_t)s][m];
+            if (S.b8(pc) != 0x23 || S.b8(pc + 1) != sl) continue;
+            g.insert(S.u32(pc + 8) & 0x1FFFFFu);
+            return;
+        }
+        if (!met.insert(s).second) return;
+        for (const Start& q : by[(size_t)s])
+            if (cls(q.sub) != 'i') own(q.sub, q.at, sl, met, g);
+    };
+    auto there = [&](int s, size_t at, int sl) {
+        std::set<int> met;
+        std::set<uint32_t> g;
+        own(s, at, sl, met, g);
+        const auto it = made.find(sl);
+        if (!g.empty() || it == made.end()) return g;
+        for (const auto& [x, body] : it->second)
+            if (!body) g.insert(x);
+        if (g.empty())
+            for (const auto& [x, body] : it->second) g.insert(x);
+        return g;
+    };
+    struct Go { int sub, field, v; int64_t loop; };                        // v - what a CALC adds, mm; 0 - not known
+    std::map<std::pair<int, uint32_t>, std::vector<Go>> gos;
+    struct Hang { int slot; uint32_t g; int cat, num; };
+    std::vector<Hang> hangs;
+    int shaft = 0;                                                         // slots 0.. of the walls the lift of the stage runs round
+    for (int i = 0; i < n; i++) {
+        if (!on[(size_t)i]) continue;
+        const std::vector<int64_t>& C = L[(size_t)i];
+        std::vector<std::pair<int64_t, int64_t>> loops;                    // a jump back: from where it goes to, to itself
+        for (int64_t pc : C) {
+            const int op = S.b8(pc);
+            if ((op == 0x0A || op == 0x0C || op == 0x0E) && dyn_jump(S, pc) <= pc) loops.push_back({dyn_jump(S, pc), pc});
+        }
+        auto loop_of = [&](int64_t pc) {                                   // the innermost loop it is in, -1 - run once
+            int64_t at = -1, len = 0;
+            for (const auto& [a, b] : loops)
+                if (a <= pc && pc <= b && (at < 0 || b - a < len)) { at = a; len = b - a; }
+            return at;
+        };
+        auto place_op = [&](int64_t pc) {                                  // the property it writes (3..8), 1 - by its own (31, 33, 36, 37), 0 - none
+            const int op = S.b8(pc), f = op == 0x39 ? S.b8(pc + 1) : S.b8(pc + 2);
+            if (op == 0x31 || op == 0x33 || op == 0x36 || op == 0x37) return 1;
+            return (op == 0x2A || op == 0x2B || op == 0x39 || op == 0x51) && f >= 3 && f <= 8 ? f : 0;
+        };
+        auto calc_v = [&](int64_t pc) { return S.b8(pc) == 0x2B && S.b8(pc + 1) <= 1 ? (S.b8(pc + 1) ? -1 : 1) * (int)S.u32(pc + 4) : 0; };
+        std::set<std::pair<int, int>> her;                                 // what she is put elsewhere by at once (property, how much)
+        int cat = -1, num = -1;
+        for (int64_t pc : C) {
+            if (S.b8(pc) == 0x22) { cat = S.b8(pc + 1); num = S.b8(pc + 2); }
+            else if (cat == 2 && num == 10 && place_op(pc) >= 3 && calc_v(pc) && loop_of(pc) < 0) her.insert({place_op(pc), std::abs(calc_v(pc))});
+        }
+        auto note = [&](int s, size_t at, int sl, int64_t pc) {            // the piece in slot sl at command `at` of routine s
+            const int op = S.b8(pc), f = place_op(pc), v = calc_v(pc);
+            const bool adds = op == 0x31 || op == 0x33 || op == 0x2B || op == 0x51;
+            const int64_t lp = loop_of(pc);
+            if (cls(i) != 'e' && !adds) return;                            // put in its place by the start, or for a camera's own view
+            if (cls(i) == 'i' && lp < 0) return;
+            if (v && lp < 0 && her.count({f, std::abs(v)})) return;        // the whole scene, she too
+            for (uint32_t g : there(s, at, sl)) gos[{sl, g}].push_back({i, f, v, lp});
+        };
+        cat = num = -1;
+        for (size_t k = 0; k < C.size(); k++) {
+            const int64_t pc = C[k];
+            const int op = S.b8(pc);
+            if (op == 0x22) { cat = S.b8(pc + 1); num = S.b8(pc + 2); }
+            else if (op == 0x54 && cat == 3) {
+                for (uint32_t g : there(i, k, num)) hangs.push_back({num, g, S.b8(pc + 1), S.b8(pc + 2)});
+            } else if (place_op(pc) && cat == 3) note(i, k, num, pc);
+            else if (place_op(pc) && cat < 0)                              // called with a piece picked (ST100's 11, ST401's 22)
+                for (const Start& q : by[(size_t)i]) {
+                    if (q.op != 0x0F) continue;
+                    int c = -1, m = -1;
+                    for (size_t x = 0; x < q.at; x++)
+                        if (S.b8(L[(size_t)q.sub][x]) == 0x22) { c = S.b8(L[(size_t)q.sub][x] + 1); m = S.b8(L[(size_t)q.sub][x] + 2); }
+                    if (c == 3) note(q.sub, q.at, m, pc);
+                }
+            else if (op == 0x58 && S.b8(pc + 2) == 0x16 && (stage == 4 || stage == 6 || stage == 9)) shaft = stage == 4 ? 3 : 5;
+        }
+    }
+    for (const auto& [key, G] : gos) {
+        std::map<std::array<int64_t, 3>, std::pair<int, int>> t;           // a round of a loop: what it adds up to, how far it goes
+        bool still = true;
+        for (const Go& g : G) {
+            still = still && g.v && g.field >= 3 && g.field <= 5;
+            auto& q = t[{(int64_t)g.sub, g.loop, (int64_t)g.field}];
+            q.first += g.v;
+            q.second += std::abs(g.v);
+        }
+        for (const auto& kv : t) still = still && kv.second.first == 0 && kv.second.second <= 2 * kStill;
+        if (still) continue;
+        for (const Go& g : G) out[key.first][key.second].insert(g.sub);
+    }
+    for (int round = 0; round < 8; round++) {                              // what hangs on a piece that moves, on an actor
+        bool more = false;
+        for (const Hang& h : hangs) {
+            const auto p = out.find(h.num);
+            if (!(h.cat == 2 || (h.cat == 3 && p != out.end() && !p->second.empty()))) continue;
+            std::set<int> who;
+            if (h.cat == 3)
+                for (const auto& kv : p->second) who.insert(kv.second.begin(), kv.second.end());
+            more = out[h.slot].emplace(h.g, who).second || more;
+        }
+        if (!more) break;
+    }
+    for (int sl = 0; sl < shaft; sl++) out.erase(sl);
+}
+
+// 26.12.2026 (S203): roombake.h RoomDyn::start. The start: routine 0, what it calls (0F) and goes on as (05). A flag it tests (14, 26, 52) and a
+// value it compares (15, 29: the room she comes in from) are answered both ways, the same each time along a way; a flag of category 3 is a
+// signal of the room, clear as she comes in. A way that never ends (a loop on a flag) is none
+void dyn_start(const DynSec& S, const std::vector<int64_t>& subpc, RoomDyn& d) {
+    constexpr size_t kStates = 60000;
+    struct At {
+        int64_t pc = 0;
+        std::vector<int64_t> ret;                                 // where its calls go back to
+        std::map<int, int> slot;                                  // slot -> its piece (d.start)
+        std::map<int, bool> flag;                                 // category * 1000 + number: the answer, or what the way set
+        std::map<std::pair<int, int>, bool> cmp;                  // a value (what is selected, its property) with a number: equal or not
+        std::set<int> forks;                                      // the routines it set off
+        int yes = 0, no = 0, var = -1, val = 0, cat = 0, num = 0; // the last answer (the bits a BRANCH asks, known set and known clear), what it compared; SELECT
+    };
+    const int n = (int)subpc.size();
+    std::map<RoomDyn::StartPiece, int> id;
+    auto piece = [&](int64_t pc) {
+        RoomDyn::StartPiece p;
+        p.slot = S.b8(pc + 1);
+        p.gp = S.u32(pc + 8) & 0x1FFFFFu;
+        for (int k = 0; k < 6; k++) p.at[(size_t)k] = (int16_t)S.s16(pc + 12 + 2 * k);
+        const auto it = id.emplace(p, (int)d.start.size());
+        if (it.second) d.start.push_back(p);
+        return it.first->second;
+    };
+    auto answer = [](At& a, int bits) { a.yes = bits; a.no = ~bits; a.var = -1; };
+    std::set<std::vector<int64_t>> seen;
+    std::map<std::set<int>, std::set<std::set<int>>> ends;        // the routines set off -> the pieces in the slots
+    std::vector<At> todo(1);
+    todo[0].pc = n ? subpc[0] : -1;
+    while (!todo.empty()) {
+        At a = std::move(todo.back());
+        todo.pop_back();
+        for (int steps = 0; a.pc >= 0 && a.pc + 4 <= (int64_t)S.s.size() && steps < 8000; steps++) {
+            const int op = S.b8(a.pc), arg = S.s16(a.pc + 2);
+            if (op == 0x01 || op == 0x05 || op == 0x0C || op == 0x0E || op == 0x0F) {
+                std::vector<int64_t> k{a.pc, a.yes, a.no, a.var, a.val, a.cat, a.num, (int64_t)a.ret.size()};
+                k.insert(k.end(), a.ret.begin(), a.ret.end());
+                for (const auto& [s, p] : a.slot) k.push_back(p);
+                k.push_back(-1);
+                for (const auto& [f, v] : a.flag) k.push_back(f * 2 + v);
+                k.push_back(-1);
+                for (const auto& [c, v] : a.cmp) k.insert(k.end(), {c.first, c.second, v});
+                k.push_back(-1);
+                k.insert(k.end(), a.forks.begin(), a.forks.end());
+                if (!seen.insert(std::move(k)).second) break;
+                if (seen.size() > kStates) {                      // no word on this room
+                    d.start.clear();
+                    return;
+                }
+            }
+            if (op == 0x11 || (op == 0x28 && S.b8(a.pc + 2) >= 12) || ((op == 0x04 || op == 0x10) && a.ret.empty())) {
+                std::set<int> on;
+                for (const auto& [s, p] : a.slot) on.insert(p);
+                ends[a.forks].insert(std::move(on));
+                break;
+            }
+            if (op == 0x04 || op == 0x10) {
+                a.pc = a.ret.back();
+                a.ret.pop_back();
+                continue;
+            }
+            if (op == 0x05 || op == 0x0F) {
+                if (arg < 0 || arg >= n || a.ret.size() >= 8) {
+                    if (op == 0x05) break;
+                } else {
+                    if (op == 0x0F) a.ret.push_back(a.pc + 4);
+                    a.pc = subpc[(size_t)arg];
+                    continue;
+                }
+            } else if (op == 0x0C) {
+                a.pc += arg;
+                continue;
+            } else if (op == 0x0E) {
+                const int b = (int8_t)S.b8(a.pc + 1);
+                if (b == 0 || ((a.yes >> (b & 31)) & 1)) {
+                    a.pc += arg;
+                    continue;
+                }
+                if (!((a.no >> (b & 31)) & 1)) {                  // not known: the other way too
+                    At o = a;
+                    o.pc += arg;
+                    if ((b == 1 || b == 6) && a.var >= 0) {
+                        const auto say = [&](At& x, bool eq) {
+                            x.cmp[{x.var, x.val}] = eq;
+                            x.yes = eq ? 0x2A : 0x40;
+                            x.no = eq ? ~0x2A : 0x02;
+                        };
+                        say(o, b == 1);
+                        say(a, b == 6);
+                    }
+                    todo.push_back(std::move(o));
+                }
+            } else if (op == 0x01) a.forks.insert(arg);
+            else if (op == 0x14 || op == 0x26 || op == 0x52) {
+                const int key = op == 0x52 ? 11000 + S.b8(a.pc + 1) : S.b8(a.pc + 1) * 1000 + S.b8(a.pc + 2);
+                const auto it = a.flag.find(key);
+                if (it != a.flag.end()) answer(a, it->second ? 0x02 : 0x40);
+                else if (key / 1000 == 3) answer(a, 0x40);
+                else {
+                    At o = a;
+                    o.flag[key] = true;
+                    answer(o, 0x02);
+                    o.pc += S.size(o.pc);
+                    todo.push_back(std::move(o));
+                    a.flag[key] = false;
+                    answer(a, 0x40);
+                }
+            } else if (op == 0x25) a.flag[S.b8(a.pc + 1) * 1000 + S.b8(a.pc + 2)] = S.b8(a.pc + 3) != 0;
+            else if (op == 0x22) { a.cat = S.b8(a.pc + 1); a.num = S.b8(a.pc + 2); }
+            else if (op == 0x15 || op == 0x29) {
+                a.var = a.cat << 16 | a.num << 8 | S.b8(a.pc + 2);
+                a.val = (int)S.u32(a.pc + 4);
+                a.yes = a.no = 0;
+                for (auto it = a.cmp.lower_bound({a.var, INT_MIN}); it != a.cmp.end() && it->first.first == a.var; ++it) {
+                    if (it->second) {                             // it is that number
+                        a.yes = it->first.second == a.val ? 0x2A : it->first.second < a.val ? 0x70 : 0x4C;
+                        a.no = ~a.yes;
+                        break;
+                    }
+                    if (it->first.second == a.val) { a.yes = 0x40; a.no = 0x02; }
+                }
+            } else if (op == 0x49 || op == 0x5C) { a.yes = a.no = 0; a.var = -1; }   // the game's own state
+            else if (op == 0x23 && S.b8(a.pc + 1) < 64) a.slot[S.b8(a.pc + 1)] = piece(a.pc);
+            else if (op == 0x2F && S.b8(a.pc + 1) == 3) a.slot.erase(S.b8(a.pc + 2));
+            const int sz = S.size(a.pc);
+            if (!sz) break;
+            a.pc += sz;
+        }
+    }
+    // what a routine set off may put up: every CREATE it comes to, with what it calls, goes on as and sets off
+    std::function<void(int, std::set<int>&, std::set<int>&)> puts = [&](int i, std::set<int>& met, std::set<int>& out) {
+        if (i < 0 || i >= n || !met.insert(i).second) return;
+        for (int64_t pc : dyn_flow(S, subpc[(size_t)i], (int64_t)S.s.size())) {
+            const int op = S.b8(pc);
+            if (op == 0x01 || op == 0x05 || op == 0x0F) puts(S.s16(pc + 2), met, out);
+            else if (op == 0x23) out.insert(piece(pc));
+        }
+    };
+    std::set<std::vector<uint8_t>> ways;
+    for (const auto& [forks, on] : ends) {
+        std::set<int> met, more;
+        for (int f : forks) puts(f, met, more);
+        for (const std::set<int>& o : on) {
+            std::vector<uint8_t> w(4096, 0);
+            for (int p : more) if (p < 4096) w[(size_t)p] = 2;
+            for (int p : o) if (p < 4096) w[(size_t)p] = 1;
+            ways.insert(std::move(w));
+        }
+    }
+    for (std::vector<uint8_t> w : ways) {
+        w.resize(d.start.size());
+        d.start_ways.push_back(std::move(w));
+    }
+}
 }  // namespace
+
+// 26.12.2026 (S203): roombake.h
+std::map<int, std::set<uint32_t>> room_start_goes(const FileContent& c, const RoomDyn& d) {
+    constexpr int N = 16;                                         // the floor of a piece looked at in N x N points
+    constexpr float kNear = 60.f;                                 // mm: what lies on it stands there too
+    std::map<int, std::set<uint32_t>> out;
+    if (!c.is_room || c.room_block < 0 || c.room_block >= (int)c.blocks.size()) return out;
+    const RamBlock& b = c.blocks[(size_t)c.room_block];
+    struct Box { bool made = false, ok = false; float lo[3] = {1e30f, 1e30f, 1e30f}, hi[3] = {-1e30f, -1e30f, -1e30f}; };
+    std::vector<Box> box(d.start.size());
+    auto box_of = [&](size_t i) -> const Box& {
+        Box& q = box[i];
+        if (q.made) return q;
+        q.made = true;
+        const RoomDyn::StartPiece& p = d.start[i];
+        float M[9];
+        piece_rot(p.at[3], p.at[4], p.at[5], M);
+        auto corner = [&](size_t at) {
+            if (at + 6 > b.data.size()) return;
+            float v[3];
+            for (int j = 0; j < 3; j++) v[j] = (float)(int16_t)(b.data[at + 2 * (size_t)j] | (b.data[at + 2 * (size_t)j + 1] << 8));
+            for (int j = 0; j < 3; j++) {
+                const float w = M[j * 3] * v[0] + M[j * 3 + 1] * v[1] + M[j * 3 + 2] * v[2] + (float)p.at[(size_t)j];
+                q.lo[j] = std::min(q.lo[j], w);
+                q.hi[j] = std::max(q.hi[j], w);
+            }
+            q.ok = true;
+        };
+        for (const MeshGroup& m : c.room.groups) {
+            if (((b.dest + m.hdr) & 0x1FFFFFu) != p.gp) continue;
+            for (size_t t = 0; t < m.nt; t++) for (size_t k = 0; k < 3; k++) corner((size_t)m.tri_off + 40 * t + 8 * k);
+            for (size_t t = 0; t < m.nq; t++) for (size_t k = 0; k < 4; k++) corner((size_t)m.quad_off + 52 * t + 8 * k);
+            break;
+        }
+        return q;
+    };
+    for (size_t i = 0; i < d.start.size(); i++) {
+        bool some = false, none = false;
+        for (const auto& w : d.start_ways) { some = some || w[i] == 1; none = none || !w[i]; }
+        if (!some || !none) continue;
+        const Box& q = box_of(i);
+        if (!q.ok) continue;
+        std::vector<char> other(d.start.size(), 1);               // a piece of another version: never there together with it
+        for (const auto& w : d.start_ways)
+            if (w[i] == 1)
+                for (size_t j = 0; j < other.size(); j++) other[j] = other[j] && w[j] != 1;
+        for (const auto& w : d.start_ways) {
+            if (w[i]) continue;
+            int got = 0;
+            for (int s = 0; s < N * N; s++) {
+                const float x = q.lo[0] + (q.hi[0] - q.lo[0]) * ((float)(s % N) + 0.5f) / N, z = q.lo[2] + (q.hi[2] - q.lo[2]) * ((float)(s / N) + 0.5f) / N;
+                for (size_t j = 0; j < other.size(); j++) {
+                    if (!w[j] || !other[j]) continue;
+                    const Box& o = box_of(j);
+                    if (o.ok && x >= o.lo[0] - kNear && x <= o.hi[0] + kNear && z >= o.lo[2] - kNear && z <= o.hi[2] + kNear && q.lo[1] <= o.hi[1] + kNear &&
+                        q.hi[1] >= o.lo[1] - kNear) {
+                        got++;
+                        break;
+                    }
+                }
+            }
+            if (got * 2 >= N * N) continue;
+            out[d.start[i].slot].insert(d.start[i].gp);
+            break;
+        }
+    }
+    return out;
+}
 
 bool room_dyn_inputs(const Bytes& blk, const RoomInfo& r, Bytes& sec, std::vector<int>& cam_subs) {
     sec.clear();
@@ -1072,7 +1566,7 @@ bool room_dyn_inputs(const Bytes& blk, const RoomInfo& r, Bytes& sec, std::vecto
     return true;
 }
 
-RoomDyn room_dyn(const Bytes& sec, const std::vector<int>& cam_roots) {
+RoomDyn room_dyn(const Bytes& sec, const std::vector<int>& cam_roots, int stage) {
     RoomDyn d;
     const DynSec S(sec);
     const uint32_t n = S.u32(0) / 4;
@@ -1392,6 +1886,17 @@ RoomDyn room_dyn(const Bytes& sec, const std::vector<int>& cam_roots) {
         d.never[sl] = gs;
         for (uint32_t g : gs) d.never_of[g].insert(sl);
     }
+    // 26.12.2026 (S200): what the script moves or turns while she is in the room
+    std::vector<int64_t> subend(n);
+    for (uint32_t i = 0; i < n; i++) subend[i] = sub_end(i);
+    dyn_moved(S, subpc, subend, init, camsub, cam_roots, stage, d.moved);
+    dyn_start(S, subpc, d);   // (S203)
+    for (const auto& [sl, gs] : d.moved)
+        for (const auto& [g, who] : gs) {
+            sadd(sl, 'm');
+            add(g, 'm', -1);
+            for (int w : who) add(g, 'm', w);
+        }
     for (const auto& [g, w] : why) d.why[g] = std::string(w.begin(), w.end());   // a std::set<char>: upper case first, as Python sorts
     for (const auto& [sl, w] : swhy) d.slot_why[sl] = std::string(w.begin(), w.end());
     d.subs = (int)n;
@@ -1642,6 +2147,7 @@ static std::string dyn_label_of(const std::string& w) {   // letters -> the shor
     if (has('H')) return "hides";
     if (has('S')) return "shows";
     if (has('b') || has('c')) return "swap";
+    if (has('m')) return "moves";   // (S200)
     if (has('a')) return "flags";
     return "story";
 }
@@ -1675,6 +2181,7 @@ std::string room_dyn_slot_words(const RoomDyn& d, int slot) {
     if (has('P')) line("P - a prop of a scene: an event puts a piece in slot " + n + ", then hides it");
     if (has('b')) line("b - an event puts a piece in slot " + n);
     if (has('c')) line("c - an event takes slot " + n + ": removes its piece or puts another one there (a swap)");
+    if (has('m')) line("m - the script moves or turns the piece of slot " + n + " while she is in the room");
     if (has('e')) line("e - an event shows or hides slot " + n + ", no shot does");
     if (has('a'))
         line("a - a version of the room: what slot " + n + " shows at entry differs between story states (its CREATE is in a branch "
@@ -1694,6 +2201,7 @@ std::string room_dyn_words(const RoomDyn& d, uint32_t gp) {
     if (has('P')) line("P - a prop of a scene: an event puts it in, then hides it");
     if (has('b')) line("b - an event puts it in its slot");
     if (has('c')) line("c - an event takes its slot: removes it or puts another piece there (a swap)");
+    if (has('m')) line("m - the script moves or turns it while she is in the room");
     if (has('e')) line("e - an event shows or hides its slot, no shot does");
     if (has('a')) line("a - a version of the room: seen in some story states at entry, not in all");
     auto nv = d.never_of.find(gp);

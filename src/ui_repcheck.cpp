@@ -16,12 +16,13 @@ bool App::rep_ref(ModelRef& ref) {   // 12.11.2026 (S43): the check's and the wi
     ref = ModelRef();
     Loaded* L = sel_.f ? load(sel_.f) : nullptr;
     if (!L) return false;
-    if (sel_.k == K_MODEL && sel_.a >= 0 && sel_.a < (int)L->c.actors.size()) {
-        model_ref_actor(L->c.actors[(size_t)sel_.a], ref);
+    const Sel s = grid_owner(sel_);   // 15.12.2026 (S141): a part's grid of textures, none picked - the part (Library's one row)
+    if (s.k == K_MODEL && s.a >= 0 && s.a < (int)L->c.actors.size()) {
+        model_ref_actor(L->c.actors[(size_t)s.a], ref);
         return true;
     }
-    if (sel_.k == K_MESH && sel_.a >= 0 && sel_.a < (int)L->c.meshes.size()) {
-        const MeshPart& m = L->c.meshes[(size_t)sel_.a];
+    if (s.k == K_MESH && s.a >= 0 && s.a < (int)L->c.meshes.size()) {
+        const MeshPart& m = L->c.meshes[(size_t)s.a];
         model_ref_mesh(m, std::max(1, (int)m.hdrs.size()), ref);   // a part of the game's model a key (Library::names_text)
         return true;
     }

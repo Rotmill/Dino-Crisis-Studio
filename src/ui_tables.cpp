@@ -15,6 +15,7 @@
 #include <set>
 
 #include "i18n.h"
+#include "iface_map.h"   // (S187) the items' icons
 #include "placement.h"
 #include "script.h"
 #include "ui.h"
@@ -63,30 +64,24 @@ const TabCol kItemCols[] = {
 // take the rest
 constexpr float kPlaceW = 180;
 const TabCol kDoorCols[] = {
-    {"name", "Name", "Имя", "The scene's name in the program, up to 8 letters", "Имя сцены в программе, до 8 букв", TC_NAME, false, 0},
+    // 15.12.2026 (S148, the player: "keep Dinosaurs of the stage and Door scenes, but take out everything extra in them: only what
+    // the user really needs and can change"): the scene's name is its label (shown, not changed: the build's key), its camera in
+    // sight, the raw values (Model A, Model B, Model B x) gone - nothing under More columns
+    {"name", "Name", "Имя", "The scene's name in the program (its label: not changed here)", "Имя сцены в программе (подпись: здесь не меняется)", TC_NAME, false, 0},
     {"handler", "Action", "Действие", "The program's code that plays the scene", "Код программы, который играет сцену", TC_ACTION, false, 140},
     {"file", "File", "Файл", "The scene's file: its door model and motions", "Файл сцены: модель двери и движения", TC_FILE, false, 130},
     // 02.11.2026 (4.2.22): places in metres, up positive - the one position field (the game: mm, Y down)
     {"regina", "Regina (m)", "Регина (м)", "Her place in the scene: X, height, Z", "Её место в сцене: X, высота, Z", TC_XYZ, false, kPlaceW},
-    {"camera_eye", "Camera eye (m)", "Глаз камеры (м)", "X, height, Z", "X, высота, Z", TC_XYZ, true, kPlaceW},
-    {"camera_target", "Camera target (m)", "Цель камеры (м)", "X, height, Z", "X, высота, Z", TC_XYZ, true, kPlaceW},
-    {"model_b_x", "Model B x", "Модель B x", kRaw, kRawRu, TC_S16, true, 70},
-    {"model_a", "Model A", "Модель A", kRaw, kRawRu, TC_HEX, true, 80},
-    {"model_b", "Model B", "Модель B", kRaw, kRawRu, TC_HEX, true, 80},
+    {"camera_eye", "Camera eye (m)", "Глаз камеры (м)", "Where the scene's camera stands: X, height, Z", "Где стоит камера сцены: X, высота, Z", TC_XYZ, false, kPlaceW},
+    {"camera_target", "Camera target (m)", "Цель камеры (м)", "Where the scene's camera looks: X, height, Z", "Куда смотрит камера сцены: X, высота, Z", TC_XYZ, false, kPlaceW},
 };
 const TabCol kRosterCols[] = {
     {"room", "Room", "Комната", "Where it waits: a room of the stage", "Где он ждёт: комната этапа", TC_ROOM, false, 150},
     {"x", "Place (m)", "Место (м)", "X, height, Z in metres (the game: mm, Y down)", "X, высота, Z в метрах (в игре: мм, Y вниз)", TC_PLACE, false, kPlaceW},
     {"rotation", "Turn (°)", "Поворот (°)", "", "", TC_TURN, false, 84},   // 02.11.2026 (b2 fixes, finding 20): one spelling
     {"hp", "HP", "HP", "0: by its kind", "0: по виду", TC_S16, false, 70},
-    {"death_flag", "Death flag", "Флаг смерти", "Raised when it dies: then it is not placed again", "Поднимается при смерти: потом его больше не ставят",
-     TC_FLAG, false, 0},
-    {"state", "State", "Состояние", kRaw, kRawRu, TC_U8, true, 60},
-    {"ai_e", "ai_e", "ai_e", kRaw, kRawRu, TC_S16, true, 64},
-    {"ai_10", "ai_10", "ai_10", kRaw, kRawRu, TC_S16, true, 64},
-    {"ai_12", "ai_12", "ai_12", kRaw, kRawRu, TC_S16, true, 64},
-    {"ai_14", "ai_14", "ai_14", kRaw, kRawRu, TC_U8, true, 56},
-    {"index", "Index", "Индекс", "The build does not write it: the record's own byte", "Сборка его не пишет: собственный байт записи", TC_RO, true, 56},
+    // 15.12.2026 (S148, the player: "...only what the user really needs and can change"): where it waits, its place, its turn, its
+    // health; its death flag (the game's link to the flags), the raw values, the index and the empty records - gone
 };
 
 // 08.11.2026 (review 4.4): the codes of keypads and safes (placement.cpp code_rows)
@@ -451,6 +446,7 @@ std::string step_name(const std::string& title, Kind k, const std::vector<int>& 
 }
 
 // a small reset beside a changed cell: a circular arrow; true - clicked
+}  // namespace
 bool reset_dot(const std::string& tip) {
     const float h = ImGui::GetFrameHeight(), w = h * 0.8f;
     ImGui::SameLine(0, 2);
@@ -470,6 +466,7 @@ bool reset_dot(const std::string& tip) {
     if (hov) ImGui::SetTooltip("%s", tip.c_str());
     return hit;
 }
+namespace {
 
 int ascii_only(ImGuiInputTextCallbackData* d) { return d->EventChar < 32 || d->EventChar > 126; }
 
@@ -552,14 +549,23 @@ App::TabState* App::tab_get(const std::string& key) {
         TabState& t = it->second;
         const fs::path work = set_.mods.empty() ? fs::path() : work_root();
         if (work != t.work) {   // another mods folder or package: a table without changes follows it
+            // 22.12.2026 (S182, the audit): a table with changes not saved follows it too - every field not changed here is the new
+            // package's (the table as the package before had it was written over the new one's own values); the changes brought
+            // along are one step (tables_history)
             const bool dirty = t.now != t.saved;
+            const json was = t.saved;
             tab_read_saved(t);
-            if (!dirty) {
-                t.now = t.hist = t.saved;
-                auto other = [&](const TabStep& s) { return s.tab == key; };
-                tab_undo_.erase(std::remove_if(tab_undo_.begin(), tab_undo_.end(), other), tab_undo_.end());
-                tab_redo_.erase(std::remove_if(tab_redo_.begin(), tab_redo_.end(), other), tab_redo_.end());
-            }
+            if (dirty) {
+                for (size_t r = 0; r < t.now.size() && r < was.size() && r < t.saved.size(); r++)
+                    for (const std::string& f : tab_fields(t.k))
+                        if (t.now[r].contains(f) && was[r].contains(f) && t.saved[r].contains(f) && t.now[r][f] == was[r][f]) t.now[r][f] = t.saved[r][f];
+            } else t.now = t.saved;
+            t.hist = t.saved;
+            t.hist_t = -1;
+            t.hist_next = t.now != t.saved ? T("Unsaved changes kept from the other package", "Несохранённые правки из другого пакета") : "";
+            auto other = [&](const TabStep& s) { return s.tab == key; };
+            tab_undo_.erase(std::remove_if(tab_undo_.begin(), tab_undo_.end(), other), tab_undo_.end());
+            tab_redo_.erase(std::remove_if(tab_redo_.begin(), tab_redo_.end(), other), tab_redo_.end());
         }
         return &t;
     }
@@ -704,6 +710,7 @@ void App::tables_show(const std::string& key, int row) {
         select(Sel{f, it->second.k, -1, -1});
         open_req_ = f;
     }
+    if (key == "items" && row >= 0) tab_item_ = row;   // (S187) its card
     tab_scroll_key_ = key;
     tab_scroll_row_ = row;
     tab_focus_key_ = key;   // 02.11.2026 (4.2.18 rest, b2b_tables): the row marked (-1: none)
@@ -730,20 +737,23 @@ void App::tab_reverted(const std::string& key, bool had) {
 // keys and entries the table did not touch stay; written through a temporary file, then renamed (as flags.json, ui_flags.cpp)
 bool App::table_save(TabState& t, const std::string& key) {
     if (set_.mods.empty() && !choose_mods()) return false;   // the game's mods folder
-    const char* not_read = T("Not saved: its file in mods does not read", "Не сохранено: его файл в mods не читается");
-    if (!t.err.empty()) {
-        t.msg = not_read;
-        return false;
-    }
     const fs::path p = tab_json(work_root(), t.k, t.file);
     std::error_code ec;
-    const bool had = fs::exists(p, ec);
+    bool had = fs::exists(p, ec);
     json doc = json::object();
+    std::string bak;
     if (had) {
+        // 22.12.2026 (S182): a file that does not read (when it was read, or changed outside since) goes aside as .bak and the table
+        // is written anew: the changes here were not saved at all, and nothing said how to go on
         std::string err;
-        if (!read_json(p, doc, err) || !doc.is_object()) {   // changed outside since it was read, and broken: left as it is
-            t.msg = not_read;
-            return false;
+        if (!t.err.empty() || !read_json(p, doc, err) || !doc.is_object()) {
+            bak = put_aside(p);
+            if (bak.empty()) {
+                t.msg = T("Not saved: its file in mods does not read and cannot be put aside", "Не сохранено: его файл в mods не читается и не отодвигается");
+                return false;
+            }
+            had = false;
+            doc = json::object();
         }
     }
     const bool roster = t.k == K_ROSTER;
@@ -825,7 +835,7 @@ bool App::table_save(TabState& t, const std::string& key) {
     const int entries = (int)arr.size();
     bool ok = true;
     if (!entries && !extra) {
-        if (had) ok = fs::remove(p, ec);
+        if (had) ok = remove_gone(p);
     } else {
         if (!had) {   // a new file says what it is (a file already there keeps its top as it is)
             doc["format"] = t.k == K_EXE_ITEMS ? "dc-items-table-1" : t.k == K_EXE_DOORS ? "dc-door-scenes-1" : t.k == K_CODES ? "dc-codes-1" : "dc-roster-1";
@@ -840,18 +850,10 @@ bool App::table_save(TabState& t, const std::string& key) {
                                                 "Coordinates: mm, Y down; rotation 4096 = 360.";
         }
         fs::create_directories(p.parent_path(), ec);
-        const fs::path tmp = u8path(path_u8(p) + ".tmp");
-        ok = write_text(tmp, doc.dump(1));
-        if (ok) {
-            fs::rename(tmp, p, ec);
-            ok = !ec;
-        }
-        if (!ok) {
-            std::error_code e2;
-            fs::remove(tmp, e2);
-        }
+        ok = write_text(p, doc.dump(1), WF_DISK);
     }
     if (!ok) {
+        put_back(p, bak);   // (S182, the review) the file that does not read back in its place
         t.msg = T("Cannot write to the mods folder", "Не пишется в папку mods");
         return false;
     }
@@ -866,8 +868,124 @@ bool App::table_save(TabState& t, const std::string& key) {
     t.msg = entries || extra ? strfmt(T("Saved: %s, %d entries", "Сохранено: %s, записей: %d"), path_u8(p.filename()).c_str(), entries)
             : had            ? strfmt(T("%s left mods: as in the game", "%s убран из mods: как в игре"), path_u8(p.filename()).c_str())
                              : std::string(T("Nothing to save: as in the game", "Сохранять нечего: как в игре"));
+    if (!bak.empty()) t.msg += strfmt(T("; the old file did not read: kept as %s", "; старый файл не читался: оставлен как %s"), bak.c_str());
     (void)key;
     return true;
+}
+
+// 22.12.2026 (S187, the audit 4.8: "an item lives in three places: tables - Items, All textures, ui - Item icons"; the player: "I agree
+// with all your proposals"): the item of the row clicked, at the right of the table - its picture, its icon, its texts and the rooms
+// whose script names it (it lies there, she needs it, it is given), each the way there. item_show is the way back
+void App::item_show(int id) {
+    room_tab_ = false;
+    if (tab_get("items")) tables_show("items", id);
+}
+
+void App::item_card(int id, int icon, int name_text, int about_text) {
+    ImGui::BeginChild("##itemcard", ImVec2(0, 0), ImGuiChildFlags_Borders);
+    const float pw = ImGui::GetContentRegionAvail().x;
+    if (id < 0) {
+        ImGui::PushTextWrapPos(0);
+        ImGui::TextDisabled("%s", "Click a row: the item's picture, icon, texts and the rooms with it");
+        ImGui::PopTextWrapPos();
+        ImGui::EndChild();
+        return;
+    }
+    const std::string nm = item_title(id);
+    ImGui::SeparatorText(nm.empty() ? strfmt("Item %d", id).c_str() : nm.c_str());
+    ImGui::TextDisabled("#%d  %s", id, nm.empty() ? "no name" : item_group_title(item_group(id)));
+    auto shown = [&](unsigned tex, int w, int h, float maxw, float maxh) {   // a picture at a whole scale, a frame under it
+        float s = std::min(maxw / (float)std::max(1, w), maxh / (float)std::max(1, h));
+        if (s >= 1) s = floorf(s);
+        const ImVec2 p = ImGui::GetCursorScreenPos(), q(p.x + w * s, p.y + h * s);
+        ImDrawList* dl = ImGui::GetWindowDrawList();
+        const ImGuiPlatformIO& pio = ImGui::GetPlatformIO();
+        dl->AddRectFilled(p, q, IM_COL32(12, 13, 15, 255));
+        if (pio.DrawCallback_SetSamplerNearest) dl->AddCallback(pio.DrawCallback_SetSamplerNearest, nullptr);
+        dl->AddImage(ImTextureRef((ImTextureID)(intptr_t)tex), p, q);
+        if (pio.DrawCallback_SetSamplerLinear) dl->AddCallback(pio.DrawCallback_SetSamplerLinear, nullptr);
+        ImGui::Dummy(ImVec2(w * s, h * s));
+    };
+    // its picture: ITEM.DAT, ITEM2.DAT (read once an image)
+    if (item_pics_of_ != path_u8(disc_.image_path)) {
+        item_pics_of_ = path_u8(disc_.image_path);
+        item_pics_.clear();
+        for (const DiscFile& f : disc_.files)
+            if (f.cat == "items")
+                if (Loaded* L = load(&f))
+                    for (int i = 0; i < (int)L->c.images.size(); i++)
+                        if (L->c.images[(size_t)i].id >= 0) item_pics_.emplace(L->c.images[(size_t)i].id, std::make_pair(&f, i));
+    }
+    auto pi = item_pics_.find(id);
+    if (pi != item_pics_.end()) {
+        TexCrop c;
+        c.hash = strfmt("tl:%s:%d", pi->second.first->stem.c_str(), pi->second.second);   // (as All textures names it: one texture)
+        const TexPic* p = &tex_game_pic(c);
+        if (!p->tex)
+            if (Loaded* L = load(pi->second.first)) {
+                const ImagePart& im = L->c.images[(size_t)pi->second.second];
+                c.u1 = im.w - 1;
+                c.v1 = im.h - 1;
+                c.rgba = im.rgba;
+                p = &tex_game_pic(c);
+            }
+        if (p->tex) shown(p->tex, p->w, p->h, pw, 200.0f);
+        if (ImGui::Button("Picture###itpic")) texlib_show(pi->second.first, pi->second.second);
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", "All textures with it picked: Replace... puts yours instead of it");
+    } else
+        ImGui::TextDisabled("%s", "No picture of its own");
+    // its icon in the inventory's lists: the high 4 bits of byte 0 (the lists have the items 1 to 35)
+    if (id >= 1 && id <= 0x23) {
+        const auto& ic = ui_icon_textures();
+        int w = 0, h = 0;
+        const unsigned tex = iface_icon_tex(icon, &w, &h);
+        if (tex) {
+            ImGui::Spacing();
+            shown(tex, w, h, 48.0f, 48.0f);
+            ImGui::SameLine();
+            ImGui::BeginGroup();
+            ImGui::TextUnformatted(ic[(size_t)icon].name);
+            if (ImGui::Button("Icon###iticon")) pick_folder(std::string(kPageIfaceIcons) + "/" + ic[(size_t)icon].id);
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", "Item icons with it picked: Replace... puts yours instead of it");
+            ImGui::EndGroup();
+        }
+    }
+    // its words
+    ImGui::Spacing();
+    if (ImGui::Button("Name###itname")) texts_jump(strfmt("main/%d", name_text));
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip(T("Text %d of the program on All texts: change its words there", "Текст %d программы на странице «Все тексты»"), name_text);
+    ImGui::SameLine();
+    if (ImGui::Button("Description###itdesc")) texts_jump(strfmt("main/%d", about_text));
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip(T("Text %d of the program on All texts: change its words there", "Текст %d программы на странице «Все тексты»"), about_text);
+    // the rooms: the lines of their scripts that name it (Find in game's index)
+    find_codes_want_ = true;   // the index is read for it (find_tick)
+    ImGui::Spacing();
+    if (!find_ix_) {
+        ImGui::SeparatorText("In rooms");
+        ImGui::TextDisabled("%s", "Reading the rooms...");
+        ImGui::EndChild();
+        return;
+    }
+    auto li = find_ix_->by_item.find(id);
+    const int n = li == find_ix_->by_item.end() ? 0 : (int)li->second.size();
+    ImGui::SeparatorText(strfmt("In rooms: %d", n).c_str());
+    if (!n) ImGui::TextDisabled("%s", "No room's script names it");
+    else {
+        ImGui::BeginChild("##itrooms", ImVec2(0, 0));
+        int go = -1;
+        ImGuiListClipper clip;
+        clip.Begin(n);
+        while (clip.Step())
+            for (int i = clip.DisplayStart; i < clip.DisplayEnd; i++) {
+                const int line = li->second[(size_t)i];
+                const std::string t = find_line_label(line, true);
+                if (ImGui::Selectable(strfmt("%s###itl%d", t.c_str(), line).c_str())) go = line;
+                if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s\nClick: the line in the room's Script", t.c_str());
+            }
+        ImGui::EndChild();
+        if (go >= 0) find_go_line(go);
+    }
+    ImGui::EndChild();
 }
 
 void App::tables_view() {
@@ -925,7 +1043,7 @@ void App::tables_view() {
     }
     flt_changed |= checkbox(T("Changed only", "Только изменённые"), &tab_changed_only_);
     if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", T("Rows unlike the game's or not saved", "Строки не как в игре или не сохранённые"));
-    if (!codes) {   // 08.11.2026 (review 4.4): the codes have no other values
+    if (items) {   // 08.11.2026 (review 4.4): the codes have no other values; (S148) nor the door scenes and the dinosaurs of the stage
         ImGui::SameLine();
         flt_changed |= checkbox(T("More columns", "Ещё столбцы"), &tab_more_);
         if (ImGui::IsItemHovered())
@@ -954,7 +1072,7 @@ void App::tables_view() {
             ti->second.msg = "As saved last";
         });
     }
-    if (!t.err.empty()) ImGui::TextColored(ImVec4(1, 0.45f, 0.35f, 1), "%s", (T("Does not read (left as it is): ", "Не читается (оставлен как есть): ") + t.err).c_str());
+    if (!t.err.empty()) ImGui::TextColored(ImVec4(1, 0.45f, 0.35f, 1), "%s", (T("Does not read (Save keeps it as .bak): ", "Не читается (Save оставит его как .bak): ") + t.err).c_str());
     else if (!t.msg.empty()) ImGui::TextDisabled("%s", t.msg.c_str());
     else if (codes) ImGui::TextDisabled("%s", T("The note in the game that tells a code is a text: change it too (Texts)", "Записка в игре, где сказан код, - текст: поменяй и её (Тексты)"));
     // ---- the rows: the filter, Changed only; the roster's empty records with More columns. 02.11.2026 (4.2.18 rest, b2b_tables):
@@ -970,7 +1088,7 @@ void App::tables_view() {
             continue;
         }
         if (tab_changed_only_ && !unlike && !unsaved) continue;
-        if (roster && r < (int)t.empty.size() && t.empty[r] && !tab_more_ && !unlike) continue;
+        if (roster && r < (int)t.empty.size() && t.empty[r] && !unlike) continue;   // (S148) the empty records: not shown
         if (!roster && !codes && !flt.empty()) {
             std::string hay = strfmt("%d|", r);
             if (items) hay += text_label(num_of(t.now[r], "name_text")) + "|" + item_title(r);
@@ -989,8 +1107,10 @@ void App::tables_view() {
     const bool vars = roster && t.voff.size() > 1;
     const int nc = 1 + (vars ? 1 : 0) + (int)vc.size();
     const float avail_h = ImGui::GetContentRegionAvail().y;
+    // (S187) an item's card at the right of the table
+    const float card_w = items ? std::clamp(ImGui::GetContentRegionAvail().x * 0.26f, 240.0f, 380.0f) : 0.0f;
     if (!ImGui::BeginTable(strfmt("tabed%d_%d", (int)t.k, nc).c_str(), nc, ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY | ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_Resizable,
-                           ImVec2(0, avail_h)))
+                           ImVec2(items ? std::max(200.0f, ImGui::GetContentRegionAvail().x - card_w - ImGui::GetStyle().ItemSpacing.x) : 0.0f, avail_h)))
         return;
     // 08.11.2026 (audit: "the fields of the striped rows are hard to see"): the fields a step lighter than the stripe
     ImGui::PushStyleColor(ImGuiCol_FrameBg, ImVec4(0.235f, 0.245f, 0.275f, 1));
@@ -1150,10 +1270,13 @@ void App::tables_view() {
             if (ImGui::SmallButton(nt > 0 ? strfmt(T("Note (%d)###note", "Записка (%d)###note"), nt).c_str() : T("Note###note", "Записка###note")))
                 texts_find(d);
             ImGui::EndDisabled();
+            // 16.12.2026 (S149, the player: "what is this bug when I hover the button in Keypad codes?"): the tip is the string's
+            // text - the std::string itself went into the "..." of SetTooltip and its bytes were printed (garbage); the build takes
+            // such a call for an error now (C4840, CMakeLists.txt)
             if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
-                ImGui::SetTooltip("%s", nt == 0 ? std::string(T("No text of the game has these digits: the game tells this code another way",
-                                                                "Ни в одном тексте игры нет этих цифр: этот код игра сообщает иначе"))
-                                                : strfmt(T("All texts with %s: change the note too", "Все тексты с %s: поменяй и записку"), d.c_str()).c_str());
+                ImGui::SetTooltip("%s", (nt == 0 ? std::string(T("No text of the game has these digits: the game tells this code another way",
+                                                                  "Ни в одном тексте игры нет этих цифр: этот код игра сообщает иначе"))
+                                                 : strfmt(T("All texts with %s: change the note too", "Все тексты с %s: поменяй и записку"), d.c_str())).c_str());
             // 09.11.2026 (S27, "which keypad takes which code"): the rooms whose keypad takes it - a click: the keypad's line in Script
             find_codes_want_ = true;   // the index of the game is read for them (find_tick)
             if (find_ix_) {
@@ -1192,7 +1315,12 @@ void App::tables_view() {
             if (ImGui::IsItemHovered()) ImGui::SetTooltip("%d..%d", lo, hi);
             break;
         }
-        case TC_HEX: case TC_NAME: {
+        case TC_NAME:   // (S148) the door scene's name: its label - shown, not changed
+            ImGui::AlignTextToFramePadding();
+            ImGui::TextUnformatted(str_of(row, c.key).c_str());
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", T(c.tip_en, c.tip_ru));
+            break;
+        case TC_HEX: {
             const std::string was = str_of(row, c.key);
             char b[16];
             snprintf(b, sizeof b, "%s", was.c_str());
@@ -1322,9 +1450,10 @@ void App::tables_view() {
         for (int i = clip.DisplayStart; i < clip.DisplayEnd; i++) {
             const int r = vis[i];
             ImGui::TableNextRow();
-            if (r == focus && tab_focus_lit_) ImGui::TableSetBgColor(ImGuiTableBgTarget_RowBg1, ImGui::GetColorU32(ImGuiCol_Header));   // 02.11.2026 (4.2.18 rest)
+            if ((r == focus && tab_focus_lit_) || (items && r == tab_item_)) ImGui::TableSetBgColor(ImGuiTableBgTarget_RowBg1, ImGui::GetColorU32(ImGuiCol_Header));   // 02.11.2026 (4.2.18 rest)
             ImGui::PushID(r);
             ImGui::TableNextColumn();
+            const float ry = ImGui::GetCursorScreenPos().y - ImGui::GetStyle().CellPadding.y;   // (S187) the row: a click anywhere in it - its card
             ImGui::AlignTextToFramePadding();
             const int num = roster ? r % 10 : r;
             if (t.now[r] != t.saved[r]) ImGui::TextColored(orange, "%d*", num);
@@ -1358,12 +1487,22 @@ void App::tables_view() {
                 if (changed && reset_dot(T("Back to the game's: ", "Вернуть как в игре: ") + cell_text(t.game[r], *c))) copy_cell(t.now[r], t.game[r], *c);
                 ImGui::PopID();
             }
+            if (items && ImGui::IsMouseClicked(ImGuiMouseButton_Left) && ImGui::IsWindowHovered(ImGuiHoveredFlags_AllowWhenBlockedByActiveItem)) {
+                const float my = ImGui::GetIO().MousePos.y;
+                if (my >= ry && my < ry + ImGui::GetFrameHeight() + ImGui::GetStyle().CellPadding.y * 2) tab_item_ = r;
+            }
             ImGui::PopID();
         }
     // 02.11.2026 (4.2 rest, b2b fixes): the next click in the rows takes the mark off (two rows looked picked); the row stays in view
     if (focus >= 0 && ImGui::IsWindowHovered(ImGuiHoveredFlags_ChildWindows) && (ImGui::IsMouseClicked(0) || ImGui::IsMouseClicked(1))) tab_focus_lit_ = false;
     ImGui::PopStyleColor(2);
     ImGui::EndTable();
+    if (items) {
+        ImGui::SameLine();
+        const bool in = tab_item_ >= 0 && tab_item_ < (int)t.now.size();
+        item_card(in ? tab_item_ : -1, in ? (num_of(t.now[tab_item_], "a") & 0xFF) >> 4 : 0, in ? num_of(t.now[tab_item_], "name_text") : 0,
+                  in ? num_of(t.now[tab_item_], "description_text") : 0);
+    }
 }
 
 // --table-edit-probe: one cell of each table changed through the edit path (Items #28 b, Door scenes 0 camera eye Y, Dinosaurs

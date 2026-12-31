@@ -84,6 +84,7 @@ typedef ptrdiff_t GLintptr;
     X(void, DeleteRenderbuffers, (GLsizei n, const GLuint* r))                                             \
     X(void, ActiveTexture, (GLenum t))                                                                     \
     X(void, GenerateMipmap, (GLenum t))                                                                    \
+    X(void, BindSampler, (GLuint unit, GLuint s))                                                          \
     X(void, BlendEquation, (GLenum m))
 
 namespace gl {

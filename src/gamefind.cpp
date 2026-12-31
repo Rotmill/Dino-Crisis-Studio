@@ -254,7 +254,7 @@ void index_room(const DiscFile& f, Disc& d, const fs::path& work, const std::map
             t.id = f.stem + "/" + std::to_string(i);
             t.room = f.stem;
             t.index = (int)i;
-            t.game = t.text = r.strings[i].text;
+            t.game = t.text = t.disc = r.strings[i].text;
             out.texts.push_back(std::move(t));
         }
         if (!r.script_size) return;

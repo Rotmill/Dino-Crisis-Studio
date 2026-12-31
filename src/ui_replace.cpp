@@ -5,7 +5,8 @@
 //   game would take there before it goes to the Recycle Bin (mods_view.h mv_models_in). No build: the game reads it as it is;
 // - a texture (any picture, any size) - as a PNG next to the owner the game finds it under (ui_textures.cpp owner_win); a
 //   screen picture (any size) - screens\<FILE>\image*.png; an item picture - items\<FILE>\item_NNN.png made 96 x 64. The mod is
-//   built after it (Rebuild mod: the game finds them by its lists);
+//   built after it (Rebuild mod: the game finds them by its lists); 15.12.2026 (S146, the audit's O2): a texture and an
+//   Interface picture - textures\index.txt alone, made again by the studio itself in the background (ui.cpp tix_tick), no Rebuild;
 // - a sample, a song, speech (WAV) - where the game looks for it (export.cpp sample_wav_path, mods_scan.cpp), a movie (MP4) -
 //   movie\<NAME>\<NAME>.mp4. No build.
 // Revert to game... puts these files into the Recycle Bin. --replace-probe <dir> checks it without a person.
@@ -19,6 +20,7 @@
 
 #include "../deps/stb/stb_image.h"
 #include "export.h"
+#include "faces.h"   // 25.12.2026 (S191)
 #include "mp4.h"
 #include "packs.h"
 #include "ui.h"
@@ -31,7 +33,7 @@ namespace {
 bool rp_kind(const Sel& s) {
     switch (s.k) {
     case K_MODEL: case K_MESH: case K_IMAGE: case K_SAMPLE: case K_SONG: case K_XA: case K_VIDEO: return s.f != nullptr;
-    case K_PTEX: return s.f != nullptr && s.b >= 0;
+    case K_PTEX: return s.f != nullptr && (s.b >= 0 || s.a >= 0);   // 15.12.2026 (S141): no texture picked - its part (grid_owner)
     default: return false;
     }
 }
@@ -243,7 +245,7 @@ bool rp_same_crop(const std::vector<uint32_t>& px, int w, int h, const TexCrop& 
 const char* rp_formats(int kind) {
     switch (kind) {
     case 1: return "glTF, GLB, FBX or OBJ";
-    case 2: case 3: case 4: return "PNG, JPG, BMP, TGA, WEBP or DDS";
+    case 2: case 3: case 4: case 9: return "PNG, JPG, BMP, TGA, WEBP or DDS";
     case 8: return "MP4";
     default: return "WAV";
     }
@@ -253,13 +255,21 @@ const char* rp_formats(int kind) {
 
 // ---------------------------------------------------------------- what the selection is replaced by and where
 void App::rep_refresh(bool now) {
-    if (!now && rep_sel_ == sel_ && frame_no - rep_at_ < 30 && frame_no >= rep_at_) return;
+    if (!now && rep_sel_ == sel_ && rep_folder_ == sel_folder_ && rep_tl_ == tl_pick_ && frame_no - rep_at_ < 30 && frame_no >= rep_at_) return;
     rep_sel_ = sel_;
+    rep_tl_ = tl_pick_;   // (S142) a pick on All textures
+    rep_folder_ = sel_folder_;   // (S140) an Interface picture is a page's key, not a file's part
     rep_at_ = frame_no;
     RepTarget t;
-    const Sel s = sel_;
-    if (!rp_kind(s)) { rep_ = t; return; }
-    const DiscFile& f = *s.f;
+    // 15.12.2026 (S141, the player: "one click instead of several"): Library's one row of a model, a mesh or a room is its grid of
+    // textures - with no texture picked Replace... takes the model, the mesh, the room's model (they were Mesh and Room body)
+    const Sel s = faces_page() ? faces_sel() : !sel_.f && sel_folder_ == kPageTexLib ? texlib_sel() : grid_owner(sel_);   // (S142) All textures: the one picked; (S192) a face
+    // 15.12.2026 (S140, the audit 15.12 O4; the player: "Group A"): a picture of the Interface's map screen (ui_iface.cpp) - replaced
+    // as any texture, into textures\ui\map of the work folder (any size; the game takes it by textures\index.txt after the build)
+    const std::string ui_id = iface_pic_picked();
+    if (!rp_kind(s) && ui_id.empty()) { rep_ = t; return; }
+    static const DiscFile kNoFile{};
+    const DiscFile& f = s.f ? *s.f : kNoFile;
     const fs::path root = work_root();
     const bool lib_ok = lib_.ready.load();
     const std::string ext = upper(path_u8(u8path(f.name).extension()));
@@ -269,7 +279,16 @@ void App::rep_refresh(bool now) {
     auto playing = [&](fs::path& p) {
         if (mv_media_.sel == s && mv_media_.state != 0 && rp_under(mv_media_.file.file, root)) p = mv_media_.file.file;
     };
-    switch (s.k) {
+    if (!ui_id.empty()) {   // (S140) its PNG in the work folder
+        int w = 0, h = 0;
+        at = iface_pic_file(root, ui_id, &w, &h);
+        t.kind = 9;
+        t.what = "interface picture";
+        t.build = true;
+        t.note = strfmt("Any size: the game shows it where this %dx%d one is (a bigger one is drawn finer). The studio lists it for the game\n"
+                        "itself (textures\\index.txt), no Rebuild", w, h);
+    }
+    switch (ui_id.empty() ? s.k : K_NONE) {
     case K_MODEL: {
         if (!lib_ok) { t.why = "The catalog of models is still being made"; break; }
         for (const LibActor& a : lib_.actors) {
@@ -323,11 +342,11 @@ void App::rep_refresh(bool now) {
         Loaded* L = load(s.f);
         if (!L) break;
         const auto& cr = part_crops(*L, s.a);
-        if (s.b >= (int)cr.size()) break;
+        if (s.b < 0 || s.b >= (int)cr.size()) break;
         const TexCrop& c = cr[(size_t)s.b];
-        const fs::path dnew = root / u8path(tex_dir(s.f, s.a)), dold = root / "textures" / u8path(f.stem);
+        const fs::path dnew = root / u8path(tex_home(tex_dir(s.f, s.a), s.f, c)), dold = root / "textures" / u8path(f.stem);
         at = dnew / u8path(c.file_name());
-        if (const OwnerWin* ow = owner_win(c.hash, nullptr))   // shared with an owner earlier in the tree: under it, as the game finds it
+        if (const OwnerWin* ow = owner_win(c.hash))   // shared with an owner earlier in the tree: under it, as the game finds it
             if (!ow->dir.empty()) at = root / u8path(ow->dir) / u8path(ow->name);
         for (const fs::path& p : {dnew / u8path(c.file_name()), dold / u8path(c.file_name())})
             if (!rp_same(p, at) && fs::is_regular_file(p, ec)) t.before.push_back(p);
@@ -335,8 +354,8 @@ void App::rep_refresh(bool now) {
         t.what = "texture";
         t.build = true;
         t.crop = c;
-        t.note = strfmt("Any size: the game shows it where this %dx%d one is, in every place that has it. The mod is built after it",
-                        c.w(), c.h());
+        t.note = strfmt("Any size: the game shows it where this %dx%d one is, in every place that has it. The studio lists it for the\n"
+                        "game itself (textures\\index.txt), no Rebuild", c.w(), c.h());
         break;
     }
     case K_IMAGE: {
@@ -425,7 +444,7 @@ void App::rep_refresh(bool now) {
             fs::is_regular_file(t.dir / u8path(t.id + ".json"), ec))
             t.note += (t.note.empty() ? "" : "\n") + std::string("The studio's export lies there as it was: the game keeps its own model by it");
     }
-    if (t.kind && !rp_same(root, mods_root())) {   // the package worked in is off in the load order: the game does not read it
+    if (t.kind && !rp_same(root, mods_root()) && !mode_on()) {   // the package worked in is off in the load order: the game does not read it
         bool on = false;
         for (auto& po : pack_order(mods_root()))
             if (upper(po.first) == upper(path_u8(root.filename()))) on = po.second;
@@ -436,7 +455,8 @@ void App::rep_refresh(bool now) {
 }
 
 float App::replace_width() {
-    if (!rp_kind(sel_)) return 0;
+    const Sel rs = faces_page() ? faces_sel() : !sel_.f && sel_folder_ == kPageTexLib ? texlib_sel() : sel_;   // (S142) All textures: the one picked; (S192) a face
+    if (!rp_kind(rs) && iface_pic_picked().empty()) return 0;   // (S140) an Interface picture too
     const ImGuiStyle& st = ImGui::GetStyle();
     return ImGui::CalcTextSize("Replace...").x + st.FramePadding.x * 2 + st.ItemSpacing.x;
 }
@@ -465,8 +485,17 @@ void App::replace_button() {
 void App::replace_start(const std::string& file, bool asked) {
     if (job_) return;
     if (set_.mods.empty() && !choose_mods()) { status_ = "Replace: choose the game's mods folder first"; return; }
+    const bool face = !file.empty() && face_of_name(u8path(file));   // 25.12.2026 (S191): its place is by its name, whatever is picked
     rep_refresh(true);
-    if (!rep_.kind) { status_ = "Replace: " + rep_.why; return; }
+    if (!face && !rep_.kind) { status_ = "Replace: " + rep_.why; return; }
+    if (face) {   // nothing in it to take: said at once, before the box asks for a mod's name
+        std::vector<FaceChange> ch;
+        std::string err;
+        if (!face_file_changes(u8path(file), ch, err) || ch.empty()) {
+            replace_face(file);
+            return;
+        }
+    }
     if (!asked && set_.work.empty() && !mod_skip_) {   // 08.11.2026 (S20, D1): no mod of one's own - its name first
         rep_file_ = file;                               // (empty: the dialog once the box is answered)
         mod_after_ = MOD_REPLACE;
@@ -475,6 +504,10 @@ void App::replace_start(const std::string& file, bool asked) {
         mod_name_[0] = 0;
         mod_msg_.clear();
         mod_open_ = true;
+        return;
+    }
+    if (face) {
+        replace_face(file);
         return;
     }
     std::string p = file;
@@ -498,10 +531,45 @@ void App::replace_start(const std::string& file, bool asked) {
     if (replace_apply(p) && model && !rep_chk_.summary.empty()) status_ += " (" + rep_chk_.summary + ")";
 }
 
+// 15.12.2026 (S140, the audit 15.12 Sh1): what a file dropped on the window is by its extension - 1 a model, 2 a picture, 5 a WAV,
+// 8 an MP4 (Replace's kinds), (S191) 10 the contours of a face, 0 anything else (a disc image; a folder and an archive are on_drop's own)
+int App::drop_kind(const fs::path& p) const {
+    const std::string x = rp_ext(p);
+    if (face_of_name(p)) return 10;
+    if (rp_model_ext(x)) return 1;
+    static const char* const pics[] = {".png", ".jpg", ".jpeg", ".bmp", ".tga", ".webp", ".dds", ".gif", ".tif", ".tiff", ".psd", ".jxl", ".avif"};
+    for (const char* e : pics)
+        if (x == e) return 2;
+    if (x == ".wav") return 5;
+    if (x == ".mp4") return 8;
+    return 0;
+}
+
+// a file of drop_kind dropped: Replace... of what is picked with it (the box asks the mod's name first, as the button does);
+// nothing it fits picked, a job running or no disc open - one line, nothing else changes
+void App::drop_replace(const std::string& path, int dk) {
+    const std::string what = dk == 1 ? "A model" : dk == 2 ? "A picture" : dk == 5 ? "A WAV" : dk == 10 ? "A face file" : "An MP4";
+    if (!disc_.is_open()) { status_ = what + " dropped: open the disc image first, then drop it on what it replaces"; return; }
+    if (job_) { status_ = what + " dropped: wait for the job that runs now, then drop it again"; return; }
+    if (dk == 10) { replace_start(path); return; }
+    rep_refresh(true);
+    const int k = rep_.kind;
+    const bool fit = dk == 1 ? k == 1 : dk == 2 ? ((k >= 2 && k <= 4) || k == 9) : dk == 5 ? (k >= 5 && k <= 7) : k == 8;
+    if (!fit) {
+        const char* pick = dk == 1 ? "a model" : dk == 2 ? "a texture (or a screen, an item or interface picture)"
+                                    : dk == 5 ? "a sound, a song or speech" : "a movie";
+        status_ = what + " dropped: pick " + pick + " first, then drop it to replace it";
+        return;
+    }
+    replace_start(path);
+}
+
 bool App::rep_bin(const fs::path& p) {
     std::error_code ec;
     if (!fs::exists(p, ec)) return true;
-    const std::string& probe = !rep_probe_.empty() ? rep_probe_ : mm_probe_;   // 09.11.2026 (S24): My mod's Revert too
+    std::string probe = !rep_probe_.empty() ? rep_probe_ : mm_probe_;   // 09.11.2026 (S24): My mod's Revert too
+    if (probe.empty() && !shot_path.empty())   // 25.12.2026 (S192): a scripted check of the window (ui_crawl.cpp) keeps its files with it too
+        if (const char* o = getenv("DCME_TOUR_OUT")) probe = o;
     if (probe.empty()) return to_recycle_bin(p);
     // a probe: into its own bin folder (the Recycle Bin of the person stays as it is)
     const fs::path bin = u8path(probe) / "bin";
@@ -546,13 +614,16 @@ int App::rep_drop_models(const fs::path& dir, const std::string& id, const fs::p
     return away;
 }
 
-void App::rep_after(bool build) {
+void App::rep_after(bool build, bool tex) {
     view_mods_ = true;      // the views show what the game takes now
-    tex_show_mod_ = true;
+    view_mods_ = true;   // (S187) the one Mods switch: what was put in shows
+    view_mod_key_.clear();
     tex_pics_free();        // the pictures of mods read again
+    iface_reread();         // (S140) the Interface's pictures too
     mv_scan_t_ = -100;      // the folders of mods looked at again at once
     mv_want_frame_ = frame_no;
     rep_refresh(true);
+    if (tex) tix_ask();   // 15.12.2026 (S146, the audit's O2): a texture or an Interface picture - textures\index.txt by the studio
     if (build && !job_) start_convert();
 }
 
@@ -623,6 +694,21 @@ bool App::replace_apply(const std::string& file) {
         if (!write_png(to, w, h, px.data())) err = "cannot write " + path_u8(to);
         break;
     }
+    case 9: {   // 15.12.2026 (S140): a picture of the Interface's map screen - any size, as it is (textures\ui\map\<id>.png)
+        int w = 0, h = 0, gw = 0, gh = 0;
+        std::vector<uint32_t> px, g;
+        if (!rp_picture(src, w, h, px, err)) break;
+        if (iface_game_pixels(path_u8(u8path(t.name).stem()), gw, gh, g) && gw == w && gh == h && g.size() == px.size()) {
+            bool same = true;   // as the page's "as the game's": the pixels any of the two draws
+            for (size_t i = 0; same && i < g.size(); i++)
+                if ((g[i] >> 24) || (px[i] >> 24)) same = g[i] == px[i];
+            if (same) { err = "it has the game's own pixels: nothing to replace"; break; }
+        }
+        said = strfmt(" (%dx%d)", w, h);
+        if (!rp_same(src, to) && fs::exists(to, ec) && !rep_bin(to)) { err = "cannot put away " + path_u8(to); break; }
+        if (!write_png(to, w, h, px.data())) err = "cannot write " + path_u8(to);
+        break;
+    }
     case 5: case 6: case 7: {
         std::vector<int16_t> pcm;
         int ch = 0, rate = 0;
@@ -653,10 +739,48 @@ bool App::replace_apply(const std::string& file) {
     }
     std::string rel = path_u8(to.lexically_relative(work_root()));
     const std::string msg = "Replaced: " + work_label() + "\\" + rel + said;
-    rep_after(t.build);
-    status_ = msg + (t.build ? ". The mod is being built" : ". The game takes it as it is");
-    if (t.build) rep_note_ = msg;   // said again with the build's result
+    const bool tex = t.kind == 2 || t.kind == 9;   // (S146) textures\index.txt alone: the studio lists it, no Rebuild
+    rep_after(t.build && !tex, tex);
+    status_ = msg + (tex ? ". Listing it for the game (textures\\index.txt)" : t.build ? ". The mod is being built" : ". The game takes it as it is");
+    if (t.build) rep_note_ = msg;   // said again with the build's result (S146: with the index's)
     if (!rep_probe_.empty()) rep_log_ += "  " + msg + "\n";
+    return true;
+}
+
+// 25.12.2026 (S191): the contours of a face out of the export folder, changed - into the mod next to the model's pictures; the studio lists
+// them for the game itself (textures\index.txt)
+bool App::replace_face(const std::string& file) {
+    const fs::path src = u8path(file);
+    std::vector<FaceChange> ch;
+    std::string err, folder;
+    std::error_code ec;
+    const FaceDef* f = face_of_name(src);
+    if (!f || !face_file_changes(src, ch, err)) err = path_u8(src.filename()) + ": " + (err.empty() ? "not a face file" : err);
+    else if (ch.empty()) err = path_u8(src.filename()) + " has the game's own contours: nothing to replace";
+    else if (!lib_.ready.load()) err = "the catalog of models is still being made";
+    else {
+        const std::string up = path_u8(src.parent_path().filename());   // the model's folder it lies in, else the model that wears it
+        for (const LibActor& a : lib_.actors)
+            if (upper(a.id) == upper(up)) folder = a.id;
+        if (folder.empty()) folder = face_model(disc_, lib_, *f, ch[0].costume);
+        if (folder.empty()) err = std::string("no model of this disc has the face ") + f->id;
+    }
+    const fs::path to = f ? work_root() / "characters" / u8path(folder) / u8path(std::string("face_") + f->id + ".json") : fs::path();
+    if (err.empty() && !rp_same(src, to)) {
+        fs::create_directories(to.parent_path(), ec);
+        if (fs::exists(to, ec) && !rep_bin(to)) err = "cannot put away " + path_u8(to);
+        else if (!fs::copy_file(src, to, fs::copy_options::overwrite_existing, ec)) err = "cannot write " + path_u8(to);
+    }
+    if (!err.empty()) {
+        status_ = "Replace: " + err;
+        return false;
+    }
+    std::string said;
+    for (const FaceChange& c : ch) said += (said.empty() ? "" : "; ") + strfmt("costume %d: ", c.costume) + c.parts;
+    rep_after(false, true);
+    faces_taken(f->id);   // (S192) the section Faces shows it
+    rep_note_ = "Replaced: " + work_label() + "\\characters\\" + folder + "\\" + path_u8(to.filename()) + " (" + said + ")";
+    status_ = rep_note_ + ". Listing it for the game (textures\\index.txt)";
     return true;
 }
 
@@ -677,8 +801,9 @@ void App::replace_revert() {
         }
     const std::string msg = err.empty() ? strfmt("Reverted to game: %d file(s) into the Recycle Bin, the game's own %s again", away, t.what.c_str())
                                         : "Revert to game: " + err;
-    rep_after(t.build && away > 0);
-    status_ = msg + (t.build && away > 0 ? ". The mod is being built" : "");
+    const bool tex = (t.kind == 2 || t.kind == 9) && away > 0;   // (S146) out of textures\index.txt by the studio itself
+    rep_after(t.build && away > 0 && !tex, tex);
+    status_ = msg + (tex ? ". Taking it out of textures\\index.txt" : t.build && away > 0 ? ". The mod is being built" : "");
     if (t.build && away > 0) rep_note_ = msg;
     if (!rep_probe_.empty()) rep_log_ += "  " + msg + "\n";
 }
@@ -703,15 +828,17 @@ void App::replace_probe() {
         write_text(dir / "replace_probe.txt", rep_log_);
         rep_probe_step_ = 100;
     };
-    auto settled = [&] { return !job_ && !mod_open_ && mod_after_ == MOD_NONE && !ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopup); };
+    auto settled = [&] { return !job_ && !tix_busy() && !mod_open_ && mod_after_ == MOD_NONE && !ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopup); };
     auto media_file = [&]() -> fs::path { return mv_media_.sel == sel_ && mv_media_.state == 1 ? mv_media_.file.file : fs::path(); };
-    static int waited = 0;
+    static int waited = 0, conv0 = 0;   // conv0 (S146): Rebuild mod's runs before the replace
     switch (rep_probe_step_) {
     case 0: {   // the selection, its target
-        if (!sel_.f || !lib_.ready.load() || job_ || built_ != sel_) return;
+        const bool ui_pic = !iface_pic_picked().empty();   // (S140) --select page:ui:map/<id>: an Interface picture, no file picked
+        const bool tl_pic = !sel_.f && sel_folder_ == kPageTexLib && texlib_sel().f != nullptr;   // (S142) --item tl:<owner>:<n>
+        if ((!sel_.f && !ui_pic && !tl_pic) || !lib_.ready.load() || job_ || (sel_.f && built_ != sel_)) return;
         fs::create_directories(src, ec);
         rep_refresh(true);
-        log("selection: " + sel_.f->name + strfmt(" kind %d a %d b %d", (int)sel_.k, sel_.a, sel_.b));
+        log("selection: " + (sel_.f ? sel_.f->name : sel_folder_) + strfmt(" kind %d a %d b %d", (int)sel_.k, sel_.a, sel_.b));
         log(strfmt("target: kind %d, what \"%s\", folder %s, name \"%s\", id \"%s\", build %d, have %d", rep_.kind, rep_.what.c_str(),
                    path_u8(rep_.dir).c_str(), rep_.name.c_str(), rep_.id.c_str(), rep_.build ? 1 : 0, (int)rep_.have.size()));
         if (!rep_.note.empty()) log("note: " + rep_.note);
@@ -731,9 +858,14 @@ void App::replace_probe() {
             for (auto& fc : q) o += strfmt("f %d/1 %d/2 %d/3 %d/4\n", fc[0], fc[1], fc[2], fc[3]);
             write_text(src / "cube.obj", o);
             file = src / "cube.obj";
-        } else if (rep_.kind <= 4) {   // a picture of its own size: a texture twice as big, a screen 640 x 480, an item 192 x 128
-            int w = 64, h = 64;
+        } else if (rep_.kind <= 4 || rep_.kind == 9) {   // a picture of its own size: a texture twice as big, a screen 640 x 480, an
+            int w = 64, h = 64;                           // item 192 x 128, (S140) an Interface picture twice as big
             if (rep_.kind == 2) { w = std::max(2, rep_.crop.w() * 2); h = std::max(2, rep_.crop.h() * 2); }
+            if (rep_.kind == 9) {
+                iface_pic_file(fs::path(), iface_pic_picked(), &w, &h);
+                w = std::max(2, w * 2);
+                h = std::max(2, h * 2);
+            }
             if (rep_.kind == 3) { w = 640; h = 480; }
             if (rep_.kind == 4) { w = 192; h = 128; }
             std::vector<uint32_t> px((size_t)w * h);
@@ -758,7 +890,11 @@ void App::replace_probe() {
             file = src / "movie.mp4";
         }
         log("file: " + path_u8(file));
-        replace_start(path_u8(file));
+        // 15.12.2026 (S140, the audit 15.12 Sh1): as the file dropped on the window - drop_replace checks the pick fits, then Replace...
+        conv0 = convert_n_;
+        const int dk = drop_kind(file);
+        log(strfmt("dropped: drop kind %d", dk));
+        drop_replace(path_u8(file), dk);
         if (mod_after_ == MOD_REPLACE) {   // no mod: the box asks the name - Create and replace
             log("the box asks the name of the mod (Create and replace)");
             snprintf(mod_name_, sizeof mod_name_, "%s", "Probe Replace");
@@ -774,7 +910,7 @@ void App::replace_probe() {
         waited++;
         const fs::path want = rep_.kind == 1 ? rep_.dir / u8path(rep_.id + ".obj") : rep_.dir / u8path(rep_.name);
         bool seen = true;
-        if (rep_.kind >= 5) seen = rp_same(media_file(), want);   // the view plays it (the folders looked at again)
+        if (rep_.kind >= 5 && rep_.kind <= 8) seen = rp_same(media_file(), want);   // the view plays it (the folders looked at again)
         if (rep_.kind == 1) seen = mv_leaf_e_ && rp_same(mv_leaf_e_->file, want);   // the status bar names it
         if (!seen && waited < 600) return;
         if (waited == 1) { rep_probe_wait_ = 30; return; }   // the views read it
@@ -792,6 +928,7 @@ void App::replace_probe() {
             const bool listed = read_file(work_root() / "textures" / "index.txt", b) &&
                                 std::string(b.begin(), b.end()).find(rep_.name) != std::string::npos;
             check(listed, "the build lists it (textures\\index.txt)");
+            check(convert_n_ == conv0, "no Rebuild after it: the studio listed it itself");
             int w = 0, h = 0;
             std::vector<uint32_t> px;
             std::string e;
@@ -801,7 +938,8 @@ void App::replace_probe() {
         }
         case 3: {
             Bytes b;
-            const std::string line = sel_.f->stem + "/" + rep_.name;
+            const Sel ts = !sel_.f && sel_folder_ == kPageTexLib ? texlib_sel() : sel_;   // (S147) picked on All textures too
+            const std::string line = (ts.f ? ts.f->stem : std::string("?")) + "/" + rep_.name;
             check(read_file(work_root() / "screens" / "index.txt", b) && upper(std::string(b.begin(), b.end())).find(upper(line)) != std::string::npos,
                   "the build lists the 640 x 480 picture (screens\\index.txt " + line + ")");
             break;
@@ -812,7 +950,24 @@ void App::replace_probe() {
             std::string e;
             const bool ok = rp_picture(want, w, h, px, e) && w == kItemW && h == kItemH;
             check(ok, strfmt("made %dx%d", w, h));
-            check(fs::is_regular_file(work_root() / "items" / u8path(sel_.f->name), ec), "the build made items\\" + sel_.f->name);
+            const Sel ts = !sel_.f && sel_folder_ == kPageTexLib ? texlib_sel() : sel_;   // (S147) picked on All textures too
+            const std::string fn = ts.f ? ts.f->name : std::string("?");
+            check(fs::is_regular_file(work_root() / "items" / u8path(fn), ec), "the build made items\\" + fn);
+            break;
+        }
+        case 9: {   // (S140) an Interface picture: its PNG as made, the build lists it (textures\index.txt: the game takes it)
+            int w = 0, h = 0, gw = 0, gh = 0;
+            std::vector<uint32_t> px;
+            std::string e;
+            iface_pic_file(fs::path(), iface_pic_picked(), &gw, &gh);
+            const bool ok = rp_picture(want, w, h, px, e) && w == gw * 2 && h == gh * 2;
+            check(ok, strfmt("a PNG of its size: %dx%d (the game's %dx%d)", w, h, gw, gh));
+            Bytes b;
+            const std::string line = "ui/" + path_u8(rep_.dir.filename()) + "/" + rep_.name;   // (S150) ui/map or ui/icons
+            const bool listed = read_file(work_root() / "textures" / "index.txt", b) &&
+                                std::string(b.begin(), b.end()).find(line) != std::string::npos;
+            check(listed, "the build lists it (textures\\index.txt " + line + ")");
+            check(convert_n_ == conv0, "no Rebuild after it: the studio listed it itself");
             break;
         }
         default:
@@ -899,12 +1054,13 @@ void App::replace_probe() {
             for (auto& e : fs::directory_iterator(rep_.dir, ec)) left += e.is_regular_file(ec) ? 1 : 0;
             check(left == 0, strfmt("the files the model named went with it (%d left in its folder)", left));
         }
-        if (rep_.kind >= 5) check(media_file().empty(), "the view plays the game's own");
-        if (rep_.kind == 2) {
+        if (rep_.kind >= 5 && rep_.kind <= 8) check(media_file().empty(), "the view plays the game's own");
+        if (rep_.kind == 2 || rep_.kind == 9) {   // (S140) an Interface picture too
             Bytes b;
             const bool listed = read_file(work_root() / "textures" / "index.txt", b) &&
                                 std::string(b.begin(), b.end()).find(rep_.name) != std::string::npos;
             check(!listed, "the build lists it no more");
+            check(convert_n_ == conv0, "no Rebuild after Revert either");
         }
         int in_bin = 0;
         for (auto& e : fs::directory_iterator(dir / "bin", ec)) in_bin += e.is_regular_file(ec) ? 1 : 0;

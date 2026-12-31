@@ -13,6 +13,9 @@
 #include "ui.h"
 #include "anim_packs.h"
 #include "ui_names.h"
+#include "iface_map.h"
+
+#include <set>
 
 namespace dc {
 
@@ -127,7 +130,7 @@ bool App::folder_branch(const std::string& key, const char* id, const std::strin
     return op;
 }
 
-// where a picture of an owner of tree_tex_owned goes under source: a<actor>, m<mesh>, r<room stem>
+// where a picture of an owner of Library::tex_owner goes under source: a<actor>, m<mesh>, r<room stem>
 std::string owner_dir(const Library& lib, const std::string& owner) {
     if (owner.size() < 2) return "textures";
     if (owner[0] == 'a') { const int i = atoi(owner.c_str() + 1); if (i >= 0 && i < (int)lib.actors.size()) return "characters/" + lib.actors[i].id; }
@@ -136,19 +139,24 @@ std::string owner_dir(const Library& lib, const std::string& owner) {
     return "textures";
 }
 
-// 31.10.2026: the textures of this part that the tree shows under its owner (tree_tex_owned): a picture shared with an owner
-// earlier in the tree is there. No catalog yet or no owner - all of the part
+// 31.10.2026: the textures of this part its grid shows (Library's row of its owner, the Room tab's Textures): a picture shared
+// with an owner earlier in the tree is there (Library::tex_owner). No catalog yet or no owner - all of the part
 std::vector<int> App::owned_crops(Loaded& L, const DiscFile* f, int part) {
     const auto& cr = part_crops(L, part);
-    std::string owner;
+    std::string owner, owner2;   // owner2 (S141): a room's twin
     if (lib_.ready.load()) {
         if (part >= 0 && part < 10000) {
             for (size_t i = 0; i < lib_.actors.size() && owner.empty(); i++)
                 if (lib_.actors[i].at.f == f && lib_.actors[i].at.part == part) owner = strfmt("a%d", (int)i);
         } else if (part >= 10000) {
             const int mi = part - 10000;
-            if (mi < (int)L.c.meshes.size() && L.c.meshes[mi].kind == "room") owner = "r" + f->stem;
-            else
+            if (mi < (int)L.c.meshes.size() && L.c.meshes[mi].kind == "room") {
+                owner = "r" + f->stem;
+                // 15.12.2026 (S141): a room with the body of one before it in the list (Library::rooms, twin): that body's textures
+                // are that room's - its grid shows them too (it was empty: 23 rooms of the stages 3, 5 to 9)
+                if (const LibRoom* lr = lib_.room(f))
+                    if (lr->twin) owner2 = "r" + lr->twin->stem;
+            } else
                 for (size_t i = 0; i < lib_.meshes.size() && owner.empty(); i++)
                     if (lib_.meshes[i].at.f == f && lib_.meshes[i].at.part == mi) owner = strfmt("m%d", (int)i);
         }
@@ -157,7 +165,7 @@ std::vector<int> App::owned_crops(Loaded& L, const DiscFile* f, int part) {
     for (size_t k = 0; k < cr.size(); k++) {
         if (!owner.empty()) {
             auto it = lib_.tex_owner.find(cr[k].hash);
-            if (it == lib_.tex_owner.end() || it->second != owner) continue;
+            if (it == lib_.tex_owner.end() || (it->second != owner && it->second != owner2)) continue;
         }
         v.push_back((int)k);
     }
@@ -166,6 +174,7 @@ std::vector<int> App::owned_crops(Loaded& L, const DiscFile* f, int part) {
 
 // ---------------------------------------------------------------- каталог
 void App::start_library() {
+    texlib_stop();   // 15.12.2026 (S142): All textures are the new catalog's
     if (lib_job_ && lib_job_->joinable()) lib_job_->join();
     lib_job_.reset();
     lib_.ready = false;
@@ -234,49 +243,17 @@ const std::vector<TexCrop>& App::part_crops(Loaded& L, int part) {
     return L.part_crops.emplace(part, std::move(v)).first->second;
 }
 
-void App::tree_part_textures(const DiscFile* f, int part) {
-    Loaded* L = load(f);
-    if (!L) return;
-    const auto& cr = part_crops(*L, part);
-    if (cr.empty()) return;
-    const std::string dir = tex_dir(f, part);
-    auto menu_all = [&] {   // the pictures are copied only when the menu is open (a frame must not copy megabytes)
-        if (!ImGui::BeginPopup(ctx_id("tex").c_str())) return;
-        ExportReq all;
-        all.label = T("Textures", "Текстуры");
-        for (auto& c : cr) all.textures.push_back({dir, c});
-        export_menu(all);
-        ImGui::EndPopup();
-    };
-    const bool op = branch("tex", T("Textures", "Текстуры"), strfmt("%d", (int)cr.size()), false, nullptr, true);
-    menu_all();
-    if (!op) return;
-    for (size_t i = 0; i < cr.size(); i++) {
-        Sel s{f, K_PTEX, part, (int)i};
-        const std::string id = strfmt("t%d", (int)i);
-        if (leaf(id.c_str(), strfmt("%02d", (int)i), strfmt("%dx%d", cr[i].w(), cr[i].h()), sel_ == s, true)) select(s);
-        if (ImGui::BeginPopup(ctx_id(id.c_str()).c_str())) {
-            ExportReq one;
-            one.label = cr[i].file_name();
-            one.textures.push_back({dir, cr[i]});
-            export_menu(one);
-            ImGui::EndPopup();
-        }
-    }
-    ImGui::TreePop();
-}
-
 // ---------------------------------------------------------------- персонажи
 // 06.10.2026 (игрок: «у Регины в каждом костюме повторил все её анимации… одна вещь — одно место, логично размещено»;
 // «в персонажах human — это варианты конкретных персонажей: Гейл, Кирк…»). Персонаж — один узел: модели (костюмы, варианты)
 // внутри, движения — один раз, у владельца (library.cpp own_motions), текстура — у первого по дереву (tex_owner). Движения
 // сцен, где играют вместе Регина и люди, — в комнате (её скрипт решает, кто что играет).
-static std::string char_title(const LibChar& c, const Library& lib) {
+std::string char_title(const LibChar& c, const Library& lib) {
     if (!c.en.empty()) return T(c.en.c_str(), c.ru.c_str());
     if (!c.actors.empty() && (c.kind == "prop" || c.kind == "model")) return actor_title(lib.actors[c.actors[0]]);
     return actor_label(c.kind);
 }
-static std::string model_title(const LibActor& a) {
+std::string model_title(const LibActor& a) {
     if (a.kind == "regina") {
         if (a.id.rfind("regina_costume", 0) == 0) return strfmt(g_lang == LANG_RU ? "Костюм %s" : "Costume %s", a.id.substr(14).c_str());
         return T("Main costume", "Основной костюм");
@@ -285,64 +262,6 @@ static std::string model_title(const LibActor& a) {
     if (a.var_en == "wounded") return T("Wounded", "Раненый");
     if (!a.var_en.empty()) return strfmt(g_lang == LANG_RU ? "Вариант %s" : "Variant %s", a.var_en.c_str());
     return T("Model", "Модель");
-}
-
-// текстуры, которые принадлежат этой вещи (в других местах той же картинки нет — она у первого владельца)
-void App::tree_tex_owned(const std::vector<LibTex>& tex, const std::string& owner) {
-    std::vector<const LibTex*> own;
-    for (auto& t : tex) {
-        auto it = lib_.tex_owner.find(t.hash);
-        if (it != lib_.tex_owner.end() && it->second == owner) own.push_back(&t);
-    }
-    if (own.empty()) return;
-    const std::string dir = owner_dir(lib_, owner);
-    // the picture of an owned texture (nullptr - its file does not read)
-    auto crop_of = [&](const LibTex& t, int* ci_out) -> const TexCrop* {
-        Loaded* L = load(t.f);
-        if (!L) return nullptr;
-        const auto& cr = part_crops(*L, t.part);
-        for (size_t k = 0; k < cr.size(); k++)
-            if (cr[k].hash == t.hash) { if (ci_out) *ci_out = (int)k; return &cr[k]; }
-        return nullptr;
-    };
-    // 31.10.2026: the folder picked - its grid next to the 3D view (ui_textures.cpp)
-    const Sel grid{own[0]->f, K_PTEX, own[0]->part, -1};
-    bool clicked = false;
-    const bool op = branch("tex", T("Textures", "Текстуры"), strfmt("%d", (int)own.size()), sel_ == grid, &clicked, true);
-    auto all_req = [&] {   // copies of the pictures only when asked (a frame must not copy megabytes)
-        ExportReq all;
-        all.label = T("Textures", "Текстуры");
-        for (const LibTex* t : own) if (const TexCrop* c = crop_of(*t, nullptr)) all.textures.push_back({dir, *c});
-        return all;
-    };
-    if (clicked) { select(grid); pick_req_ = all_req(); }
-    if (ImGui::BeginPopup(ctx_id("tex").c_str())) {
-        export_menu(all_req());
-        ImGui::EndPopup();
-    }
-    if (!op) return;
-    for (size_t i = 0; i < own.size(); i++) {
-        const LibTex& t = *own[i];
-        int ci = -1;
-        const TexCrop* c = crop_of(t, &ci);
-        if (!c) continue;
-        Sel s{t.f, K_PTEX, t.part, ci};
-        const std::string id = strfmt("t%d", (int)i);
-        if (leaf(id.c_str(), strfmt("%02d", (int)i), strfmt("%dx%d  %s", c->w(), c->h(), t.f->stem.c_str()), sel_ == s, true)) {
-            select(s);
-            pick_req_ = ExportReq();
-            pick_req_.label = c->file_name();
-            pick_req_.textures.push_back({dir, *c});   // into the owner's folder (the same name the export of the owner writes)
-        }
-        if (ImGui::BeginPopup(ctx_id(id.c_str()).c_str())) {
-            ExportReq one;
-            one.label = c->file_name();
-            one.textures.push_back({dir, *c});
-            export_menu(one);
-            ImGui::EndPopup();
-        }
-    }
-    ImGui::TreePop();
 }
 
 // движения (по группам наборов: общие, оружие, комнаты, переходы), показ — на модели on
@@ -441,34 +360,34 @@ ExportReq App::motions_req(const std::vector<int>& mots, int owner, const std::s
     return r;
 }
 
-// модель персонажа: меш и её текстуры (inline — единственная модель персонажа: без своего узла)
-void App::tree_model(int ai, bool inline_model) {
+// 15.12.2026 (S141, the player: "to get to each texture takes me several clicks... DOOR00 is the mesh already: I click it - the
+// mesh, and on the right the tab with its texture, that's all. One click instead of several"; "look through all these hierarchies
+// in the library, in the room's editors: where there is no need of another level - cut it"): a character, a model of it, a mesh,
+// a room - one row; a click shows it with its textures on the right (the grid its Textures showed; a click on one there - it
+// alone, Replace... then takes it; none picked - Replace... takes the model, the mesh, the room's model). Mesh, Textures and Room
+// body under them went. A row of a model, a mesh or a room's body is lit while its view is up (its grid, a texture of it, it alone)
+static bool part_shown(const Sel& s, const DiscFile* f, int part) {
+    if (!f || s.f != f) return false;
+    return ((s.k == K_PTEX || s.k == K_MODEL) && s.a == part) || (s.k == K_MESH && 10000 + s.a == part);
+}
+
+// a model of a character that has more than one (a costume, a variant)
+void App::tree_model(int ai) {
     const LibActor& a = lib_.actors[ai];
     ImGui::PushID(("a_" + a.id).c_str());
-    const Sel ms{a.at.f, K_MODEL, a.at.part, -1};
     ExportReq req;   // this one model (06.10.2026, player: "I pick only the mesh - only it goes out")
     req.label = a.id;
     req.actors.push_back(ai);
-    bool op = true;
-    if (!inline_model) {
-        bool clicked = false;
-        op = branch("n", model_title(a), places_hint(a.at, a.also.size()), sel_ == ms, &clicked, true);
-        if (clicked) { select(ms); pick_req_ = req; last_actor_ = ai; }
-        if (ImGui::BeginPopup(ctx_id("n").c_str())) { export_menu(req); ImGui::EndPopup(); }
+    if (leaf("n", model_title(a), places_hint(a.at, a.also.size()), part_shown(sel_, a.at.f, a.at.part), true)) {
+        select(Sel{a.at.f, K_PTEX, a.at.part, -1});
+        pick_req_ = req;
+        last_actor_ = ai;
     }
-    if (op) {
-        if (leaf("model", T("Mesh", "Меш"), strfmt("%d %s", a.nprims, T("triangles", "треугольников")), sel_ == ms, true)) {
-            select(ms);
-            pick_req_ = req;
-            last_actor_ = ai;
-        }
-        if (ImGui::BeginPopup(ctx_id("model").c_str())) { export_menu(req); ImGui::EndPopup(); }
-        tree_tex_owned(a.tex, strfmt("a%d", ai));
-        if (!inline_model) ImGui::TreePop();
-    }
+    if (ImGui::BeginPopup(ctx_id("n").c_str())) { export_menu(req); ImGui::EndPopup(); }
     ImGui::PopID();
 }
 
+// the character: a click - its first model; under it its models when more than one, its motions (Regina: the scenes' too)
 void App::tree_char(int ci) {
     const LibChar& c = lib_.chars[ci];
     if (c.actors.empty()) return;
@@ -482,108 +401,106 @@ void App::tree_char(int ci) {
     ExportReq req;   // the character: all its models (the motions go with the main one)
     req.label = char_title(c, lib_);
     req.actors = c.actors;
-    bool clicked = false;
-    bool op = branch("n", char_title(c, lib_), hint, sel_ == ms, &clicked, true);
-    if (clicked) { select(ms); pick_req_ = req; last_actor_ = c.actors[0]; }
+    // (S141) the motions of the rooms' scenes (Regina and people together; who plays what - the room's script) are shown on Regina:
+    // under her now, room by room (they were under each room, and a room is one row)
+    const LibActor* rg = c.kind == "regina" ? lib_.actor("regina") : nullptr;
+    std::vector<const DiscFile*> scenes;
+    if (rg)
+        for (auto& kv : lib_.scene_motions)
+            if (!kv.second.empty()) scenes.push_back(kv.first);
+    std::sort(scenes.begin(), scenes.end(), [](const DiscFile* x, const DiscFile* y) { return x->name < y->name; });
+    const bool lit = part_shown(sel_, a0.at.f, a0.at.part);
+    bool clicked = false, op = false;
+    if (c.actors.size() > 1 || !c.motions.empty() || !scenes.empty()) op = branch("n", char_title(c, lib_), hint, lit, &clicked, true);
+    else clicked = leaf("n", char_title(c, lib_), hint, lit, true);
+    if (clicked) { select(Sel{a0.at.f, K_PTEX, a0.at.part, -1}); pick_req_ = req; last_actor_ = c.actors[0]; }
     if (!anim_open_.empty() && anim_open_ == c.id && !pick_req_.count()) { select(ms); pick_req_ = req; last_actor_ = c.actors[0]; }
     if (ImGui::BeginPopup(ctx_id("n").c_str())) { export_menu(req); ImGui::EndPopup(); }
     if (op) {
-        if (c.actors.size() == 1) tree_model(c.actors[0], true);
-        else for (int ai : c.actors) tree_model(ai, false);
+        if (c.actors.size() > 1)
+            for (int ai : c.actors) tree_model(ai);
         ExportReq mreq;
         mreq.label = a0.id;
         mreq.actors.push_back(c.actors[0]);
         tree_motions(a0, c.motions, "mot", "Motions", "Движения", mreq);
+        if (!scenes.empty()) {
+            int n = 0;
+            ExportReq all;   // every room's scenes
+            all.label = "scene motions";
+            for (const DiscFile* f : scenes) {
+                n += (int)lib_.scene_motions.at(f).size();
+                all.scenes.push_back(f);
+            }
+            if (start_open_.find(",scenes,") != std::string::npos) ImGui::SetNextItemOpen(true, ImGuiCond_Once);
+            const bool sop = branch("scm", T("Scene motions", "Движения сцен"), strfmt("%d", n), false, nullptr, true);
+            if (ImGui::BeginPopup(ctx_id("scm").c_str())) { export_menu(all); ImGui::EndPopup(); }
+            if (sop) {
+                for (const DiscFile* f : scenes) {
+                    ImGui::PushID(f);
+                    ExportReq sreq;
+                    sreq.label = f->stem + ": scene motions";
+                    sreq.scenes.push_back(f);
+                    tree_motions(*rg, lib_.scene_motions.at(f), "r", f->stem.c_str(), f->stem.c_str(), sreq);
+                    ImGui::PopID();
+                }
+                ImGui::TreePop();
+            }
+        }
         ImGui::TreePop();
     }
     ImGui::PopID();
 }
 
-// неподвижный меш: оружие, оружие в руке, предмет, модель перехода
+// a still mesh: a weapon, a weapon in the hand, an item, a model of a door
 void App::tree_mesh(int i) {
     const LibMesh& m = lib_.meshes[i];
     ImGui::PushID(("m_" + m.id).c_str());
-    const Sel s{m.at.f, K_MESH, m.at.part, -1};
     ExportReq req;
     req.label = m.id;
     req.meshes.push_back(i);
-    bool clicked = false;
-    bool op = branch("n", mesh_title(m), places_hint(m.at, m.also.size()), sel_ == s, &clicked, true);
-    if (clicked) { select(s); pick_req_ = req; }
-    if (ImGui::BeginPopup(ctx_id("n").c_str())) { export_menu(req); ImGui::EndPopup(); }
-    if (op) {
-        if (leaf("mesh", T("Mesh", "Меш"), strfmt("%d %s", m.ntris, T("triangles", "треугольников")), sel_ == s, true)) {
-            select(s);
-            pick_req_ = req;
-        }
-        if (ImGui::BeginPopup(ctx_id("mesh").c_str())) { export_menu(req); ImGui::EndPopup(); }
-        tree_tex_owned(m.tex, strfmt("m%d", i));
-        ImGui::TreePop();
+    if (leaf("n", mesh_title(m), places_hint(m.at, m.also.size()), part_shown(sel_, m.at.f, 10000 + m.at.part), true)) {
+        select(Sel{m.at.f, K_PTEX, 10000 + m.at.part, -1});
+        pick_req_ = req;
     }
+    if (ImGui::BeginPopup(ctx_id("n").c_str())) { export_menu(req); ImGui::EndPopup(); }
     ImGui::PopID();
 }
 
-// комната: только своё — тело, текстуры тела, расстановка, данные (персонажи — в «Персонажах», звуки — в «Звуке»)
+// a room (the player: "in Rooms leave only that one level with the rooms' names: I click one and the room shows, its preview,
+// here in Library, and its textures on the right... I can page through the rooms"; "the switch to the Room tab on a click on the
+// room's name - not needed; from the map to the room - that one stays"): a click shows its body with its textures on the right
+// (the page of its Textures in the Room tab), Library stays; the Room tab takes the room shown when it is clicked. Its pieces,
+// display, cameras and the rest are the Room tab's (S22a, D8); the motions of its scenes are Regina's
 void App::tree_room(const DiscFile& f) {
     ImGui::PushID(&f);
-    const bool is_sel = sel_.f == &f && sel_.k == K_FILE;
     ExportReq req;   // the room: its file (body, data, the game file as is) and the motions of its scenes
     req.label = f.stem;
     req.files.push_back(&f);
     if (lib_.ready.load() && lib_.scene_motions.count(&f)) req.scenes.push_back(&f);
-    bool clicked = false;
     // 01.11.2026: a room with changes not saved - a * after its name
     auto ci = cache_.find(&f);
     const bool unsaved = ci != cache_.end() && ci->second->ed.unsaved();
-    bool op = branch("f", unsaved ? f.stem + " *" : f.stem, file_hint(f), is_sel, &clicked, true);
-    if (unsaved && ImGui::IsItemHovered()) ImGui::SetTooltip("%s", "Changes not saved (Save, Ctrl+S)");
-    if (yours_tags(f.stem)) clicked = true;   // 10.11.2026 (S37c): baked by the player - "baked", "lights", "collision" (ui_yours.cpp)
-    if (clicked) { room_open(&f); pick_req_ = req; }   // 08.11.2026 (S22a, D8): the room opens in the Room tab
-    if (ImGui::BeginPopup(ctx_id("f").c_str())) { export_menu(req); ImGui::EndPopup(); }
-    if (!op) { ImGui::PopID(); return; }
-    Loaded* L = load(&f);
-    if (!L) { ImGui::TreePop(); ImGui::PopID(); return; }
-    FileContent& c = L->c;
-    auto pick = [&](Kind k, int a, int b) { select(Sel{&f, k, a, b}); };
-    auto is = [&](Kind k, int a, int b) { return sel_ == Sel{&f, k, a, b}; };
-    // one part of the room (06.10.2026): the right-click menu of a part exports only it
-    auto part_menu = [&](const char* id, const char* part, const char* en) {
-        if (!ImGui::BeginPopup(ctx_id(id).c_str())) return;
-        ExportReq r;
-        r.label = f.stem + ": " + en;
-        r.files.push_back(&f);
-        r.room_part = part;
-        export_menu(r);
-        ImGui::EndPopup();
-    };
     const LibRoom* lr = lib_.ready.load() ? lib_.room(&f) : nullptr;
-    for (size_t i = 0; i < c.meshes.size(); i++)
-        if (c.meshes[i].kind == "room") {
-            std::string hint = strfmt("%d %s", (int)c.meshes[i].tris.size(), T("triangles", "треугольников"));
-            if (lr && lr->twin) hint += strfmt(g_lang == LANG_RU ? "  = %s" : "  = %s", lr->twin->stem.c_str());
-            const std::string mid = strfmt("m%d", (int)i);
-            if (leaf(mid.c_str(), T("Room body", "Тело комнаты"), hint, is(K_MESH, (int)i, -1), true))   // 08.11.2026 (item 23): not "Room"
-                pick(K_MESH, (int)i, -1);
-            if (lr && lr->twin && ImGui::IsItemHovered())
-                ImGui::SetTooltip("%s", strfmt(T("The same room body as %s: an edit of either goes to both",
-                                                 "То же тело комнаты, что у %s: правка одной идёт в обе"), lr->twin->stem.c_str()).c_str());
-            part_menu(mid.c_str(), "mesh", "mesh");
-            if (lr) tree_tex_owned(lr->tex, "r" + f.stem);
-        }
-    // движения сцен этой комнаты (Регина и люди вместе; кто что играет — решает скрипт) — показ на Регине
-    if (lib_.ready.load()) {
-        auto sm = lib_.scene_motions.find(&f);
-        const LibActor* rg = lib_.actor("regina");
-        if (sm != lib_.scene_motions.end() && rg) {
-            ExportReq sreq;
-            sreq.label = f.stem + ": scene motions";
-            sreq.scenes.push_back(&f);
-            tree_motions(*rg, sm->second, "scm", "Scene motions", "Движения сцен", sreq);
-        }
+    std::string hint = file_hint(f);
+    if (lr && lr->twin) hint += "  = " + lr->twin->stem;   // its body is that room's (was said on Room body)
+    bool hov = false;
+    bool clicked = leaf("f", unsaved ? f.stem + " *" : f.stem, hint, sel_.f == &f, true, &hov);
+    if (hov && unsaved) ImGui::SetTooltip("%s", "Changes not saved (Save, Ctrl+S)");
+    else if (hov && lr && lr->twin)
+        ImGui::SetTooltip("%s", strfmt(T("The same room body as %s: an edit of either goes to both",
+                                         "То же тело комнаты, что у %s: правка одной идёт в обе"), lr->twin->stem.c_str()).c_str());
+    if (yours_tags(f.stem)) clicked = true;   // 10.11.2026 (S37c): baked by the player - "baked", "lights", "collision" (ui_yours.cpp)
+    if (clicked) {
+        Loaded* L = load(&f);
+        int mi = -1;
+        for (size_t i = 0; L && i < L->c.meshes.size() && mi < 0; i++)
+            if (L->c.meshes[i].kind == "room") mi = (int)i;
+        const Sel s = mi >= 0 ? Sel{&f, K_PTEX, 10000 + mi, -1} : first_content(f);
+        if (sel_.f == &f && s != sel_) keep_view_next_ = true;   // the same room (a page of its Room tab): the camera stays
+        select(s);
+        pick_req_ = req;
     }
-    // 08.11.2026 (S22a, D8: "the room is edited in the Room tab only, Library - files"): its actors, items, pieces, doors, zones,
-    // display, collision, footsteps, cameras, texts and script are in the Room tab (room_outliner); a click on the room opens it
-    ImGui::TreePop();
+    if (ImGui::BeginPopup(ctx_id("f").c_str())) { export_menu(req); ImGui::EndPopup(); }
     ImGui::PopID();
 }
 
@@ -707,6 +624,18 @@ void App::tree() {
     ImGui::BeginChild("treelist");
     const bool ready = lib_.ready.load();
     if (!ready) ImGui::TextDisabled("%s %d / %d", T("Cataloguing the disc...", "Каталог диска..."), lib_done_.load(), lib_total_.load());
+    // 15.12.2026 (S142, the player: "all the textures in one place, click them and nothing takes me anywhere: a library of the
+    // textures by filters"): All textures - one page (ui_textures.cpp view_texlib), the first row
+    // (S147) the screens' and the items' pictures are only there now: the filter finds the row by those words too
+    if (fmatch({"textures", "All textures", "Все текстуры", "pictures", "картинки", "screens", "экраны", "items", "предметы", "icons", "иконки"})) {
+        if (leaf("alltex", "textures", T("All textures", "Все текстуры"), !sel_.f && sel_folder_ == kPageTexLib, true)) pick_folder(kPageTexLib);
+        // 15.12.2026 (S144, the player: "the right button on this textures row - export all the textures; all the weapons', all
+        // the items'"): its menu - all of them, or one filter's (ui_textures.cpp texlib_export_menu)
+        if (ImGui::BeginPopup(ctx_id("alltex").c_str())) {
+            texlib_export_menu(-1);
+            ImGui::EndPopup();
+        }
+    }
     if (ready) {
         // персонажи (library.h chars — по порядку): Регина; динозавры; люди; прочие модели со скелетом
         std::vector<int> grp[4];
@@ -743,6 +672,7 @@ void App::tree() {
             }
             ImGui::TreePop();
         }
+        tree_faces();   // 25.12.2026 (S192): the faces the mod moves (ui_faces.cpp)
         auto meshes_of = [&](const char* cat) {
             std::vector<int> v;
             for (size_t i = 0; i < lib_.meshes.size(); i++) {
@@ -785,17 +715,25 @@ void App::tree() {
             }
             ImGui::TreePop();
         }
-        auto it = meshes_of("items");
-        std::vector<const DiscFile*> pics;
-        for (auto& f : disc_.files) if (f.cat == "items" && fmatch({f.stem, "items", "предметы", "картинки"})) pics.push_back(&f);
-        ExportReq rit;
-        rit.label = "items";
-        rit.files = pics;
-        rit.meshes = it;
-        if ((!it.empty() || !pics.empty()) && section("items", "items", "Items", "Предметы", &rit)) {
-            for (auto* f : pics) tree_file(*f);
-            for (int i : it) tree_mesh(i);
-            ImGui::TreePop();
+        // 15.12.2026 (S147, the player: "instead of the whole items tab let there be one item box; all the textures of the
+        // subfolders ITEM and ITEM2 just as now in textures - why this duplicate, a section of its own for the same textures"):
+        // the items' pictures (ITEM, ITEM2 - the inventory's: the weapons, the ammo and the rest) are in All textures only (its
+        // Items filter: Replace, Revert, Export, the game takes them as before); here only the items' models - one is a row of the
+        // top level (the item box), more (another disc) a section of them
+        std::vector<int> it;
+        for (size_t i = 0; i < lib_.meshes.size(); i++) {
+            const LibMesh& m = lib_.meshes[i];
+            if (m.cat == "items" && fmatch({mesh_title(m), m.id, m.kind, m.at.f->stem, "items", "предметы"})) it.push_back((int)i);
+        }
+        if (it.size() == 1) tree_mesh(it[0]);
+        else if (!it.empty()) {
+            ExportReq rit;
+            rit.label = "items";
+            rit.meshes = it;
+            if (section("items", "items", "Items", "Предметы", &rit)) {
+                for (int i : it) tree_mesh(i);
+                ImGui::TreePop();
+            }
         }
     }
     {
@@ -837,22 +775,227 @@ void App::tree() {
         for (auto* f : v) tree_file(*f);
         ImGui::TreePop();
     };
-    plain("screens", "Screens", "Экраны");
+    // 15.12.2026 (S147, the player: "what is Video memory in screens, does the user need it, what can he replace there at all;
+    // the rest of it are screens, textures again - all of it can go, kept in textures"): no section screens - its pictures are in
+    // All textures (the Screens filter: Replace, Revert, Export, the game takes them as before); its files' video memory was a
+    // view only (Replace never took it)
     plain("movie", "Movies", "Ролики");
     if (ready) tree_sound();
-    plain("other", "Other", "Прочее");
+    // 15.12.2026 (S148, the player: "take out of Other what Tables and Texts have too; on the whole this section seems useless -
+    // is anything in it unique at all?"): no section other - the program (SLUS_009.22) and the stage files (ST1-ST9) opened the
+    // tables of Game tables (Program texts, the dinosaurs of the stage; the texts are in All texts too), DEMO1-DEMO4 the studio
+    // does not read (nothing in them to see or change)
     tree_tables();   // 08.11.2026 (S21, audit D8): the game's tables under one root (S65: no longer under their files too)
     // 31.10.2026: every text of the game on one page, CSV out and in (ui_texts.cpp)
     if (fmatch({"texts", "All texts", "Все тексты", "csv", "translation", "перевод"}) &&
         leaf("alltexts", "texts", T("All texts, CSV", "Все тексты, CSV"), sel_folder_ == kPageTexts)) {
         pick_folder(kPageTexts);
-        if (tx_loaded_ && !texts_dirty()) texts_reload();   // a room editor may have saved texts since
+        texts_fresh();   // a room editor may have saved texts since
         tx_room_.clear();   // 08.11.2026 (S22e): every text (the Room tab's Texts shows one room's)
     }
     tree_iface();   // 21.11.2026: the section Interface - the map screen's elements (ui_iface.cpp)
     // 01.11.2026 (STUDIO_REVIEW_1101 4.2.11): the rooms and their doors on one page (ui_doors.cpp); 11.11.2026 (S37r): a tab of
     // its own now (Map, Ctrl+M: left_column), not a row here
     ImGui::EndChild();
+}
+
+// 15.12.2026 (S142): a picture made smaller (a box of k x k pixels each), its longest side maxs at most
+static void tl_small(const std::vector<uint32_t>& px, int w, int h, int maxs, std::vector<uint32_t>& out, int& ow, int& oh) {
+    const int k = std::max(1, (std::max(w, h) + maxs - 1) / maxs);
+    ow = std::max(1, w / k);
+    oh = std::max(1, h / k);
+    out.assign((size_t)ow * (size_t)oh, 0);
+    for (int y = 0; y < oh; y++)
+        for (int x = 0; x < ow; x++) {
+            uint32_t s[4] = {0, 0, 0, 0};
+            uint32_t n = 0;
+            for (int j = 0; j < k; j++)
+                for (int i = 0; i < k; i++) {
+                    const int sx = x * k + i, sy = y * k + j;
+                    if (sx >= w || sy >= h) continue;
+                    const uint32_t p = px[(size_t)sy * (size_t)w + (size_t)sx];
+                    for (int c = 0; c < 4; c++) s[c] += (p >> (8 * c)) & 255u;
+                    n++;
+                }
+            uint32_t o = 0;
+            for (int c = 0; c < 4; c++) o |= (s[c] / std::max(1u, n)) << (8 * c);
+            out[(size_t)y * (size_t)ow + (size_t)x] = o;
+        }
+}
+
+// 15.12.2026 (S142): All textures' list (ui_textures.cpp view_texlib), read in the background the first time the page is up: every
+// texture once under its owner (Library::tex_owner) in Library's order - the characters, the weapons, the items and their pictures,
+// the rooms (a twin's are its first one's), the doors - then the screens' pictures (made smaller; the whole one is read when picked)
+// and the Interface's (the map screen, out of its video memory)
+void App::texlib_start() {
+    texlib_stop();
+    if (!disc_.is_open() || !lib_.ready.load()) return;
+    struct Own { int group; std::string owner, where; const DiscFile* f; int part; };
+    std::vector<Own> own;
+    auto looks = [&](const std::vector<LibTex>& tex) {   // 25.12.2026 (S192): the other looks of the model just put, with their files' names
+        const Own o = own.back();
+        for (const LibTex& t : tex)
+            if (t.f != o.f && (own.back().f != t.f || own.back().part != t.part)) own.push_back({o.group, o.owner, o.where + " (" + t.f->stem + ")", t.f, t.part});
+    };
+    for (const LibChar& c : lib_.chars)
+        for (int ai : c.actors) {
+            const LibActor& a = lib_.actors[(size_t)ai];
+            own.push_back({TL_CHARS, strfmt("a%d", ai), char_title(c, lib_) + (c.actors.size() > 1 ? ", " + model_title(a) : std::string()),
+                           a.at.f, a.at.part});
+            looks(a.tex);
+        }
+    auto meshes = [&](const char* cat, int g) {
+        for (int mi : lib_.meshes_of(cat)) {
+            const LibMesh& m = lib_.meshes[(size_t)mi];
+            own.push_back({g, strfmt("m%d", mi), mesh_title(m), m.at.f, 10000 + m.at.part});
+            looks(m.tex);
+        }
+    };
+    meshes("weapons", TL_WEAPONS);
+    meshes("items", TL_ITEMS);
+    std::vector<const LibRoom*> rs;
+    for (const LibRoom& r : lib_.rooms)
+        if (r.f && !r.tex.empty() && !r.twin) rs.push_back(&r);
+    std::sort(rs.begin(), rs.end(), [](const LibRoom* x, const LibRoom* y) { return x->f->name < y->f->name; });
+    for (const LibRoom* r : rs) own.push_back({TL_ROOMS, "r" + r->f->stem, r->f->stem, r->f, r->tex[0].part});
+    meshes("doors", TL_DOORS);
+    std::vector<const DiscFile*> pics, screens;
+    for (const DiscFile& f : disc_.files) {
+        if (f.cat == "items") pics.push_back(&f);
+        if (f.cat == "screens") screens.push_back(&f);
+    }
+    auto by_name = [](const DiscFile* x, const DiscFile* y) { return x->name < y->name; };
+    std::sort(pics.begin(), pics.end(), by_name);
+    std::sort(screens.begin(), screens.end(), by_name);
+    int nf = 0;
+    for (size_t i = 0; i < own.size(); i++) nf += i == 0 || own[i].f != own[i - 1].f;
+    tl_stop_ = false;
+    tl_done_ = 0;
+    tl_total_ = nf + (int)pics.size() + (int)screens.size() + 1;
+    tl_job_ = std::make_unique<std::thread>([this, own = std::move(own), pics, screens] {
+        std::vector<TlItem> out;
+        std::set<std::string> seen;   // each picture once
+        const DiscFile* cur = nullptr;
+        FileContent fc;
+        bool ok = false;
+        auto put3d = [&](const Own& o) {
+            if (o.f != cur) {   // the owners of one file come one after another: it is read once
+                cur = o.f;
+                fc = FileContent();
+                ok = o.f && analyze(disc_, *o.f, fc);
+                tl_done_++;
+            }
+            if (!ok) return;
+            std::vector<TexCrop> cr;
+            if (o.part >= 0 && o.part < 10000 && o.part < (int)fc.actors.size()) cr = crops_for_model(fc.vram, fc.actors[(size_t)o.part].model);
+            else if (o.part >= 10000 && o.part - 10000 < (int)fc.meshes.size()) cr = crops_for_mesh(fc.vram, fc.meshes[(size_t)(o.part - 10000)].tris);
+            for (TexCrop& c : cr) {
+                const auto it = lib_.tex_owner.find(c.hash);
+                if (it == lib_.tex_owner.end() || it->second != o.owner || !seen.insert(c.hash).second) continue;
+                TlItem t;
+                t.group = o.group;
+                t.where = o.where;
+                t.owner = o.owner;
+                t.f = o.f;
+                t.part = o.part;
+                t.label = c.file_name();
+                t.w = c.w();
+                t.h = c.h();
+                t.c = std::move(c);
+                out.push_back(std::move(t));
+            }
+        };
+        auto put_pics = [&](const DiscFile* f, int g, int maxs) {   // the pictures of a file (maxs > 0: made smaller)
+            FileContent pc;
+            tl_done_++;
+            if (!analyze(disc_, *f, pc)) return;
+            for (size_t i = 0; i < pc.images.size(); i++) {
+                const ImagePart& im = pc.images[i];
+                if (im.w <= 0 || im.h <= 0 || im.rgba.size() != (size_t)im.w * (size_t)im.h) continue;
+                TlItem t;
+                t.group = g;
+                t.where = f->stem;
+                t.f = f;
+                t.part = (int)i;
+                t.w = im.w;
+                t.h = im.h;
+                // (S150) the font's signs as the game shows them: "Handgun+Sight", not "Handgun{#70}Sight"
+                t.label = im.id >= 0 ? strfmt("%03d  ", im.id) + font_signs(item_name(im.id)) : !im.label.empty() ? im.label : im.name;
+                int tw = im.w, th = im.h;
+                if (maxs > 0 && std::max(im.w, im.h) > maxs) tl_small(im.rgba, im.w, im.h, maxs, t.c.rgba, tw, th);
+                else t.c.rgba = im.rgba;
+                t.c.u1 = tw - 1;
+                t.c.v1 = th - 1;
+                t.c.hash = strfmt("tl:%s:%d", f->stem.c_str(), (int)i);
+                out.push_back(std::move(t));
+            }
+        };
+        size_t k = 0;
+        for (; k < own.size() && own[k].group <= TL_ITEMS; k++) {
+            if (tl_stop_) return;
+            put3d(own[k]);
+        }
+        for (const DiscFile* f : pics) {
+            if (tl_stop_) return;
+            put_pics(f, TL_ITEMS, 0);
+        }
+        for (; k < own.size(); k++) {
+            if (tl_stop_) return;
+            put3d(own[k]);
+        }
+        fc = FileContent();
+        for (const DiscFile* f : screens) {
+            if (tl_stop_) return;
+            put_pics(f, TL_SCREENS, 192);
+        }
+        if (tl_stop_) return;
+        {   // the Interface: the map screen's pictures out of its video memory (iface_map.cpp)
+            Vram v;
+            RamBlock core;
+            const bool vr = ui_map_vram(disc_, v, core);
+            if (vr)
+                for (const UiTex& u : ui_map_textures()) {
+                    TlItem t;
+                    t.group = TL_UI;
+                    t.where = std::string("Map screen, ") + u.group;
+                    t.ui = u.id;
+                    t.label = u.name;
+                    t.w = u.w;
+                    t.h = u.h;
+                    ui_tex_pixels(v, u, t.c.rgba);
+                    if (u.w <= 0 || u.h <= 0 || t.c.rgba.size() != (size_t)u.w * (size_t)u.h) continue;
+                    t.c.tpage = u.tpage;
+                    t.c.clut = u.clut;
+                    t.c.u1 = u.w - 1;
+                    t.c.v1 = u.h - 1;
+                    t.c.hash = std::string("tl:ui:") + u.id;
+                    out.push_back(std::move(t));
+                }
+            // 16.12.2026 (S150, the player: "where are the icons of the weapons... the ammo, the items"): the items' icons - under
+            // Items, each by its name; picked, Replace... takes it as an Interface picture (textures\ui\icons)
+            if (vr)
+                for (const UiTex& u : ui_icon_textures()) {
+                    TlItem t;
+                    t.group = TL_ITEMS;
+                    t.where = "Item icons";
+                    t.ui = u.id;
+                    t.label = std::string(u.name) + " icon";
+                    t.w = u.w;
+                    t.h = u.h;
+                    ui_tex_pixels(v, u, t.c.rgba);
+                    if (t.c.rgba.size() != (size_t)u.w * (size_t)u.h) continue;
+                    t.c.tpage = u.tpage;
+                    t.c.clut = u.clut;
+                    t.c.u1 = u.w - 1;
+                    t.c.v1 = u.h - 1;
+                    t.c.hash = std::string("tl:ui:") + u.id;
+                    out.push_back(std::move(t));
+                }
+            tl_done_++;
+        }
+        tl_items_ = std::move(out);
+        tl_ready_ = true;
+    });
 }
 
 // 08.11.2026 (S21, audit D8: "a root node Game tables (Items, Door scenes, Keypad codes, Dinosaurs of the stage, Program texts)"):
@@ -871,7 +1014,8 @@ void App::tree_tables() {
     static const Row top[] = {{"gt_items", "Items", "", K_EXE_ITEMS, "items"},
                               {"gt_doors", "Door scenes", "doors, stairs, lifts", K_EXE_DOORS, "door_scenes"},
                               {"gt_codes", "Keypad codes", "", K_CODES, "codes"}};
-    static const Row last = {"gt_texts", "Program texts", "", K_EXE_TEXTS, ""};
+    // 16.12.2026 (S149, the player: "Program texts is a duplicate of all that is in texts - take it out of Tables too"): no row
+    // Program texts - All texts shows the same texts and edits them (the kinds Item names, Item texts, Program, System)
     auto row_in = [&](const Row& r) { return exe && fmatch({"tables", "Game tables", r.name, r.hint, exe->name}); };
     auto stage_no = [](const DiscFile* f) { return f->stem.size() > 2 ? f->stem.substr(2) : f->stem; };
     auto stage_in = [&](const DiscFile* f) {
@@ -880,7 +1024,7 @@ void App::tree_tables() {
     std::vector<const DiscFile*> shown;
     for (const DiscFile* f : stages)
         if (stage_in(f)) shown.push_back(f);
-    bool any = !shown.empty() || row_in(last);
+    bool any = !shown.empty();
     for (const Row& r : top) any = any || row_in(r);
     if (!any || !section("tables", "tables", "Game tables", "Game tables")) return;
     auto row = [&](const Row& r) {
@@ -902,7 +1046,6 @@ void App::tree_tables() {
             ImGui::TreePop();
         }
     }
-    row(last);
     ImGui::TreePop();
 }
 
@@ -915,7 +1058,7 @@ Sel App::first_content(const DiscFile& f) {
     if (!L) return s;
     const FileContent& c = L->c;
     if (f.cat == "movie") s.k = K_VIDEO;
-    else if (f.cat == "other" && upper(f.name) == "SLUS_009.22") s.k = K_EXE_TEXTS;
+    else if (f.cat == "other" && upper(f.name) == "SLUS_009.22") s.k = K_EXE_ITEMS;   // (S149) no page Program texts: Items
     else if (f.cat == "other" && f.dir == "/PSX/BIN/") s.k = K_ROSTER;
     else if (!c.meshes.empty()) { s.k = K_MESH; s.a = 0; }
     else if (!c.images.empty()) { s.k = K_IMAGE; s.a = 0; }
@@ -936,12 +1079,19 @@ void App::tree_file(const DiscFile& f) {
     // 02.11.2026 (4.2.18): a table of the file edited and not saved - a * after its name and the table's
     const bool exe_f = upper(f.name) == "SLUS_009.22";
     const bool tab_un = exe_f ? tab_unsaved("items") || tab_unsaved("door_scenes") : tab_unsaved("roster:" + f.stem);
-    bool op = branch("f", (exe_f ? f.name : f.stem) + (tab_un ? " *" : ""), file_hint(f), is_sel, &clicked, true);
-    if (tab_un && ImGui::IsItemHovered()) ImGui::SetTooltip("%s", T("Changes not saved (Save, Ctrl+S)", "Правки не сохранены (Сохранить, Ctrl+S)"));
+    // 15.12.2026 (S141, the player: "where there is no need of another level - cut it"): a file with nothing under it but what
+    // its click shows is one row - a movie (its Video was the one row under it), the program and the stage files (their tables
+    // are rows of Game tables; "Its tables: Game tables" was all under them, now the row's tip)
+    const bool one = f.cat == "movie" || (f.cat == "other" && (exe_f || f.dir == "/PSX/BIN/"));
+    bool op = false, hov = false;
+    if (one) clicked = leaf("f", (exe_f ? f.name : f.stem) + (tab_un ? " *" : ""), file_hint(f), sel_.f == &f, true, &hov);
+    else op = branch("f", (exe_f ? f.name : f.stem) + (tab_un ? " *" : ""), file_hint(f), is_sel, &clicked, true, &hov);
+    if (tab_un && hov) ImGui::SetTooltip("%s", T("Changes not saved (Save, Ctrl+S)", "Правки не сохранены (Сохранить, Ctrl+S)"));
+    else if (one && f.cat == "other" && hov) ImGui::SetTooltip("%s", "Its tables: Game tables (a click - its first one)");
     if (clicked) {
         select(first_content(f));
         pick_req_ = req;
-        if (!op) open_req_ = &f;
+        if (!op && !one) open_req_ = &f;
     }
     if (ImGui::BeginPopup(ctx_id("f").c_str())) { export_menu(req); ImGui::EndPopup(); }
     if (!op) { ImGui::PopID(); return; }
@@ -955,12 +1105,6 @@ void App::tree_file(const DiscFile& f) {
         if (leaf(id.c_str(), lbl, hint, is(k, a, -1), true)) pick(k, a, -1);
         if (ImGui::BeginPopup(ctx_id(id.c_str()).c_str())) { export_menu(req); ImGui::EndPopup(); }
     };
-    if (f.cat == "movie") {
-        fleaf("vid", T("Video", "Видео"), "", K_VIDEO, -1);
-        ImGui::TreePop();
-        ImGui::PopID();
-        return;
-    }
     for (size_t i = 0; i < c.images.size(); i++) {
         const ImagePart& im = c.images[i];
         std::string lbl = im.id >= 0 ? strfmt("%03d", im.id) : std::string(T("Picture", "Картинка"));
@@ -976,7 +1120,7 @@ void App::tree_file(const DiscFile& f) {
     }
     // 15.11.2026 (S65, the audit's A7): the game's tables are rows of Game tables only (they were here too, under the program and
     // the stage files: Texts, Items, Door scenes, Codes, Dinosaurs of the stage); a click on the file still opens its first table
-    if (f.cat == "other" && (exe_f || f.dir == "/PSX/BIN/")) ImGui::TextDisabled("%s", "Its tables: Game tables");
+    // (S141: those files are one row, the line "Its tables: Game tables" its tip)
     if (c.container && !c.uploads.empty() && (f.cat == "screens" || f.cat == "items")) {
         bool vclicked = false;
         const bool vop = branch("vr", T("Video memory", "Видеопамять"), "", is(K_VRAM, -1, -1), &vclicked, true);
@@ -1379,7 +1523,7 @@ void App::mtab_probe() {
 // Items, Placed pieces, Doors, Zones: the name of a kind opens its page (its panel: the inspector of its pick), the arrow its list; a
 // thing's row picks it in the view (Ctrl, Shift as the lists'; the removed ones and the pieces of another state dim - a click picks
 // one for Restore); the eye of a kind - its marks in the view of the other pages (dim, the one under the mouse yellow). The rest of
-// the room (Cameras, Collision, Footsteps, Display, Texts, Script, Room body) - a row opens its page. Right click on a row: its Export
+// the room (Cameras, Collision, Footsteps, Display, Texts, Script, Textures) - a row opens its page. Right click on a row: its Export
 void App::room_outliner() {
     if (sel_.f)
         if (Loaded* LS = load(sel_.f))
@@ -1418,13 +1562,7 @@ void App::room_outliner() {
         if (k != 5 && k != 6 && sel_.f == f && sel_.k == kinds[k]) open_kind = k;
     // 08.11.2026 (S22d, PLAN_43 S8): the list of the "+" of a kind - one at the floor the view's middle looks at once its page is up
     // (an enemy or an item then follows the mouse until a click); the eyes after Show only this
-    auto plus_items = [&](int kind) {
-        float at[3];
-        v3d_.target_mm(at);
-        ra_plus_ = true;
-        room_add_items(*L, kind, at, false);
-        ra_plus_ = false;
-    };
+    auto plus_items = [&](int kind) { room_plus_items(*L, kind); };
     auto eyes_changed = [&]() {
         if (open_kind >= 0 && open_kind <= 2)   // (the pages of doors and zones draw them again by themselves)
             if (Loaded* LP = load(sel_.f)) placement_lines(*LP, open_kind);
@@ -1677,7 +1815,7 @@ void App::room_outliner() {
         }
         ImGui::TreePop();
     };
-    // the pages of the room with no list of their own (Display, Texts, Script, Room body): a row opens its page; right click - its
+    // the pages of the room with no list of their own (Display, Texts, Script): a row opens its page; right click - its
     // Export. 15.11.2026 (S65, the audit's A1): Display is the first row of the tab (was the 13th, under the twelve lists)
     auto sheet = [&](const char* id, const char* en, const char* ru, Kind k, int a, int n, const char* part) {
         if (!match(en) && !match(ru)) return;
@@ -1721,9 +1859,43 @@ void App::room_outliner() {
     for (int k = 7; k <= 11; k++) layer_of(k);   // 08.11.2026 (S22c; S22g: 10 the camera collision; S32: 11 the light sources)
     if (!c.room.strings.empty()) sheet("rt", "Texts", "Тексты", K_TEXTS, -1, (int)c.room.strings.size(), "texts");
     if (!c.room.script_dir.empty()) sheet("rx", "Script", "Скрипт", K_SCRIPT, -1, -1, "script");
+    // 15.12.2026 (S140, the audit 15.12 A2; the player: "Group A"): Textures - the room's own textures, the grid of Library > Rooms
+    // > the room > Textures (it was only there, and a room opened from Library comes to this tab); a click on one, then Replace...
+    // at the top; right click - their Export. (S141: the room's body with them - Room body went: with no texture picked Replace...
+    // takes the room's model; the row is there with none of its own too; Library's row of the room shows the same page)
+    auto textures_row = [&](int part) {
+        if (!match("Textures") && !match("Текстуры")) return;
+        const std::vector<int> own = owned_crops(*L, f, part);
+        const auto& cr = part_crops(*L, part);
+        const std::string tdir = tex_dir(f, part);
+        auto all_req = [&] {
+            ExportReq r;
+            r.label = T("Textures", "Текстуры");
+            for (int k : own) r.textures.push_back({tdir, cr[(size_t)k]});
+            return r;
+        };
+        ImGui::PushID("rtx");
+        const bool on = sel_.f == f && sel_.k == K_PTEX && sel_.a == part;
+        ImGui::Indent(ImGui::GetTreeNodeToLabelSpacing());
+        if (ImGui::Selectable(T("Textures", "Текстуры"), on)) {
+            const Sel s{f, K_PTEX, part, -1};
+            if (sel_.f == f && !(s == sel_)) keep_view_next_ = true;
+            select(s);
+            pick_req_ = all_req();
+        }
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("%s", "The room with its textures: click one, then Replace... at the top\n(none clicked: Replace... takes the room's model)");
+        if (ImGui::BeginPopupContextItem("##rsx")) {
+            export_menu(all_req());
+            ImGui::EndPopup();
+        }
+        count((int)own.size());
+        ImGui::Unindent(ImGui::GetTreeNodeToLabelSpacing());
+        ImGui::PopID();
+    };
     for (size_t i = 0; i < c.meshes.size(); i++)
         if (c.meshes[i].kind == "room") {
-            sheet("rb", "Room body", "Тело комнаты", K_MESH, (int)i, -1, "mesh");
+            textures_row(10000 + (int)i);
             break;
         }
     ImGui::EndChild();

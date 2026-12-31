@@ -28,6 +28,7 @@
 #include "pieces.h"
 #include "placement.h"
 #include "script_edit.h"
+#include "roomtwin.h"
 #include "ui.h"
 #include "ui_names.h"
 
@@ -376,6 +377,47 @@ void MapRoom::at(float x, float z, float& mx, float& my) const {
     my = sy - map_interp(by, u) * 0.5f * kPx;
 }
 
+// 17.12.2026 (S166): how much of two rooms' plans coincide in their own mm (Copy lights' same rooms): of the cells of 100 mm their
+// collision's floors cover, the share both cover; the same of their walls (1: the same plan; no walls in both: 1)
+static void map_plan_iou(const MapGeo& a, const MapGeo& b, float& fl, float& wl) {
+    fl = wl = 0.f;
+    if (a.floors.empty() || b.floors.empty()) return;
+    int x0 = INT_MAX, z0 = INT_MAX, x1 = INT_MIN, z1 = INT_MIN;
+    auto grow = [&](int ax, int az, int bx, int bz) {
+        x0 = std::min(x0, std::min(ax, bx));
+        z0 = std::min(z0, std::min(az, bz));
+        x1 = std::max(x1, std::max(ax, bx));
+        z1 = std::max(z1, std::max(az, bz));
+    };
+    for (const MapGeo* g : {&a, &b}) {
+        for (const auto& f : g->floors) grow(f[0], f[1], f[2], f[3]);
+        for (const auto& w : g->walls) grow(w[0], w[1], w[2], w[3]);
+    }
+    const int c = 100;
+    const long long W = (long long)(x1 - x0) / c + 1, H = (long long)(z1 - z0) / c + 1;
+    if (W <= 0 || H <= 0 || W * H > 16000000) return;
+    std::vector<uint8_t> m((size_t)(W * H), 0);
+    auto put = [&](int ax, int az, int bx, int bz, uint8_t bit) {
+        const int i0 = (std::min(ax, bx) - x0) / c, i1 = (std::max(ax, bx) - x0) / c;
+        const int j0 = (std::min(az, bz) - z0) / c, j1 = (std::max(az, bz) - z0) / c;
+        for (int j = j0; j <= j1; j++)
+            for (int i = i0; i <= i1; i++) m[(size_t)j * (size_t)W + (size_t)i] |= bit;
+    };
+    for (const auto& f : a.floors) put(f[0], f[1], f[2], f[3], 1);
+    for (const auto& f : b.floors) put(f[0], f[1], f[2], f[3], 2);
+    for (const auto& w : a.walls) put(w[0], w[1], w[2], w[3], 4);
+    for (const auto& w : b.walls) put(w[0], w[1], w[2], w[3], 8);
+    size_t fb = 0, fa = 0, wb = 0, wa = 0;
+    for (uint8_t v : m) {
+        fb += (v & 3) == 3;
+        fa += (v & 3) != 0;
+        wb += (v & 12) == 12;
+        wa += (v & 12) != 0;
+    }
+    fl = fa ? (float)fb / (float)fa : 0.f;
+    wl = wa ? (float)wb / (float)wa : (a.walls.empty() && b.walls.empty() ? 1.f : 0.f);
+}
+
 // ---------------------------------------------------------------- the rooms put
 void App::map_layout() {
     map_rooms_.clear();
@@ -688,6 +730,35 @@ void App::map_layout() {
         rowh = std::max(rowh, y1 - y0);
         inrow++;
     }
+    // 17.12.2026 (S166): the same rooms (the lights of a floor pasted into another's) - the same plan in their own mm (of the cells
+    // of 100 mm their collision's floors cover 90 % both, of their walls' 80 %: ST114 and ST10E, one room before and after, each on
+    // its own plate), or the same bounds and camera zones (a copy on the plate of the room it copies; the surest: 3); the plans
+    // measured of rooms whose floors' boxes overlap half or more (--map-probe)
+    map_same_.clear();
+    map_same_log_.clear();
+    for (int a = 0; a < n; a++)
+        for (int b = a + 1; b < n; b++) {
+            const MapRoom& A = map_rooms_[a];
+            const MapRoom& B = map_rooms_[b];
+            const bool strict = same_room(a, b, true);
+            float fl = 0, wl = 0;
+            if (!A.geo.floors.empty() && !B.geo.floors.empty()) {
+                const double ix = std::max(0, std::min(A.box[2], B.box[2]) - std::max(A.box[0], B.box[0]));
+                const double iz = std::max(0, std::min(A.box[3], B.box[3]) - std::max(A.box[1], B.box[1]));
+                const double aa = (double)(A.box[2] - A.box[0]) * (A.box[3] - A.box[1]);
+                const double ab = (double)(B.box[2] - B.box[0]) * (B.box[3] - B.box[1]);
+                const double in = ix * iz, un = aa + ab - in;
+                if (un > 0 && in / un >= 0.5) map_plan_iou(A.geo, B.geo, fl, wl);
+            }
+            const bool plan = fl >= 0.9f && wl >= 0.8f;
+            if (strict || plan) {
+                const float k = strict ? 3.f : (fl + wl) * 0.5f;
+                map_same_[std::make_pair(A.stem, B.stem)] = k;
+                map_same_[std::make_pair(B.stem, A.stem)] = k;
+            }
+            if (strict || fl > 0.f)
+                map_same_log_ += strfmt(" %s=%s(f%.2f w%.2f%s%s)", A.stem.c_str(), B.stem.c_str(), fl, wl, strict ? " s" : "", strict || plan ? "" : " no");
+        }
     // (--map-probe) each plate's breakpoints as the game's table has them: the room's axis, the map's x4, a point once
     for (int p = 0; p < np; p++) {
         if (proom[p] < 0) continue;
@@ -781,7 +852,6 @@ void App::view_room_map() {
                   "Click a room: pick it (Ctrl: add or drop it, Ctrl+A: all, Esc: none); a double click: open it.\n"
                   "The rooms picked: drag an arrow - along it, the square - on the floor, by the step; the arrow keys, Page Up and\n"
                   "Page Down - a step; Q / E - a quarter turn left / right. Ctrl+Z / Ctrl+Y: undo / redo. The places are kept.\n"
-                  "A name on red: a room you marked Problem (Edit Mesh, by the room's name).\n"
                   "Ceilings: what is high over a room's floors shown too. The lines: the doors' joins (green: they meet, blue: within\n"
                   "0.5 m, orange: apart). Left button: turn the view. Right or middle button: move it. Wheel: zoom. Right button held\n"
                   "with W A S D (Q E down and up, Shift faster): fly. F: fit (the rooms picked, if any); a double click on nothing: fit.");
@@ -794,7 +864,8 @@ void App::view_room_map() {
                   "a short one with a name: to another block). A yellow square: a keypad - the code it takes, a click: its line.\n"
                   "Drag an arrow's head onto another room or its name: the door leads there, then pick where she arrives.\n"
                   "Baked by you: a green plate with a check - the room (Save), a gold dot - its lights, a blue dot - its collision.\n"
-                  "A red plate: a room you marked Problem (Edit Mesh, by the room's name).\n"
+                  "Ctrl+C on a room: its lights; Ctrl+V on another room: they replace its lights (baked with its light map). Ctrl+C on a\n"
+                  "floor's name or button, Ctrl+V on another floor: into its same rooms (a right click: the same).\n"
                   "Click a room or its name: open it (the mouse over a room brings up the names of all the rooms there). Wheel: zoom.\n"
                   "Right or middle button: move. Double click: fit.");
     const MapBlock* fit_to = nullptr;
@@ -814,6 +885,7 @@ void App::view_room_map() {
         else map_zoom_ = 0;
     }
     if (ImGui::IsItemHovered()) ImGui::SetTooltip(map_3d_ ? "The whole level in the view" : "The whole map in the page");
+    lxc_bar_hov_ = -1;   // 17.12.2026 (S166): the floor's button under the mouse (Ctrl+C, Ctrl+V: lights_copy_keys)
     for (int bi = 0; bi < (int)map_blocks_.size(); bi++) {   // a block a button, a new row where the row is full
         const MapBlock& b = map_blocks_[bi];
         const float w = ImGui::CalcTextSize(b.name.c_str()).x + ImGui::GetStyle().FramePadding.x * 2;
@@ -827,7 +899,17 @@ void App::view_room_map() {
         }
         if (on) ImGui::PopStyleColor();
         ImGui::PopID();
-        if (ImGui::IsItemHovered() && !b.tip.empty()) ImGui::SetTooltip("%s", b.tip.c_str());
+        if (!map_3d_ && ImGui::IsItemHovered()) {   // (S166) the lights of its rooms copied, a floor's pasted into its same rooms
+            lxc_bar_hov_ = bi;
+            ImGui::SetTooltip("%s%s%s", b.tip.c_str(), b.tip.empty() ? "" : "\n",
+                              T("Ctrl+C: the lights of its rooms; Ctrl+V: a floor's copied into its same rooms (a right click: the menu)",
+                                "Ctrl+C - свет его комнат; Ctrl+V - скопированный этаж в такие же комнаты (правая кнопка - меню)"));
+            if (ImGui::IsMouseReleased(ImGuiMouseButton_Right) && !lxc_.on) {
+                lxc_ctx_.clear();
+                lxc_ctx_blk_ = bi;
+                ImGui::OpenPopup("##mapcopyctx");
+            }
+        } else if (ImGui::IsItemHovered() && !b.tip.empty()) ImGui::SetTooltip("%s", b.tip.c_str());
     }
     if (map_3d_) {
         const float w = ImGui::CalcTextSize("Ceilings, backdrops").x + ImGui::GetFrameHeight() + ImGui::GetStyle().ItemInnerSpacing.x;
@@ -872,17 +954,18 @@ void App::view_room_map() {
                                                "\"lights\", \"collision\" or \"yours\". RoomBake: %s", yours_dir_.c_str()).c_str());
         }
     }
-    if (map_have_ && !map_busy_.load()) {   // 13.11.2026 (S56): the rooms marked Problem in Display (red on the map)
-        std::string pr;
-        int pn = 0;
-        if (set_.ui.is_object() && set_.ui.contains("problem_rooms") && set_.ui["problem_rooms"].is_array())
-            for (const json& v : set_.ui["problem_rooms"])
-                if (v.is_string()) pr += (pn++ ? ", ST" : "ST") + v.get<std::string>();
-        if (pn) {
-            const std::string s = strfmt("Problem: %d", pn);
-            if (ImGui::GetItemRectMax().x + ImGui::GetStyle().ItemSpacing.x + ImGui::CalcTextSize(s.c_str()).x < bar_x1) ImGui::SameLine();
-            ImGui::TextColored(ImVec4(1.0f, 0.45f, 0.42f, 1), "%s", s.c_str());
-            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Rooms you marked Problem (Edit Mesh, by the room's name): %s", pr.c_str());
+    if (!map_3d_ && (!lxc_line_.empty() || lxc_clip_.kind || !lxc_.done.empty())) {   // 17.12.2026 (S166): the lights copied, the last paste
+        std::string s = !lxc_line_.empty()      ? lxc_line_
+                        : lxc_clip_.kind == 1 ? strfmt(T("Copied: the lights of %s (%d, %s) - Ctrl+V on a room", "Скопирован свет %s (ламп: %d, %s) - Ctrl+V на комнате"),
+                                                       lxc_clip_.name.c_str(), (int)lxc_clip_.snap.v.size(), lxc_clip_.what.c_str())
+                        : lxc_clip_.kind == 2 ? strfmt(T("Copied: the lights of %s - Ctrl+V on a floor", "Скопирован свет: %s - Ctrl+V на этаже"), lxc_clip_.name.c_str())
+                                              : std::string();
+        if (!lxc_.done.empty()) s += (s.empty() ? "" : ";  ") + lxc_.done;
+        status(s);
+        if (!lxc_.fails.empty() && ImGui::IsItemHovered()) {
+            std::string t;
+            for (const std::string& f : lxc_.fails) t += f + "\n";
+            ImGui::SetTooltip("%s", t.c_str());
         }
     }
     if (map_have_ && !map_busy_.load() && !map_game_why_.empty()) {
@@ -1149,6 +1232,23 @@ void App::view_room_map() {
         else if (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left))
             map_zoom_ = 0;   // fit (the next frame)
     }
+    // 17.12.2026 (S166): Ctrl+C / Ctrl+V - the room under the mouse (the map's or the Map tab's row), else its floor: a floor's name
+    // or a plate of no room, its button on the bar; a right click (not a drag of the view) - the menu
+    int hov_blk = -1;
+    if (hov && hov_room >= 0) hov_blk = map_rooms_[hov_room].block;
+    else if (hov)
+        for (int bi = 0; bi < (int)map_blocks_.size() && hov_blk < 0; bi++) {
+            const MapBlock& b = map_blocks_[bi];
+            const ImVec2 a = S(b.box[0], b.box[1]), e = S(b.box[2], b.box[3]);
+            if (m.x >= a.x && m.x <= e.x && m.y >= a.y - ImGui::GetFontSize() - 4 && m.y <= e.y) hov_blk = bi;
+        }
+    else if (lxc_bar_hov_ >= 0) hov_blk = lxc_bar_hov_;
+    lights_copy_keys(hov_room, hov_blk);
+    if (hov && (hov_room >= 0 || hov_blk >= 0) && ImGui::IsMouseReleased(ImGuiMouseButton_Right) && io.MouseDragMaxDistanceSqr[ImGuiMouseButton_Right] < 16 && !lxc_.on) {
+        lxc_ctx_ = hov_room >= 0 ? map_rooms_[hov_room].stem : std::string();
+        lxc_ctx_blk_ = hov_blk;
+        ImGui::OpenPopup("##mapcopyctx");
+    }
     // draw: the canvas, the blocks' names, the plates of the game's map with no room of the disc, the rooms (the big ones first:
     // a small one over a big one stays seen) - a room on a plate: the plate and its edge (S33: no pictures); the door marks
     ImDrawList* dl = ImGui::GetWindowDrawList();
@@ -1200,13 +1300,12 @@ void App::view_room_map() {
         const bool target = dragging && i == hov_room;
         const YourBake* yb = yours_of(r.stem);
         const bool baked = yb && yb->kind[0] == 1;
-        const bool prob = room_problem(room_st(r.stem));   // 13.11.2026 (S56): marked Problem in Display - red
         // 09.11.2026 (S33, the player: "as the game shows it, without the pictures"): a room - its plate; with none - its box
         if (r.plate >= 0)
             for (const auto& pts : r.poly)
-                poly_draw(pts, prob ? IM_COL32(140, 42, 42, 255) : baked ? IM_COL32(48, 100, 62, 255) : IM_COL32(40, 58, 48, 255), 0, 0);
+                poly_draw(pts, baked ? IM_COL32(48, 100, 62, 255) : IM_COL32(40, 58, 48, 255), 0, 0);
         else
-            dl->AddRectFilled(p0, p1, prob ? IM_COL32(150, 46, 46, 255) : baked ? IM_COL32(54, 100, 70, 255) : IM_COL32(52, 58, 68, 255));
+            dl->AddRectFilled(p0, p1, baked ? IM_COL32(54, 100, 70, 255) : IM_COL32(52, 58, 68, 255));
         if (target)
             for (const auto& pts : r.poly) poly_draw(pts, IM_COL32(110, 220, 120, 50), 0, 0);
         const ImU32 edge = target ? IM_COL32(110, 220, 120, 255) : i == hov_room ? IM_COL32(220, 225, 235, 255)
@@ -1296,7 +1395,7 @@ void App::view_room_map() {
                 ubox[3] = std::max(ubox[3], tp.y + ts.y + 1);
             }
             dl->AddRectFilled(ImVec2(tp.x - 2, tp.y - 1), ImVec2(tp.x + ts.x + 2, tp.y + ts.y + 1), IM_COL32(10, 11, 14, 170), 2);
-            dl->AddText(font, fs, tp, unsaved ? IM_COL32(255, 220, 120, 255) : room_problem(room_st(r.stem)) ? IM_COL32(255, 150, 140, 255) : IM_COL32(230, 232, 236, 255), t.c_str());
+            dl->AddText(font, fs, tp, unsaved ? IM_COL32(255, 220, 120, 255) : IM_COL32(230, 232, 236, 255), t.c_str());
             name_end[i] = ImVec2(tp.x + ts.x + 2, tp.y + ts.y * 0.5f);
         }
     map_names_ = std::move(names);   // (S95) for the mouse of the next frame
@@ -1436,7 +1535,7 @@ void App::view_room_map() {
         map_press_.clear();
         if (hov_room >= 0 && map_rooms_[hov_room].stem == pressed && io.MouseDragMaxDistanceSqr[ImGuiMouseButton_Left] < 16) {
             const DiscFile* f = map_rooms_[hov_room].f;
-            room_open(f);   // as a click on it in Library - the Room tab, its page
+            room_open(f);   // the Room tab, its page (15.12.2026, S141: Library shows a room in place; the map keeps this)
             open_req_ = f;
             return;
         }
@@ -1473,6 +1572,7 @@ void App::view_room_map() {
         if (!shot_path.empty()) write_text(u8path(shot_path + ".map.txt"), rep);
         map_drop_req_.clear();
     }
+    lights_copy_window();   // 17.12.2026 (S166): the right click's menu, Ctrl+V's question, the floor's window
     if (ImGui::BeginPopup("##mapask")) {
         if (map_ask_from_ && map_ask_to_) {
             ImGui::Text("%s: the door leads to %s now", room_label(*map_ask_from_).c_str(), room_label(*map_ask_to_).c_str());
@@ -1493,6 +1593,313 @@ void App::view_room_map() {
         }
         ImGui::EndPopup();
     }
+}
+
+// ---------------------------------------------------------------- 17.12.2026 (S166) the lights of rooms copied on the map
+// (ui_lights.cpp lights_copy_tick). The player: "copy from any one room onto any other room - I just point, Ctrl+C, Ctrl+V ... and
+// a floor onto a floor at once, all the matching rooms; a room that is not there is just not copied; you know the same rooms by
+// their structure and names - this one a copy of that one with small changes." The same room (map_layout puts them in map_same_):
+// the same plan in their own mm (the floors and walls of their collision: ST114 and ST10E, one room before and after, each on its
+// own plate), or the same bounds and camera zones (as the map puts a copy on the plate of the room it copies: stages 7 to 9 on
+// rooms of floors 3, 5, 6); of two the same name's (ST303 for ST703) first
+bool App::map_same_room(const std::string& a, const std::string& b) const {
+    return map_same_rank(a, b) > 0.f;
+}
+
+float App::map_same_rank(const std::string& a, const std::string& b) const {
+    if (a == b) return 0.f;
+    auto it = map_same_.find(std::make_pair(a, b));
+    return it != map_same_.end() ? it->second : 0.f;
+}
+
+// Ctrl+C on a room: its lights as its Light sources page has them now (the clipboard keeps them so)
+void App::lights_clip_room(const std::string& stem) {
+    const MapRoom* r = nullptr;
+    for (const MapRoom& o : map_rooms_)
+        if (o.stem == stem) r = &o;
+    if (!r || !r->f) return;
+    LxClip c;
+    c.kind = 1;
+    c.name = stem;
+    c.block = r->block;
+    c.snap.from = r->f;
+    c.snap.snap = true;
+    if (!lights_room_now(*r->f, c.snap, &c.what)) {
+        lxc_line_ = strfmt(T("%s: no lights to copy", "%s: копировать нечего, ламп нет"), stem.c_str());
+        return;
+    }
+    lxc_clip_ = c;
+    lxc_line_.clear();
+    std::fprintf(stderr, "lights clip: %s, %d lights (%s)%c", stem.c_str(), (int)c.snap.v.size(), c.what.c_str(), 10);
+}
+
+// Ctrl+C on a floor (its name or a plate of no room on the map, its button on the bar): its rooms - their lights as they have them
+// when pasted
+void App::lights_clip_floor(int blk) {
+    if (blk < 0 || blk >= (int)map_blocks_.size()) return;
+    LxClip c;
+    c.kind = 2;
+    c.block = blk;
+    c.name = map_blocks_[blk].name;
+    lxc_clip_ = c;
+    lxc_line_.clear();
+    std::fprintf(stderr, "lights clip: %s%c", c.name.c_str(), 10);
+}
+
+// Ctrl+V: a room's lights into the room under the mouse (its question first), a floor's into the same rooms of the floor under it
+// (its window)
+void App::lights_paste_at(const std::string& stem, int blk) {
+    if (lxc_.on || lmb_.on || job_ != nullptr) return;
+    if (lxc_clip_.kind == 1) {
+        if (stem.empty()) lxc_line_ = T("Ctrl+V on a room pastes the lights copied", "Ctrl+V на комнате вставляет скопированный свет");
+        else if (stem == lxc_clip_.name) lxc_line_ = T("The lights copied are of this room", "Скопирован свет этой же комнаты");
+        else {
+            lxc_paste_ = stem;
+            lxc_paste_open_ = true;
+        }
+    } else if (lxc_clip_.kind == 2 && blk >= 0 && blk < (int)map_blocks_.size()) {
+        lxc_from_blk_ = lxc_clip_.block;
+        lxc_to_blk_ = blk;
+        lxc_open_ = true;
+    } else if (lxc_clip_.kind == 0)
+        lxc_line_ = T("Nothing copied: Ctrl+C on a room or a floor's name first", "Ничего не скопировано: сначала Ctrl+C на комнате или имени этажа");
+}
+
+// the keys over the map: the room under the mouse (the map's or the Map tab's row), else the floor
+void App::lights_copy_keys(int room, int blk) {
+    if (map_3d_ || lxc_.on || lmb_.on) return;
+    const ImGuiIO& io = ImGui::GetIO();
+    if (io.WantTextInput || ImGui::IsAnyItemActive() || ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId)) return;
+    const std::string stem = room >= 0 && room < (int)map_rooms_.size() ? map_rooms_[room].stem : std::string();
+    if (ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_C)) {
+        if (!stem.empty()) lights_clip_room(stem);
+        else if (blk >= 0) lights_clip_floor(blk);
+    } else if (ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_V) && (!stem.empty() || blk >= 0))
+        lights_paste_at(stem, blk);
+}
+
+// the right click's menu, Ctrl+V's question on a room, the floor's window
+void App::lights_copy_window() {
+    const ImVec4 warn(1.0f, 0.72f, 0.3f, 1.0f);
+    auto room_of = [&](const std::string& s) -> const MapRoom* {
+        for (const MapRoom& r : map_rooms_)
+            if (r.stem == s) return &r;
+        return nullptr;
+    };
+    auto own_n = [&](const MapRoom& r) -> int {   // the room's own lights as saved (-1: none), once a window
+        auto it = lxc_n_.find(r.stem);
+        if (it != lxc_n_.end()) return it->second;
+        std::vector<RoomLight> v;
+        const int n = r.f && lights_own_saved(*r.f, &v, nullptr, nullptr) ? (int)v.size() : -1;
+        lxc_n_[r.stem] = n;
+        return n;
+    };
+    auto unsaved = [&](const MapRoom& r) {
+        auto it = r.f ? cache_.find(r.f) : cache_.end();
+        return it != cache_.end() && it->second->ed.loaded && it->second->ed.dirty_lights;
+    };
+    const bool idle = !lxc_.on && !lmb_.on && job_ == nullptr;
+    if (ImGui::BeginPopup("##mapcopyctx")) {
+        if (!lxc_ctx_.empty()) {
+            ImGui::TextDisabled("%s", room_label(lxc_ctx_).c_str());
+            ImGui::BeginDisabled(!idle);
+            if (ImGui::MenuItem(T("Copy its lights###lxccopy", "Копировать его свет###lxccopy"), "Ctrl+C")) lights_clip_room(lxc_ctx_);
+            if (lxc_clip_.kind == 1) {
+                ImGui::BeginDisabled(lxc_clip_.name == lxc_ctx_);
+                if (ImGui::MenuItem(strfmt(T("Paste the lights of %s###lxcpaste1", "Вставить свет %s###lxcpaste1"), lxc_clip_.name.c_str()).c_str(), "Ctrl+V"))
+                    lights_paste_at(lxc_ctx_, lxc_ctx_blk_);
+                ImGui::EndDisabled();
+            }
+            ImGui::EndDisabled();
+        }
+        if (lxc_ctx_blk_ >= 0 && lxc_ctx_blk_ < (int)map_blocks_.size()) {
+            if (!lxc_ctx_.empty()) ImGui::Separator();
+            const std::string& bn = map_blocks_[lxc_ctx_blk_].name;
+            ImGui::BeginDisabled(!idle);
+            if (ImGui::MenuItem(strfmt(T("Copy the lights of %s (its rooms)###lxccopyfl", "Копировать свет: %s (его комнаты)###lxccopyfl"), bn.c_str()).c_str(),
+                                lxc_ctx_.empty() ? "Ctrl+C" : nullptr))
+                lights_clip_floor(lxc_ctx_blk_);
+            if (lxc_clip_.kind == 2 &&
+                ImGui::MenuItem(strfmt(T("Paste the lights of %s into %s...###lxcpastefl", "Вставить свет %s в %s...###lxcpastefl"), lxc_clip_.name.c_str(), bn.c_str()).c_str(),
+                                "Ctrl+V"))
+                lights_paste_at(std::string(), lxc_ctx_blk_);
+            ImGui::EndDisabled();
+        }
+        ImGui::EndPopup();
+    }
+
+    // Ctrl+V on a room: what goes, then Paste (Enter)
+    const char* kAsk = T("Paste lights###lxcpasteask", "Вставка света###lxcpasteask");
+    if (lxc_paste_open_) {
+        ImGui::OpenPopup(kAsk);
+        lxc_paste_open_ = false;
+        lxc_n_.clear();
+        // (S197) the same room by the map's measure, or by its walls: ST615 is ST605 with another floor plan
+        const MapRoom* to = room_of(lxc_paste_);
+        lxc_same_ = to && lxc_clip_.kind == 1 && map_same_room(lxc_clip_.name, to->stem);
+        if (!lxc_same_ && to && to->f && lxc_clip_.kind == 1 && lxc_clip_.snap.from) {
+            const Loaded* F = load(lxc_clip_.snap.from);
+            const Loaded* L = load(to->f);
+            F = load(lxc_clip_.snap.from);
+            lxc_same_ = F && L && room_twin(F->c, L->c).same();
+        }
+    }
+    ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+    if (ImGui::BeginPopupModal(kAsk, nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        const MapRoom* to = room_of(lxc_paste_);
+        const std::string& fn = lxc_clip_.name;
+        if (!to || !to->f || lxc_clip_.kind != 1) ImGui::CloseCurrentPopup();
+        else {
+            ImGui::Text(T("The lights of %s (%d, %s) into %s.", "Свет %s (ламп: %d, %s) - в %s."), room_label(fn).c_str(), (int)lxc_clip_.snap.v.size(),
+                        lxc_clip_.what.c_str(), room_label(to->stem).c_str());
+            ImGui::TextUnformatted(T("Its lamps - the game's and yours - and its look (Room look) go, these come in; then Bake lights writes\n"
+                                     "them with its light map. Undo (Ctrl+Z) in it brings its lights before back.",
+                                     "Его лампы - игровые и твои - и вид (Room look) уходят, приходят эти; потом Bake lights пишет\n"
+                                     "их с картой света. Undo (Ctrl+Z) в комнате возвращает прежний свет."));
+            if (lxc_same_)
+                ImGui::Text(T("The same room as %s: its emissive areas come too.", "Та же комната, что %s: светящиеся места тоже переходят."), fn.c_str());
+            else
+                ImGui::TextColored(warn, T("Not the same room as %s (its walls, floor plan, camera zones): the lamps stand where they\n"
+                                           "are in %s; its emissive areas stay its own.",
+                                           "Не та же комната, что %s (план пола, границы, зоны камер): лампы встанут, где они\n"
+                                           "в %s; светящиеся места остаются её."),
+                                   fn.c_str(), fn.c_str());
+            const int nt = own_n(*to);
+            if (nt >= 0) ImGui::TextColored(warn, T("It has %d lights of yours: replaced.", "В ней твоих ламп: %d, заменятся."), nt);
+            if (unsaved(*to)) ImGui::TextColored(warn, "%s", T("Its light edits not saved are replaced too.", "Её несохранённые правки света тоже заменятся."));
+            ImGui::BeginDisabled(!idle);
+            const bool ok = ImGui::Button(T("Paste###lxcpastego", "Вставить###lxcpastego")) || (idle && (ImGui::IsKeyPressed(ImGuiKey_Enter, false) || ImGui::IsKeyPressed(ImGuiKey_KeypadEnter, false)));
+            ImGui::EndDisabled();
+            ImGui::SameLine();
+            const bool no = ImGui::Button(T("Cancel###lxcpasteno", "Отмена###lxcpasteno")) || ImGui::IsKeyPressed(ImGuiKey_Escape, false);
+            if (ok) {
+                LxCopyPair p = lxc_clip_.snap;
+                p.to = to->f;
+                lights_copy_start({p});
+                ImGui::CloseCurrentPopup();
+            } else if (no) ImGui::CloseCurrentPopup();
+        }
+        ImGui::EndPopup();
+    }
+
+    // a floor's lights into the same rooms of another floor (or of itself): a target its source, of two the surer, the same name's
+    const char* kWin = T("Paste the lights of a floor###lxcopywin", "Вставка света этажа###lxcopywin");
+    if (lxc_open_) {
+        ImGui::OpenPopup(kWin);
+        lxc_open_ = false;
+        lxc_pick_.clear();
+        lxc_n_.clear();
+    }
+    ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+    if (!ImGui::BeginPopupModal(kWin, nullptr, ImGuiWindowFlags_AlwaysAutoResize)) return;
+    ImGui::TextUnformatted(T("Each room of To with the same room in From (the same floor plan and walls, or bounds and camera zones) gets\n"
+                             "the lights that room has now: its lamps - the game's and yours - and its look go, these come in, Bake\n"
+                             "lights writes them with its light map. A room with no same room there is not pasted. Undo (Ctrl+Z) in a\n"
+                             "room brings its lights before back.",
+                             "Каждая комната «Куда», у которой есть такая же в «Откуда» (тот же план пола и стен или те же границы и\n"
+                             "зоны камер), получает свет той комнаты, как он у неё сейчас: её лампы - игровые и твои - и вид уходят,\n"
+                             "приходят эти, Bake lights пишет их с картой света. Комната без такой же не трогается. Undo (Ctrl+Z) в\n"
+                             "комнате возвращает её прежний свет."));
+    ImGui::Separator();
+    auto blk_name = [&](int b) { return b >= 0 && b < (int)map_blocks_.size() ? map_blocks_[b].name : std::string(T("(a floor)", "(этаж)")); };
+    for (int side = 0; side < 2; side++) {
+        int& bk = side ? lxc_to_blk_ : lxc_from_blk_;
+        ImGui::SetNextItemWidth(220);
+        if (side) ImGui::SameLine();
+        if (ImGui::BeginCombo(side ? T("To###lxcbto", "Куда###lxcbto") : T("From###lxcbfrom", "Откуда###lxcbfrom"), blk_name(bk).c_str())) {
+            for (int b = 0; b < (int)map_blocks_.size(); b++)
+                if (ImGui::Selectable((map_blocks_[b].name + "##lxcb" + std::to_string(side) + "_" + std::to_string(b)).c_str(), b == bk)) bk = b;
+            ImGui::EndCombo();
+        }
+    }
+    struct Row { const MapRoom* from; const MapRoom* to; int nf, nt; };
+    std::vector<Row> rows;
+    std::string none;   // the rooms of From with no same room in To
+    int none_n = 0;
+    if (lxc_from_blk_ >= 0 && lxc_to_blk_ >= 0) {
+        std::set<std::string> used;
+        for (const MapRoom& o : map_rooms_) {
+            if (o.block != lxc_to_blk_) continue;
+            const MapRoom* best = nullptr;
+            float bk = 0.f;
+            for (const MapRoom& r : map_rooms_) {
+                if (r.block != lxc_from_blk_) continue;
+                float k = map_same_rank(r.stem, o.stem);
+                if (k <= 0.f) continue;
+                if (r.stem.size() > 3 && o.stem.size() > 3 && r.stem.substr(3) == o.stem.substr(3)) k += 1.f;   // the same name (ST303, ST703)
+                if (k > bk) {
+                    bk = k;
+                    best = &r;
+                }
+            }
+            if (!best) continue;
+            rows.push_back(Row{best, &o, own_n(*best), own_n(o)});
+            used.insert(best->stem);
+        }
+        std::sort(rows.begin(), rows.end(), [](const Row& a, const Row& b) { return a.from->stem != b.from->stem ? a.from->stem < b.from->stem : a.to->stem < b.to->stem; });
+        for (const MapRoom& r : map_rooms_)
+            if (r.block == lxc_from_blk_ && !used.count(r.stem)) {
+                bool any = false;
+                for (const MapRoom& o : map_rooms_) any = any || (o.block == lxc_to_blk_ && map_same_room(r.stem, o.stem));
+                if (!any) none += (none_n++ ? ", " : "") + r.stem;
+            }
+    }
+    // the rows: ticked by default where the source has lights of its own (yours); into its own floor only rooms with none of their own.
+    // A target once, no chain (a room a source and a target in one paste)
+    std::vector<LxCopyPair> go;
+    std::set<std::string> taken, srcs;
+    const bool self = lxc_from_blk_ == lxc_to_blk_;
+    if (rows.empty() && lxc_from_blk_ >= 0 && lxc_to_blk_ >= 0) ImGui::TextDisabled("%s", T("No same rooms there", "Таких же комнат там нет"));
+    if (!rows.empty()) {
+        ImGui::BeginChild("##lxcrows", ImVec2(640, std::min(380.f, 26.f * (float)rows.size() + 8.f)), true);
+        for (const Row& w : rows) {
+            const std::string key = w.from->stem + ">" + w.to->stem;
+            const bool chain = taken.count(w.from->stem) || srcs.count(w.to->stem);
+            const bool can = !taken.count(w.to->stem) && !chain;
+            auto pk = lxc_pick_.find(key);
+            bool on = can && (pk != lxc_pick_.end() ? pk->second : (w.nf >= 0 && (!self || w.nt < 0)));
+            ImGui::BeginDisabled(!can);
+            std::string lab = w.to->stem + "  <-  " + w.from->stem;
+            lab += w.nf >= 0 ? strfmt(T("  (%d lights of yours)", "  (твоих ламп: %d)"), w.nf) : std::string(T("  (the game's lights)", "  (свет игры)"));
+            if (ImGui::Checkbox((lab + "###lxcr" + key).c_str(), &on)) lxc_pick_[key] = on;
+            ImGui::EndDisabled();
+            if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+                ImGui::SetTooltip("%s  <-  %s", room_label(w.to->stem).c_str(), room_label(w.from->stem).c_str());
+            std::string note;
+            if (chain) note = T("its source or target is in a paste above", "её источник или цель уже во вставке выше");
+            else {
+                if (w.nt >= 0) note = strfmt(T("has %d lights of yours: replaced", "в ней твоих ламп: %d, заменятся"), w.nt);
+                if (unsaved(*w.to)) note += std::string(note.empty() ? "" : "; ") + T("its light edits not saved are replaced", "её несохранённые правки света заменятся");
+                if (unsaved(*w.from)) note += std::string(note.empty() ? "" : "; ") + T("the source's edits not saved come too", "несохранённые правки источника тоже переходят");
+            }
+            if (!note.empty()) {
+                ImGui::SameLine();
+                ImGui::TextDisabled("%s", note.c_str());
+            }
+            if (on) {
+                LxCopyPair p;
+                p.from = w.from->f;
+                p.to = w.to->f;
+                go.push_back(p);
+                taken.insert(w.to->stem);
+                srcs.insert(w.from->stem);
+            }
+        }
+        ImGui::EndChild();
+    }
+    if (none_n) {
+        ImGui::TextDisabled(T("Not pasted (no same room in %s): %s", "Не переносятся (нет такой же в %s): %s"), blk_name(lxc_to_blk_).c_str(), none.c_str());
+    }
+    ImGui::BeginDisabled(go.empty() || !idle);
+    const bool ok = ImGui::Button(strfmt(T("Paste into %d room%s###lxcgo", "Вставить в комнаты: %d###lxcgo"), (int)go.size(), go.size() == 1 ? "" : "s").c_str());
+    ImGui::EndDisabled();
+    ImGui::SameLine();
+    const bool no = ImGui::Button(T("Cancel###lxcno", "Отмена###lxcno")) || ImGui::IsKeyPressed(ImGuiKey_Escape, false);
+    if (ok) {
+        lights_copy_start(go);
+        ImGui::CloseCurrentPopup();
+    } else if (no) ImGui::CloseCurrentPopup();
+    ImGui::EndPopup();
 }
 
 // ---------------------------------------------------------------- checks
@@ -1579,6 +1986,19 @@ void App::map_probe() {
         log(strfmt("rooms on the disc %d, on the page %d: on their own plate %d, on the plate of the room they copy %d, not on the map %d", disc_rooms, n, own,
                    copies, map_aside_));
         if (!copy_s.empty()) log("  copies:" + copy_s);
+        {   // 17.12.2026 (S166): the same rooms (the same plan, or bounds and camera zones), every pair once; the plans measured (f the
+            // floors, w the walls; s - the same bounds and camera zones; "no" - not the same)
+            std::string same_s;
+            int same_n = 0;
+            for (size_t a = 0; a < map_rooms_.size(); a++)
+                for (size_t b = a + 1; b < map_rooms_.size(); b++)
+                    if (map_same_room(map_rooms_[a].stem, map_rooms_[b].stem)) {
+                        same_s += " " + map_rooms_[a].stem + "=" + map_rooms_[b].stem;
+                        same_n++;
+                    }
+            log(strfmt("  same rooms (Copy lights): %d pairs", same_n) + same_s);
+            log("  the plans measured:" + map_same_log_);
+        }
         if (!aside_s.empty()) log("  not on the map:" + aside_s);
         check(n == disc_rooms && n > 100, "every room of the disc is on the page (more than 100)");
         check(own >= 90, "90 rooms or more on their own plate of the game's map");

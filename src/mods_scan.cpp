@@ -29,15 +29,8 @@ uint64_t fnv(uint64_t h, const void* p, size_t n) {
 // the layers of mods in the game's order (packs.h, dc_mods.c): its own files, then the packages that are on as
 // load_order.txt lists them ("-" in front - off), the ones it does not list after them by name. 02.11.2026 (b2 fixes, finding 5):
 // the one order of the Mods manager and the game (packs.cpp pack_order: names case aside, a BOM skipped, no gap after "-")
-std::vector<std::pair<fs::path, std::string>> game_layers(const fs::path& root) {
-    std::vector<std::pair<fs::path, std::string>> out;
-    std::error_code ec;
-    if (!fs::is_directory(root, ec)) return out;
-    out.push_back({root, "mods"});
-    for (auto& p : pack_order(root))
-        if (p.second) out.push_back({root / u8path(p.first), "mods\\" + p.first});
-    return out;
-}
+// 13.12.2026 (S124): packs.cpp mods_layers - and in a game mode the studio works in, the layers the game reads in it
+std::vector<std::pair<fs::path, std::string>> game_layers(const fs::path& root) { return mods_layers(root); }
 
 // 02.11.2026 (b2 fixes, finding 1): a path from the text of a list (index.txt) without an exception - fs::u8path throws on bytes
 // that are not UTF-8 (a list saved as ANSI); false: the line is left out

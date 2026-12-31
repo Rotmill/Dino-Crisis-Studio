@@ -1,76 +1,51 @@
 // The mod packages window (10.10.2026, player: "mods as packages: each mod in its own folder, a manager in the studio - on,
-// off, order; a zip for itch.io and the like; maximally simple, no extra text"). The game reads the packages itself
+// off, order; a zip for itch.io and the like; maximally simple, no extra text"; 22.12.2026 (S187e): "neither build nor install zip is
+// needed" - a mod is its folder in mods). The game reads the packages itself
 // (dc_mods.c); here: which are on and in what order (mods\load_order.txt), which one the studio works in (Convert all and
-// the room editors write there), a new package, a zip of one and a downloaded zip back into mods.
+// the room editors write there), a new package. A folder put into mods is in the list by itself.
 #include "ui.h"
 
 #include <imgui.h>
 
 #include <cstring>   // (S108) _stricmp
 
-#include <SDL_syswm.h>
-
 #include "i18n.h"
 #include "packs.h"
 
-#ifdef _WIN32
-#include <shobjidl.h>
-#endif
-
 namespace dc {
 
-static HWND hwnd_pk(SDL_Window* w) {
-    SDL_SysWMinfo info;
-    SDL_VERSION(&info.version);
-    if (w && SDL_GetWindowWMInfo(w, &info)) return info.info.win.window;
-    return nullptr;
-}
-
-// a zip to install (open) or the zip to write (save)
-static std::string zip_dialog(SDL_Window* w, bool save, const std::string& name, const fs::path& start) {
-    std::string out;
-    IFileDialog* dlg = nullptr;
-    if (FAILED(CoCreateInstance(save ? CLSID_FileSaveDialog : CLSID_FileOpenDialog, nullptr, CLSCTX_ALL, IID_PPV_ARGS(&dlg))))
-        return out;
-    DWORD opt = 0;
-    dlg->GetOptions(&opt);
-    dlg->SetOptions(opt | FOS_FORCEFILESYSTEM | (save ? FOS_OVERWRITEPROMPT : FOS_FILEMUSTEXIST));
-    COMDLG_FILTERSPEC spec[] = {{L"Zip (*.zip)", L"*.zip"}};
-    dlg->SetFileTypes(1, spec);
-    dlg->SetDefaultExtension(L"zip");
-    dlg->SetTitle(save ? L"Build the mod as a zip" : L"Install a mod from a zip");
-    if (save && !name.empty()) dlg->SetFileName(u8path(name).wstring().c_str());
-    if (!start.empty()) {
-        IShellItem* si = nullptr;
-        if (SUCCEEDED(SHCreateItemFromParsingName(start.wstring().c_str(), nullptr, IID_PPV_ARGS(&si)))) {
-            dlg->SetFolder(si);
-            si->Release();
-        }
+// 22.12.2026 (S187e): the mods there are now, by their names and the times of mod.json and load_order.txt - a folder put into mods or taken
+// out of it by hand changes it
+static std::string mods_sig(const fs::path& mods) {
+    std::string s;
+    std::error_code ec;
+    for (auto it = fs::directory_iterator(mods, ec); !ec && it != fs::directory_iterator(); it.increment(ec)) {
+        std::error_code e2;
+        const std::string n = path_u8(it->path().filename());
+        const bool dir = it->is_directory(e2);
+        if (!dir && _stricmp(n.c_str(), "load_order.txt")) continue;
+        const auto t = fs::last_write_time(dir ? it->path() / "mod.json" : it->path(), e2);
+        if (!e2) s += n + "=" + std::to_string((long long)t.time_since_epoch().count()) + "|";
+        else if (dir && pack_folder(it->path())) s += n + "=by hand|";   // (S198) no mod.json, a mod all the same
     }
-    if (SUCCEEDED(dlg->Show(hwnd_pk(w)))) {
-        IShellItem* it = nullptr;
-        if (SUCCEEDED(dlg->GetResult(&it))) {
-            PWSTR p = nullptr;
-            if (SUCCEEDED(it->GetDisplayName(SIGDN_FILESYSPATH, &p))) {
-                out = path_u8(fs::path(p));
-                CoTaskMemFree(p);
-            }
-            it->Release();
-        }
-    }
-    dlg->Release();
-    return out;
+    return s;
 }
 
 fs::path App::work_root() const {
+    if (!mode_dir_.empty()) return mode_dir_;   // 13.12.2026 (S124): a game mode worked in (ui_modes.cpp)
+    return work_pack();
+}
+
+fs::path App::work_pack() const {   // (S182) the package under a game mode worked in: "Back to the game" goes there
     const fs::path m = mods_root();
     if (set_.work.empty()) return m;
     std::error_code ec;
     const fs::path p = m / u8path(set_.work);
-    return fs::is_regular_file(p / "mod.json", ec) ? p : m;
+    return pack_folder(p) ? p : m;
 }
 
 std::string App::work_label() const {
+    if (!mode_dir_.empty()) return "mode: " + (mode_.title.empty() ? mode_.id : mode_.title);   // (S124)
     if (set_.work.empty()) return "mods";
     const int i = packs_.find(set_.work);
     return "mods: " + (i >= 0 ? packs_.packs[(size_t)i].name : set_.work);
@@ -86,7 +61,7 @@ std::string App::work_label() const {
 // the studio's window taken again (tl_at_ = 0: what Explorer or the game's start did in mods meanwhile), another mods, base or
 // work folder (tl_key_)
 std::vector<fs::path> App::tex_layers() {
-    const std::string key = set_.mods + "\n" + set_.base + "\n" + set_.work;
+    const std::string key = set_.mods + "\n" + set_.base + "\n" + set_.work + "\n" + path_u8(mode_dir_);
     if (tl_at_ && key == tl_key_) return tex_layers_;
     tl_at_ = 1;
     tl_key_ = key;
@@ -94,27 +69,20 @@ std::vector<fs::path> App::tex_layers() {
     if (set_.mods.empty() && set_.base.empty()) return tex_layers_;
     const fs::path m = mods_root(), w = work_root();
     if (w != m) tex_layers_.push_back(w);
-    const auto order = pack_order(m);
-    for (size_t i = order.size(); i-- > 0;)
-        if (order[i].second && !(w != m && !_stricmp(order[i].first.c_str(), set_.work.c_str())))
-            tex_layers_.push_back(m / u8path(order[i].first));
-    tex_layers_.push_back(m);
+    // 13.12.2026 (S124): the game's layers turned over (packs.cpp mods_layers - in a game mode the mode's: the mode, the packages it
+    // uses, the game's own under them)
+    const auto ls = mods_layers(m);
+    auto same = [](const fs::path& a, const fs::path& b) { return !_wcsicmp(a.lexically_normal().c_str(), b.lexically_normal().c_str()); };
+    for (size_t i = ls.size(); i-- > 0;)
+        if (same(w, m) || !same(ls[i].first, w)) tex_layers_.push_back(ls[i].first);
+    if (ls.empty()) tex_layers_.push_back(m);
     return tex_layers_;
-}
-
-// Build .zip... of a package (the packs window, My mod): where the zip goes, then the check (zip_check_popup builds it)
-void App::pack_zip_ask(int wi) {
-    if (wi < 0 || wi >= (int)packs_.packs.size()) return;
-    const ModPack& p = packs_.packs[(size_t)wi];
-    std::string base = p.name.empty() ? p.dir : p.name;
-    if (!p.version.empty()) base += " " + p.version;
-    for (char& c : base) if (strchr("<>:\"/\\|?*", c)) c = '_';
-    const std::string z = zip_dialog(win_, true, base + ".zip", mods_root().parent_path());
-    if (!z.empty()) start_zip_check(p.dir, z);   // 31.10.2026: checked first, the box below builds it (zip_check_popup)
 }
 
 void App::packs_rescan() {
     packs_.scan(mods_root());
+    packs_sig_ = mods_sig(mods_root());
+    packs_look_ = SDL_GetTicks();
     tl_at_ = 0;   // (S108) the views look at the folders of mods again
     door_in_stale();   // 01.11.2026: the rooms the game reads may be others (Test in game's doors)
     // 08.11.2026: the merged rooms are not a package to work in (Merge makes them again)
@@ -160,32 +128,57 @@ static bool conflict_merged(const MergePlan& mp, const std::string& line) {
     return false;
 }
 
-void App::win_packs() {
+// 22.12.2026 (S187, the audit: "the menu Mod, Mod packages and My mod repeat New, Build .zip, Open folder ... one window Mods: the packages,
+// what it changes, the build"; the player: "what to merge - I agree with all you propose"): on the left the packages in the game's
+// order (on, off, up, down, the one worked in) and what makes a new one; on the right the one worked in - its card, Rebuild,
+// its folder, and what it changes in the game, each change with Show and Remove (ui_mymod.cpp mm_changes)
+void App::win_mods() {
     if (packs_.mods != mods_root()) packs_rescan();
-    win_keep("packs", ImVec2(660, 470));   // 30.11.2026 (S94): the size the player dragged it to
+    else if (SDL_GetTicks() - packs_look_ > 1000) {   // (S187e) a mod put into the folder while the window is open
+        packs_look_ = SDL_GetTicks();
+        if (mods_sig(mods_root()) != packs_sig_) packs_rescan();
+    }
+    win_keep("mods", ImVec2(1040, 660));   // 30.11.2026 (S94): the size the player dragged it to
     ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
-    if (!ImGui::Begin(T("Mod packages", "Пакеты модов"), &show_packs_, ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoSavedSettings)) {
+    if (!ImGui::Begin("Mods###mods", &show_packs_, ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoSavedSettings)) {
         ImGui::End();
         return;
     }
-    win_kept("packs");
-    const float fh = ImGui::GetFrameHeight();
+    win_esc(show_packs_);
+    win_kept("mods");
+    // 13.12.2026 (S127, GitHub issue 39): the game does not read this mods folder (or packages in it lie too deep) - said first
+    if (const ModsRead& mr = mods_read(); mr.st) {
+        ImGui::TextColored(ImVec4(0.95f, 0.62f, 0.30f, 1), "%s", mr.line.c_str());
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", mr.tip.c_str());
+        ImGui::SameLine();
+        if (ImGui::SmallButton("Game and folders...")) folders_open();
+    }
+    const ImGuiStyle& st = ImGui::GetStyle();
+    const float fh = ImGui::GetFrameHeight(), row = fh + st.ItemSpacing.y;
     const ImVec4 dim(0.62f, 0.62f, 0.62f, 1);
     const ImVec4 warn(0.95f, 0.62f, 0.30f, 1);
+    const ImVec4 gold(1.0f, 0.85f, 0.3f, 1);
+    int wi = packs_.find(set_.work);
+    // ---------------- the left: the packages
+    ImGui::BeginChild("##modsl", ImVec2(std::clamp(ImGui::GetContentRegionAvail().x * 0.42f, 300.0f, 560.0f), 0));
+    ImGui::TextColored(dim, "%s", "The game takes every mod that is on. The lower one wins");
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("%s\n%s", path_u8(mods_root()).c_str(), "A mod is a folder here: put one in, and it is in the list, on, below the others");
     // the list: the own files of mods first (always on), then the packages in the game's order
-    const float list_h = ImGui::GetContentRegionAvail().y - fh * (merge_plan_.rooms.empty() ? 5.6f : 6.8f);
+    const float list_h = ImGui::GetContentRegionAvail().y - row * (merge_plan_.rooms.empty() ? 2.0f : 3.0f) - (packs_msg_.empty() ? 0.0f : ImGui::GetTextLineHeightWithSpacing() * 2);
     ImGui::BeginChild("##packs", ImVec2(0, std::max(fh * 4, list_h)), ImGuiChildFlags_Borders);
     if (ImGui::BeginTable("##pt", 5, ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingFixedFit)) {
         ImGui::TableSetupColumn("on", ImGuiTableColumnFlags_WidthFixed, fh + 4);
         ImGui::TableSetupColumn("name", ImGuiTableColumnFlags_WidthStretch);
-        ImGui::TableSetupColumn("files", ImGuiTableColumnFlags_WidthFixed, 80);
+        ImGui::TableSetupColumn("files", ImGuiTableColumnFlags_WidthFixed, 44);
         ImGui::TableSetupColumn("order", ImGuiTableColumnFlags_WidthFixed, fh * 2 + 8);
         ImGui::TableSetupColumn("conf", ImGuiTableColumnFlags_WidthFixed, 44);
         // the mods folder itself
         ImGui::TableNextRow();
         ImGui::TableSetColumnIndex(1);
-        if (ImGui::Selectable(T("mods (own files)", "mods (свои файлы)"), set_.work.empty(), ImGuiSelectableFlags_SpanAllColumns)) {
-            if (!set_.work.empty()) { set_.work.clear(); work_changed(); }
+        if (ImGui::Selectable(T("mods (own files)", "mods (свои файлы)"), set_.work.empty() && !mode_on(), ImGuiSelectableFlags_SpanAllColumns) && !switch_stop(mods_root())) {
+            if (mode_on()) { set_.work.clear(); mode_set(fs::path()); }   // 13.12.2026 (S124): out of the game mode
+            else if (!set_.work.empty()) { set_.work.clear(); work_changed(); }
             save_settings();
         }
         if (ImGui::IsItemHovered())
@@ -201,9 +194,23 @@ void App::win_packs() {
             ImGui::PushID((int)i);
             ImGui::TableNextRow();
             ImGui::TableSetColumnIndex(0);
-            if (checkbox("##on", &p.on)) order_dirty = true;
-            if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", p.on ? T("On", "Включён") : T("Off", "Выключен"));
+            if (p.mode) {   // 13.12.2026 (S124): a game mode - a layer only in its mode (MODES_SPEC 1), never on for the game
+                ImGui::TextColored(ImVec4(0.95f, 0.75f, 0.35f, 1), "mode");
+                if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", "A game mode: the game reads it only when the mode is chosen in its menu");
+            } else if (checkbox("##on", &p.on)) order_dirty = true;
+            if (!p.mode && ImGui::IsItemHovered()) ImGui::SetTooltip("%s", p.on ? T("On", "Включён") : T("Off", "Выключен"));
             ImGui::TableSetColumnIndex(1);
+            if (p.mode) {   // (S124) clicked: the studio works in the mode (Mod > Game modes... does the same)
+                const fs::path md = mods_root() / u8path(p.dir);
+                const bool now = mode_on() && !_wcsicmp(md.lexically_normal().c_str(), mode_dir_.lexically_normal().c_str());
+                const std::string ml = p.name + "   (game mode " + (p.mode_title.empty() ? p.dir : p.mode_title) + ")";
+                if (ImGui::Selectable(ml.c_str(), now, ImGuiSelectableFlags_AllowOverlap) && !now && !switch_stop(md)) mode_set(md);
+                if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", "Click: work in this game mode - everything you save goes into it");
+                ImGui::TableSetColumnIndex(2);
+                ImGui::TextColored(dim, "%d", p.files);
+                ImGui::PopID();
+                continue;
+            }
             if (p.merged) {   // 08.11.2026 (review item 24): made by Merge rooms - always last, not a package to work in
                 ImGui::TextColored(p.on ? ImVec4(0.55f, 0.80f, 0.95f, 1) : dim, "%s", T("Merged rooms", "Слитые комнаты"));
                 if (ImGui::IsItemHovered()) {
@@ -226,15 +233,30 @@ void App::win_packs() {
             }
             std::string label = p.name;
             if (!p.version.empty()) label += "   " + p.version;
+            // 16.12.2026 (S158): the disc its game files were built on (mod.json "made_on") - another version than the open disc: said
+            const bool other_disc = !p.made_on.empty() && !disc_.version_id.empty() && p.made_on != disc_.version_id;
+            if (other_disc) label += "   [" + p.made_on + "]";
             if (!p.on) ImGui::PushStyleColor(ImGuiCol_Text, dim);
-            if (ImGui::Selectable(label.c_str(), set_.work == p.dir, ImGuiSelectableFlags_AllowOverlap)) {
-                if (set_.work != p.dir) { set_.work = p.dir; work_changed(); }   // 01.11.2026: the rooms show that package
+            if (ImGui::Selectable(label.c_str(), set_.work == p.dir && !mode_on(), ImGuiSelectableFlags_AllowOverlap) && !switch_stop(mods_root() / u8path(p.dir))) {
+                if (mode_on()) { set_.work = p.dir; mode_set(fs::path()); }   // 13.12.2026 (S124): out of the game mode, into the package
+                else if (set_.work != p.dir) { set_.work = p.dir; work_changed(); }   // 01.11.2026: the rooms show that package
                 save_settings();
             }
             if (!p.on) ImGui::PopStyleColor();
-            if (ImGui::IsItemHovered() && (!p.author.empty() || !p.description.empty()))
-                ImGui::SetTooltip("%s%s%s", p.author.c_str(), (!p.author.empty() && !p.description.empty()) ? "\n" : "",
-                                  p.description.c_str());
+            if (ImGui::IsItemHovered() && (!p.author.empty() || !p.description.empty() || !p.made_on.empty() || p.by_hand)) {
+                ImGui::BeginTooltip();
+                if (p.by_hand) ImGui::TextUnformatted("A folder put in by hand, with no mod.json: the game takes it all the same");   // (S198)
+                if (!p.author.empty()) ImGui::TextUnformatted(p.author.c_str());
+                if (!p.description.empty()) ImGui::TextUnformatted(p.description.c_str());
+                if (!p.made_on.empty()) {   // (S158)
+                    const std::string nm = p.made_on_name.empty() ? p.made_on : p.made_on_name;
+                    ImGui::TextColored(other_disc ? warn : dim, "%s %s", T("Built on:", "Собран на:"), nm.c_str());
+                    if (other_disc)
+                        ImGui::TextColored(warn, "%s", T("The open disc is another version: Save builds its rooms and game files again on this disc's",
+                                                         "Открыт диск другой версии: Save соберёт комнаты и файлы игры пакета заново на файлах этого диска"));
+                }
+                ImGui::EndTooltip();
+            }
             ImGui::TableSetColumnIndex(2);
             ImGui::TextColored(dim, "%d", p.files);
             ImGui::TableSetColumnIndex(3);
@@ -346,9 +368,42 @@ void App::win_packs() {
             }
         }
     }
-    // the package the studio works in: its card
-    const int wi = packs_.find(set_.work);
-    if (wi >= 0) {
+    // a new one, an HD pack, the game's modes
+    const float x_max = ImGui::GetCursorScreenPos().x + ImGui::GetContentRegionAvail().x;
+    auto next = [&](const char* label) {   // on the row while it fits
+        if (ImGui::GetItemRectMax().x + st.ItemSpacing.x + ImGui::CalcTextSize(label).x + st.FramePadding.x * 2 <= x_max) ImGui::SameLine();
+    };
+    if (ImGui::Button("New...")) mod_new();   // 08.11.2026 (S20, D1)
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", "A mod of your own: name it, and everything you save goes into it");
+    next("Import HD pack...");
+    // 15.12.2026 (S140, the audit 15.12 A3): an HD pack from here too (it was only over the textures' grid): its folder or its
+    // archive into the package Third-Party Texture Packs, then the build (as one dropped on the window)
+    ImGui::BeginDisabled(job_ != nullptr || !lib_.ready.load());
+    if (ImGui::Button("Import HD pack...")) ImGui::OpenPopup("modshd");
+    ImGui::EndDisabled();
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+        ImGui::SetTooltip("%s", "Textures of the whole game from an HD pack (a folder or an archive) into the package Third-Party Texture Packs");
+    if (ImGui::BeginPopup("modshd")) {
+        hd_pack_items();
+        ImGui::EndPopup();
+    }
+    next("Game modes...");
+    if (ImGui::Button("Game modes...")) { modes_scan(); show_modes_ = true; }   // 13.12.2026 (S124, MODES_SPEC 11 S1)
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("%s", "Lines of the game's menu under EASY / NORMAL: make one, name it, work in it - every room set up for it");
+    if (!packs_msg_.empty()) {
+        ImGui::PushTextWrapPos(0);
+        ImGui::TextColored(warn, "%s", packs_msg_.c_str());
+        ImGui::PopTextWrapPos();
+    }
+    ImGui::EndChild();
+    ImGui::SameLine();
+    wi = packs_.find(set_.work);   // (S187, the review) the list may be read anew by now
+    // ---------------- the right: the one worked in
+    ImGui::BeginChild("##modsr", ImVec2(0, 0));
+    ImGui::TextColored(gold, "%s", mode_on() ? ("Game mode: " + (mode_.title.empty() ? mode_.id : mode_.title)).c_str() : wi >= 0 ? "What you save goes into this mod" : "What you save goes into the mods folder itself");
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", path_u8(work_root()).c_str());
+    if (wi >= 0 && !mode_on()) {
         ModPack& p = packs_.packs[(size_t)wi];
         static char nm[128], ver[32], au[96], ds[512];
         static std::string for_dir;
@@ -377,156 +432,37 @@ void App::win_packs() {
             p.name = nm; p.version = ver; p.author = au; p.description = ds;
             std::string err;
             if (!pack_save_info(packs_.mods, p, err)) packs_msg_ = err;
+            else p.by_hand = false;
+            packs_sig_ = mods_sig(mods_root());   // its own change: the list is as it is
         }
-    } else {
-        ImGui::Dummy(ImVec2(0, fh * 0.5f));
-        ImGui::TextColored(dim, "%s", T("The studio saves into the highlighted line: Save and Rebuild mod.",
-                                       "Студия пишет в выделенную строку: Save и Rebuild mod."));
-        ImGui::Dummy(ImVec2(0, fh * 2.0f));
+    } else if (!mode_on())
+        ImGui::TextColored(dim, "%s", "The packages go on top of it. A mod of your own: New, or a click on a package");
+    // Rebuild: 01.11.2026: what the editors show is what the game gets; (S182) all of it saved, else no build
+    ImGui::BeginDisabled(job_ != nullptr);
+    if (ImGui::Button("Rebuild###modsrb") && !mod_ask(MOD_REBUILD)) {   // S20: no mod - its name first
+        if (save_all(false) >= 0) start_convert();
     }
-    // buttons
-    ImGui::Separator();
-    if (ImGui::Button(T("New", "Новый"))) { new_pack_name_[0] = 0; ImGui::OpenPopup("##newpack"); }
-    if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", T("A new empty package; the studio works in it", "Новый пустой пакет; студия работает в нём"));
-    ImGui::SameLine();
-    if (ImGui::Button(T("Install .zip...", "Установить .zip..."))) {
-        const std::string z = zip_dialog(win_, false, "", fs::path());
-        if (!z.empty()) {
-            std::string dir, err;
-            bool exists = false;
-            if (pack_install_zip(u8path(z), mods_root(), false, dir, exists, err)) {
-                packs_rescan();
-                packs_order_changed();
-                packs_msg_ = std::string(T("Installed: ", "Установлен: ")) + dir;
-            } else if (exists) {
-                ask_replace_zip_ = z;
-                ask_replace_dir_ = dir;
-                ImGui::OpenPopup("##replace");
-            } else packs_msg_ = err;
-        }
-    }
-    ImGui::SameLine();
-    ImGui::BeginDisabled(wi < 0 || job_ != nullptr || !lib_.ready.load());
-    if (ImGui::Button(T("Build .zip...", "Собрать .zip..."))) pack_zip_ask(wi);
     ImGui::EndDisabled();
+    // 08.11.2026 (audit: "Convert all - what into what?"): what it builds and from where
     if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
-        ImGui::SetTooltip("%s", T("The highlighted package as a zip: unpacked into mods, it is a package again. It is checked first",
-                                  "Выделенный пакет в zip: распакованный в mods, он снова пакет. Сначала он проверяется"));
+        ImGui::SetTooltip("%s", strfmt("Builds the game's files again from every change in %s and checks them.\n"
+                                       "Save does it for what it saves; changes not saved yet are saved first.\n"
+                                       "Textures need no rebuild: the studio updates textures\\index.txt by itself (Replace,\n"
+                                       "Remove, and when you come back to its window after a PNG was edited elsewhere);\n"
+                                       "for them this is a repair.",
+                                       work_label().c_str()).c_str());
     ImGui::SameLine();
     if (ImGui::Button(T("Open folder", "Открыть папку"))) {
         std::error_code ec;
         fs::create_directories(work_root(), ec);
         open_in_explorer(work_root());
     }
-    if (!packs_msg_.empty()) {
-        ImGui::SameLine();
-        ImGui::TextColored(warn, "%s", packs_msg_.c_str());
-    }
-    zip_check_popup();
-    // a new package: its name
-    if (ImGui::BeginPopup("##newpack")) {
-        ImGui::TextUnformatted(T("Name", "Имя"));
-        ImGui::SetNextItemWidth(320);
-        if (ImGui::IsWindowAppearing()) ImGui::SetKeyboardFocusHere();
-        const bool enter = ImGui::InputText("##nn", new_pack_name_, sizeof new_pack_name_, ImGuiInputTextFlags_EnterReturnsTrue);
-        if ((ImGui::Button(T("Create", "Создать")) || enter) && new_pack_name_[0]) {
-            std::string dir, err;
-            if (pack_create(mods_root(), new_pack_name_, dir, err)) {
-                packs_rescan();
-                packs_order_changed();
-                set_.work = dir;
-                work_changed();   // 01.11.2026: an empty package - the rooms show the game's (changes not saved stay)
-                save_settings();
-                packs_msg_.clear();
-            } else packs_msg_ = err;
-            ImGui::CloseCurrentPopup();
-        }
-        ImGui::EndPopup();
-    }
-    if (ImGui::BeginPopup("##replace")) {
-        ImGui::Text(T("%s is in mods already. Replace it?", "%s уже есть в mods. Заменить?"), ask_replace_dir_.c_str());
-        if (ImGui::Button(T("Replace", "Заменить"))) {
-            std::string dir, err;
-            bool exists = false;
-            if (pack_install_zip(u8path(ask_replace_zip_), mods_root(), true, dir, exists, err)) {
-                packs_rescan();
-                packs_order_changed();
-                packs_msg_ = std::string(T("Installed: ", "Установлен: ")) + dir;
-            } else packs_msg_ = err;
-            ImGui::CloseCurrentPopup();
-        }
-        ImGui::SameLine();
-        if (ImGui::Button(T("Cancel", "Отмена"))) ImGui::CloseCurrentPopup();
-        ImGui::EndPopup();
-    }
+    if (ImGui::IsItemHovered())   // (S187e) how a mod goes to another player
+        ImGui::SetTooltip("%s%s", path_u8(work_root()).c_str(), wi >= 0 && !mode_on() ? "\nThe whole mod is this folder: copied into the mods folder of a game, it works there" : "");
+    ImGui::Separator();
+    mm_changes();
+    ImGui::EndChild();
     ImGui::End();
-}
-
-// 31.10.2026: the package checked before its zip (start_zip_check, modcheck.h): what is in it, the errors, what may stay out
-void App::zip_check_popup() {
-    if (zip_check_open_) {
-        ImGui::OpenPopup("###zipcheck");
-        zip_check_open_ = false;
-    }
-    ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
-    if (!ImGui::BeginPopupModal(strfmt("%s###zipcheck", T("Build .zip", "Собрать .zip")).c_str(), nullptr,
-                                ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings))
-        return;
-    if (job_) {   // a job started under the box (a pack dropped on the window): the report is being written anew
-        ImGui::CloseCurrentPopup();
-        ImGui::EndPopup();
-        return;
-    }
-    const ImVec4 warn(0.95f, 0.62f, 0.30f, 1);
-    ImGui::TextUnformatted(zip_out_.c_str());
-    ImGui::Text(T("%s: %d files, %s", "%s: файлов %d, %s"), zip_dir_.c_str(), chk_.files, human_bytes(chk_.bytes).c_str());
-    if (chk_.errors) ImGui::TextColored(warn, T("Errors: %d - in the report below", "Ошибок: %d - в отчёте ниже"), chk_.errors);
-    else ImGui::TextUnformatted(T("No errors", "Ошибок нет"));
-    ImGui::BeginDisabled(!chk_.game);
-    checkbox(strfmt(T("Leave out the game's own files: %d (%s)", "Не класть файлы самой игры: %d (%s)"), chk_.game,
-                           human_bytes(chk_.game_bytes).c_str()).c_str(), &zip_drop_game_);
-    ImGui::EndDisabled();
-    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
-        ImGui::SetTooltip("%s", T("Copies of the disc's files, untouched exports, textures and pictures with the game's own pixels: every "
-                                  "player has them, the game does not need them from a mod",
-                                  "Копии файлов диска, нетронутые выгрузки, текстуры и картинки с пикселями самой игры: они есть у "
-                                  "каждого игрока, из мода игре не нужны"));
-    ImGui::BeginDisabled(!chk_.junk);
-    checkbox(strfmt(T("Leave out junk: %d (%s)", "Не класть мусор: %d (%s)"), chk_.junk, human_bytes(chk_.junk_bytes).c_str()).c_str(),
-                    &zip_drop_junk_);
-    ImGui::EndDisabled();
-    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
-        ImGui::SetTooltip("%s", T("Thumbs.db, desktop.ini, backups (.bak, .blend1), archives, folders like .git: nothing reads them",
-                                  "Thumbs.db, desktop.ini, бэкапы (.bak, .blend1), архивы, папки вроде .git: их никто не читает"));
-    if (chk_.notes) ImGui::Text(T("Remarks: %d (in the report)", "Замечаний: %d (в отчёте)"), chk_.notes);
-    if (chk_.errors) ImGui::SetNextItemOpen(true, ImGuiCond_Appearing);   // errors: the report open at once
-    if (ImGui::TreeNode(T("Report", "Отчёт"))) {
-        const std::vector<std::string> ls = chk_.lines();
-        // 30.11.2026 (S94, the player: "windows with lists must stretch... so the whole list shows"): its bottom edge drags the
-        // report taller or lower (at first as before, at most 320 px)
-        const ImVec2 z0 = ImGui::GetCursorScreenPos();
-        const float zh = list_h("zclines", 8 + ImGui::GetTextLineHeightWithSpacing() * (ls.size() + 1), 320.0f);
-        ImGui::BeginChild("zc_lines", ImVec2(640, zh), true);
-        for (auto& l : ls) ImGui::TextWrapped("%s", l.c_str());
-        ImGui::EndChild();
-        list_grip("zclines", z0.x, z0.y + zh, 640, zh);
-        ImGui::TreePop();
-    }
-    if (ImGui::Button(T("Build", "Собрать"), ImVec2(120, 0))) {
-        std::set<std::string> skip;
-        if (zip_drop_game_) skip.insert(chk_.game_paths.begin(), chk_.game_paths.end());
-        if (zip_drop_junk_) skip.insert(chk_.junk_paths.begin(), chk_.junk_paths.end());
-        std::string err;
-        int n = 0;
-        if (pack_build_zip(mods_root(), zip_dir_, u8path(zip_out_), err, &n, &skip)) {
-            packs_msg_ = strfmt("%s %s (%d)", T("Built", "Собран"), zip_out_.c_str(), n);
-            if (!skip.empty()) packs_msg_ += strfmt(T(", left out %d", ", не положено %d"), (int)skip.size());
-        } else packs_msg_ = err;
-        ImGui::CloseCurrentPopup();
-    }
-    ImGui::SameLine();
-    if (ImGui::Button(T("Cancel", "Отмена"), ImVec2(120, 0))) ImGui::CloseCurrentPopup();
-    ImGui::EndPopup();
 }
 
 // 08.11.2026 (S20, audit D1): a mod of one's own. Create New Mod (the top bar while the studio writes into mods itself, the mods
@@ -540,11 +476,11 @@ bool App::mod_changes() {
         // 09.12.2026 (S116): a public studio's Edit Mesh Save goes into the mod too (his studio's into RoomBake, the mod's own data)
         if (E.loaded && E.disp_on && E.disp != E.disp_saved && bakes_in_mod()) return true;
     }
-    return texts_dirty() || tables_dirty();
+    return texts_dirty() || tables_dirty() || (bakes_in_mod() && base_dirty());   // (S182) a public studio's base of all rooms is the mod's
 }
 
 bool App::mod_ask(int after, const TestReq& tr) {
-    if (!set_.work.empty() || mod_skip_ || !mod_changes()) return false;
+    if (!set_.work.empty() || mode_on() || mod_skip_ || !mod_changes()) return false;   // (S124) a game mode is a folder of its own
     mod_after_ = after;
     mod_test_ = tr;
     mod_image_.clear();
@@ -562,13 +498,14 @@ void App::mod_new() {
 }
 
 void App::mod_run(int after) {
+    if (job_ && (after == MOD_TEST || after == MOD_REPLACE)) {   // (S182, the review) the merged rooms are being made: both refused it and were lost
+        mod_later_ = after;
+        return;
+    }
     switch (after) {
     case MOD_SAVE: save_all(true); break;
     case MOD_REBUILD:
-        if (!job_) {
-            save_all(false);
-            start_convert();
-        }
+        if (save_all(false) >= 0) start_convert();   // (S182) one did not save: its editor says why, no build of the old files over it
         break;
     case MOD_TEST: test_ask(mod_test_); break;
     case MOD_QUIT: quit_after_save_ = 1; break;
@@ -593,7 +530,7 @@ void App::mod_popup() {
     if (mod_open_) { ImGui::OpenPopup(id); mod_open_ = false; }
     ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
     const bool saving = mod_after_ != MOD_NONE;
-    if (!ImGui::BeginPopupModal(strfmt("%s%s", saving ? "Name your mod" : "Create New Mod", id).c_str(), nullptr,
+    if (!ImGui::BeginPopupModal(strfmt("%s%s", saving ? "Name your mod" : "New mod", id).c_str(), nullptr,
                                 ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings))
         return;
     ImGui::SetNextItemWidth(ImGui::GetFontSize() * 22);
@@ -678,7 +615,7 @@ void App::mod_probe() {
         std::error_code ec;
         fs::create_directories(dir, ec);
         line("mods: " + path_u8(mods_root()) + "; the studio saves into: " + work_label() +
-             (set_.work.empty() ? " (no mod of its own: Create New Mod in the Mod menu)" : ""));
+             (set_.work.empty() ? " (no mod of its own: New in Mods)" : ""));
     }
     if (st == 0 && n >= 30 && !tx_rows_.empty() && !job_) {
         snap_path = path_u8(dir / "1_no_mod.png");

@@ -163,7 +163,7 @@ bool App::yours_tags(const std::string& stem) {
     }
     yours_tags_drawn_++;
     if (hovered) {
-        const std::string tip = yours_tip(stem) + "\nClick: open the room";
+        const std::string tip = yours_tip(stem) + "\nClick: show the room with its textures";
         ImGui::SetTooltip("%s", tip.c_str());
     }
     return clicked;

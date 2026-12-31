@@ -54,7 +54,11 @@ bool lzss_decode(const uint8_t* src, size_t n, Bytes& out) {
             pos += 2;
             size_t off = ((hi & 0x0F) << 8) | lo;
             size_t ln = (hi >> 4) + 2;
-            if (off == 0 || off > out.size()) return false;
+            // 16.12.2026 (S157): a reference of offset 0 ends the stream, as the game's own decoder reads it - the packers of the
+            // translations end their blocks so (PT-BR's ST100: the room block was "not read", so were 114 of RU VIT's 123 rooms);
+            // the original discs and the studio's own packer never write one
+            if (off == 0) break;
+            if (off > out.size()) return false;
             for (size_t k = 0; k < ln; k++) out.push_back(out[out.size() - off]);
         }
     }
@@ -66,8 +70,10 @@ bool lzss_decode(const uint8_t* src, size_t n, Bytes& out) {
 // Не короче min_size: часть ссылок заменяется литералами (распаковывается в то же самое). Нужна, чтобы блок занимал
 // столько же секторов, сколько на диске: загрузчик игры иначе блок не принимает (05.10.2026: титул с правленой картинкой
 // сжался на 2 сектора короче — экран остался чёрным, блок в RAM нулями; тот же титул, пережатый в прежние сектора, — цел).
-Bytes lzss_encode_min(const uint8_t* src, size_t n, size_t min_size) {
-    Bytes best = lzss_encode(src, n);
+// 16.12.2026 (S155): best - lzss_encode of the same bytes when the caller has it (rebuild_container had just packed them: the room
+// block was packed twice, half of a room file's build)
+Bytes lzss_encode_min(const uint8_t* src, size_t n, size_t min_size, const Bytes* best_in) {
+    Bytes best = best_in ? *best_in : lzss_encode(src, n);
     if (best.size() >= min_size) return best;
     // разобрать поток на токены
     struct Tok { bool lit; uint16_t off; uint8_t len; size_t at; };

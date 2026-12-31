@@ -37,8 +37,9 @@ struct Replay {
     Slot slot[64];
     std::set<int> seen;
     std::vector<int>* trace = nullptr;   // (S50) the slot commands walked, in order (their atoms)
+    const std::set<int> kept;            // (S200) the slots of the player's own pieces: the game makes their DESTROY empty
 
-    explicit Replay(const std::vector<ScriptAtom>& a) : A(a) {}
+    explicit Replay(const std::vector<ScriptAtom>& a) : A(a), kept(script_kept_slots(a)) {}
     // (S50) a CREATE's key: its old place; a new command (#N) - kNewPieceAt + N, as the pieces' "at" (it was -1 - N: no piece had it)
     static int64_t key_of(const ScriptAtom& a) {
         return a.old >= 0 ? a.old : a.nid >= 0 ? (int64_t)kNewPieceAt + a.nid : -1;
@@ -113,8 +114,10 @@ struct Replay {
                     slot[b[1]] = {true, true, ((uint32_t)b[8] | ((uint32_t)b[9] << 8) | ((uint32_t)b[10] << 16) | ((uint32_t)b[11] << 24)) & 0x1FFFFFu, at};
                 if (trace && b[1] < 64) trace->push_back(i);
             } else if (op == 0x2F && b[1] == 3 && b[2] < 64) {
-                slot[b[2]] = Slot();
-                if (trace) trace->push_back(i);
+                if (!kept.count(b[2])) {
+                    slot[b[2]] = Slot();
+                    if (trace) trace->push_back(i);
+                }
             } else if (op == 0x48 && b[1] == 3 && b[2] < 64) {
                 slot[b[2]].vis = b[3] == 1;   // 06.11: the game shows only on 1 (g5 0x48)
                 if (trace) trace->push_back(i);

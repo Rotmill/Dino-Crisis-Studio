@@ -24,6 +24,7 @@ namespace dc {
 namespace {
 constexpr int kRoomBlock = 0x5D000;
 constexpr int kActors = 10, kTasks = 8, kZones = 28, kModels = 32;
+constexpr int kQueue = kQueueMax;   // 14.12.2026 (S133): the creature queue over the actor slots (placement.h)
 
 // the records without where they stand: a drag counts nothing again (an item's place is its zone and floor)
 json lim_key(const json& arr) {
@@ -92,6 +93,9 @@ App::RoomLimits App::room_limits(Loaded& L, bool now) {
     // both, whatever the first says (01.11.2026 review: an enemies error left the items out of every count)
     if (!room_placement_structure(json{{"enemies", en}}, "enemies", atoms, ctx, notes, err)) r.err = "enemies: " + err;
     ctx.new_slots = nullptr;
+    r.qfree = ctx.q_free;   // 14.12.2026 (S133): what the new enemies find (the creature queue)
+    r.qdino = ctx.q_dino;
+    r.qppl = ctx.q_ppl;
     err.clear();
     if (!room_placement_structure(json{{"items", E.items}}, "items", atoms, ctx, notes, err))
         r.err += (r.err.empty() ? "items: " : "; items: ") + err;
@@ -100,6 +104,7 @@ App::RoomLimits App::room_limits(Loaded& L, bool now) {
         if (a.kind != ScriptAtom::OP || a.b.size() < 4) continue;
         const int op = a.b[0];
         if (a.b.size() >= 20 && (op == 0x20 || op == 0x59 || op == 0x5B)) slots.insert(a.b[1]);
+        if (a.b.size() >= 24 && op == 0x20 && a.b[1] >= kActors) r.queue++;   // 14.12.2026 (S133): the creature queue
         if (op == 0x28) {
             zones.insert(a.b[1]);
             if (a.b[2] == 3 && a.b.size() >= 29) tasks.insert(a.b[28]);
@@ -114,6 +119,7 @@ App::RoomLimits App::room_limits(Loaded& L, bool now) {
     r.models = in(models, 0, kModels - 1);
     r.model_slots = models;
     r.tasks = in(tasks, 1, kTasks);
+    r.qfixed = std::max(0, r.queue - (r.qdino + r.qppl > r.qfree ? r.qdino : 0));   // (S133) all new dinosaurs in it, or none
     {   // 01.11.2026 (review UX7): who holds the slots - the panel's records (the game's by their place in the script, new ones by
         // the slot the build gave them), the scenario's lines by their key
         const std::vector<std::string> et = entry_titles(L, en, 0);
@@ -123,7 +129,8 @@ App::RoomLimits App::room_limits(Loaded& L, bool now) {
         std::map<int, int> by_slot;
         for (auto& [i, s] : new_slots) by_slot[s] = i;
         for (auto& a : atoms) {
-            if (a.kind != ScriptAtom::OP || a.b.size() < 20 || (a.b[0] != 0x20 && a.b[0] != 0x59 && a.b[0] != 0x5B) || a.b[1] >= kActors) continue;
+            if (a.kind != ScriptAtom::OP || a.b.size() < 20 || (a.b[0] != 0x20 && a.b[0] != 0x59 && a.b[0] != 0x5B)) continue;
+            if (a.b[1] >= kActors && a.b[0] != 0x20) continue;   // 14.12.2026 (S133): a 0x20 over the slots - the creature queue
             RoomLimits::Holder h;
             h.slot = a.b[1];
             if (a.old >= 0 || a.nid >= 0) h.key = scn_key(a);
@@ -131,7 +138,7 @@ App::RoomLimits App::room_limits(Loaded& L, bool now) {
             if (it != by_off.end()) h.en = it->second;
             else if (a.old < 0 && a.nid < 0 && by_slot.count(h.slot)) h.en = by_slot[h.slot];
             h.title = h.en >= 0 && h.en < (int)et.size() ? et[h.en] : actor_label(enemy_kind_name(a.b[2]));
-            r.holders.push_back(std::move(h));
+            (h.slot >= kActors ? r.qholders : r.holders).push_back(std::move(h));   // (S133) the queue's in the order they come in
         }
         std::stable_sort(r.holders.begin(), r.holders.end(), [](const RoomLimits::Holder& x, const RoomLimits::Holder& y) { return x.slot < y.slot; });
     }
@@ -245,15 +252,23 @@ App::RoomLimits App::room_limits(Loaded& L, bool now) {
 // why Add here takes no more of what (0 enemies, 1 items); "" - it does. The room as it would be with one more: its record in
 // the script, for an item its model (01.11.2026 review: past 32 models the build gives none - an invisible pickup). now: counted
 // at once (the click that adds), else the strip's count; brief: the reason in a few words (the menu), the return - the sentence
-std::string App::add_why(Loaded& L, int what, bool now, std::string* brief) {
+std::string App::add_why(Loaded& L, int what, bool now, std::string* brief, bool queue) {
     const RoomLimits r = room_limits(L, now);
     auto say = [&](const std::string& b, const std::string& full) { if (brief) *brief = b; return full; };
     if (!r.err.empty())
         return say(T("Build error in this room", "Ошибка сборки в комнате"), std::string(T("The build would stop: ", "Сборка остановится: ")) + r.err);
-    if (what == 0 && r.actors >= kActors)
+    bool qlim = false;   // 14.12.2026 (S133): added dinosaurs over the 10 slots wait in the creature queue
+    if (what == 0 && r.fit(1, queue ? 1 : 0, &qlim) < 1) {
+        if (qlim)
+            return say(strfmt(T("Queue full: %d/%d", "Очередь полна: %d/%d"), r.qfixed + r.qdino, kQueue),
+                       strfmt(T("A room's creature queue holds %d dinosaurs over its %d actor slots. Remove one first.",
+                                "Очередь существ комнаты - до %d динозавров сверх её %d слотов актёров. Сначала убери одного."), kQueue, kActors));
         return say(strfmt(T("Room full: %d/%d actors", "Комната полна: актёров %d/%d"), r.actors, kActors),
-                   strfmt(T("A room holds %d actors: enemies, people, scene actors. Remove one first.",
-                            "В комнате до %d актёров: враги, люди, актёры сцен. Сначала убери одного."), kActors));
+                   strfmt(T("A room holds %d actors: enemies, people, scene actors. Added dinosaurs over them wait in the creature queue; "
+                            "a person or a scene actor needs a slot. Remove one first.",
+                            "В комнате до %d актёров: враги, люди, актёры сцен. Добавленные динозавры сверх них ждут в очереди существ; "
+                            "человеку и актёру сцены нужен слот. Сначала убери одного."), kActors));
+    }
     if (what == 1 && r.zones >= kZones)
         return say(strfmt(T("Room full: %d/%d zones", "Комната полна: зон %d/%d"), r.zones, kZones),
                    strfmt(T("A room holds %d zones: doors, items, triggers. Remove one first.",
@@ -283,7 +298,7 @@ std::string App::add_why(Loaded& L, int what, bool now, std::string* brief) {
 
 // 02.11.2026 (STUDIO_REVIEW_1101 4.2.15): how many of n new records the room takes now - a group pasted or duplicated goes in
 // whole or not at all; brief - the limit that stops the rest (as add_why's, with its numbers)
-int App::add_fit(Loaded& L, int what, int n, std::string* brief) {
+int App::add_fit(Loaded& L, int what, int n, std::string* brief, int nq) {
     const RoomLimits r = room_limits(L, true);
     if (brief) brief->clear();
     auto say = [&](const std::string& b) { if (brief) *brief = b; };
@@ -294,7 +309,9 @@ int App::add_fit(Loaded& L, int what, int n, std::string* brief) {
         if (left < fit) { fit = std::max(0, left); say(b); }
     };
     if (what == 0) {
-        cap(kActors - r.actors, strfmt(T("Actors %d/%d", "Актёры %d/%d"), r.actors, kActors));
+        bool qlim = false;   // 14.12.2026 (S133): the dinosaurs over the 10 slots wait in the creature queue
+        const int k = r.fit(n, nq, &qlim);
+        cap(k, qlim ? strfmt(T("Queue %d/%d", "Очередь %d/%d"), r.qfixed + r.qdino, kQueue) : strfmt(T("Actors %d/%d", "Актёры %d/%d"), r.actors, kActors));
         if (r.free45 >= 0) cap(r.free45, strfmt(T("Free death flags %d", "Свободных флагов смерти %d"), r.free45));
     } else {
         cap(kZones - r.zones, strfmt(T("Zones %d/%d", "Зоны %d/%d"), r.zones, kZones));
@@ -315,6 +332,20 @@ int App::add_fit(Loaded& L, int what, int n, std::string* brief) {
     return fit;
 }
 
+// 14.12.2026 (S133): how many of n new enemies (nq of them dinosaurs the creature queue takes) the room takes, as the build puts
+// them (room_placement_structure): all in the free slots while they fit; else every new dinosaur in the queue (to kQueue) and the
+// rest in the free slots. queue_lim: the queue stops the rest
+int App::RoomLimits::fit(int n, int nq, bool* queue_lim) const {
+    n = std::max(0, n);
+    nq = std::clamp(nq, 0, n);
+    const int p = n - nq;
+    if (queue_lim) *queue_lim = false;
+    if (qdino + qppl + n <= qfree) return n;
+    const int ppl = std::max(0, qfree - qppl), qn = std::max(0, kQueue - qfixed - qdino);
+    if (queue_lim) *queue_lim = p <= ppl && nq > qn;
+    return std::min(p, ppl) + std::min(nq, qn);
+}
+
 // the strip from x, y (screen); x1, y1 - its far corner. draw = false: only where it would be (the view's hover leaves it out)
 void App::limits_strip(Loaded& L, int k, float x, float y, bool draw, float& x1, float& y1) {
     const RoomLimits r = room_limits(L);
@@ -327,6 +358,8 @@ void App::limits_strip(Loaded& L, int k, float x, float y, bool draw, float& x1,
         if (mine) segs.push_back({strfmt("%s %d/%d", name, n, max), n >= max ? 2 : n >= max - 1 ? 1 : 0});
     };
     count(T("Actors", "Актёры"), r.actors, kActors, en || scr);
+    if ((en || scr) && r.queue > 0)   // 14.12.2026 (S133): the creature queue over the slots
+        segs.push_back({strfmt(T("Queue %d/%d", "Очередь %d/%d"), r.queue, kQueue), r.queue >= kQueue ? 2 : r.queue >= kQueue - 4 ? 1 : 0});
     count(T("Tasks", "Задачи"), r.tasks, kTasks, scr);
     count(T("Zones", "Зоны"), r.zones, kZones, it || scr);
     count(T("Models", "Модели предметов"), r.models, kModels, it || pcs);
@@ -387,6 +420,24 @@ void App::limits_strip(Loaded& L, int k, float x, float y, bool draw, float& x1,
             }
             ImGui::EndTable();
         }
+        if (!r.qholders.empty()) {   // 14.12.2026 (S133): the creature queue, in the order they come in
+            ImGui::Separator();
+            ImGui::TextDisabled(T("Queue %d/%d", "Очередь %d/%d"), r.queue, kQueue);
+            if (ImGui::BeginTable("##ql", 2, ImGuiTableFlags_SizingFixedFit)) {
+                for (size_t q = 0; q < r.qholders.size(); q++) {
+                    const RoomLimits::Holder& h = r.qholders[q];
+                    ImGui::PushID(&h);
+                    ImGui::TableNextRow();
+                    ImGui::TableNextColumn();
+                    if (ImGui::Selectable(strfmt("%d   %s", (int)q + 1, h.title.c_str()).c_str(), false, ImGuiSelectableFlags_SpanAllColumns)) pick = &h;
+                    ImGui::TableNextColumn();
+                    if (scr && h.key.empty()) ImGui::TextDisabled("%s", T("Actors", "Враги"));
+                    else if (en && h.en < 0) ImGui::TextDisabled("%s", T("Script", "Скрипт"));
+                    ImGui::PopID();
+                }
+                ImGui::EndTable();
+            }
+        }
         if (pick) {
             const RoomLimits::Holder h = *pick;
             ImGui::CloseCurrentPopup();
@@ -414,6 +465,18 @@ void App::limits_strip(Loaded& L, int k, float x, float y, bool draw, float& x1,
     tip += r.free45 < 0 ? T("Free flags: still being counted", "Свободные флаги: ещё считаются")
                         : strfmt(T("Free flags: %d for new enemies, %d for new items", "Свободные флаги: %d для новых врагов, %d для новых предметов"),
                                  r.free45, r.free7);
+    if (r.queue > 0 || r.actors >= kActors)   // 14.12.2026 (S133)
+        tip += std::string("\n") + strfmt(T("Queue %d of %d - added dinosaurs over the actor slots:\n"
+                                            "at the entry they take the free slots the script does not use,\n"
+                                            "the rest come in as others die; they do not follow Regina,\n"
+                                            "the script reaches none of them. Only a game with the creature\n"
+                                            "queue lets them in (not Dino Crisis ME 1.08 or older)",
+                                            "Очередь %d из %d - добавленные динозавры сверх слотов актёров:\n"
+                                            "при входе встают в свободные слоты, которые скрипт не трогает,\n"
+                                            "остальные выходят, когда другие погибают; за Региной не идут,\n"
+                                            "скрипт до них не дотягивается. Их впускает только игра с очередью\n"
+                                            "существ (не Dino Crisis ME 1.08 и раньше)"),
+                                          r.queue, kQueue);
     if (!r.mem_err.empty()) tip += std::string("\n") + T("The build would stop: ", "Сборка остановится: ") + r.mem_err;
     if (!r.err.empty()) tip += std::string("\n") + T("The build would stop: ", "Сборка остановится: ") + r.err;
     if (slots) tip += std::string("\n") + T("Click: who holds the actor slots", "Щелчок: кто держит слоты актёров");
@@ -438,6 +501,211 @@ void App::slot_pick(Loaded& L, const RoomLimits::Holder& h) {
     keep_view_next_ = sel_.f == L.c.file;
     select(Sel{L.c.file, K_SCRIPT, -1, -1});
     scn_show_line(L, h.key);
+}
+
+// 14.12.2026 (S133): --queue-probe <dir> (checks; with --select <room> --item room): dinosaurs added over the room's 10 actor
+// slots wait in the game's creature queue (placement.h kQueueMax). The free slots filled with dinosaurs - all in slots, the queue
+// empty (the bytes as before); four more - every added dinosaur in the queue 10.. in their order, the slots the room's own; the
+// build's records (the queue's slots in order, own death flags, none of the cheats' 149..159); the room's run (the VM: the queue
+// comes in at the free slots the script neither places nor addresses, the rest wait, nothing into Regina's actor 10); people to
+// the limit (each takes a slot, a dinosaur still goes into the queue); the queue to its 64; the record's note and the strip (a
+// picture). Nothing is saved: the room's enemies are put back as they were
+void App::qu_probe() {
+    const fs::path dir = u8path(qu_probe_);
+    const int n = ++qu_probe_n_;
+    static const DiscFile* from = nullptr;
+    static json keep;
+    static bool dirty_was = false;
+    static int t = -1, qsel = -1, pass = 0, fail = 0;
+    auto line = [&](const std::string& s) { qu_log_ += s + "\n"; };
+    auto check = [&](bool ok, const std::string& what) {
+        (ok ? pass : fail)++;
+        line((ok ? "PASS " : "FAIL ") + what);
+    };
+    auto finish = [&]() {
+        line(strfmt("PASS %d, FAIL %d", pass, fail));
+        if (FILE* f = fopen(path_u8(dir / "queue_probe.txt").c_str(), "w")) {
+            fputs(qu_log_.c_str(), f);
+            fclose(f);
+        }
+        qu_probe_n_ = -1000;
+    };
+    if (n == 2) {
+        std::error_code ec;
+        fs::create_directories(dir, ec);
+    }
+    if (n < 40) return;
+    if (n == 40) {
+        from = sel_.f;
+        Loaded* L0 = from ? load(from) : nullptr;
+        if (!L0 || !L0->c.is_room || L0->c.room_block < 0 || L0->c.room_block >= (int)L0->c.blocks.size()) {
+            line("no room picked (--select <room> --item room)");
+            finish();
+            return;
+        }
+    }
+    Loaded* L = from ? load(from) : nullptr;
+    if (!L) return;
+    RoomEdit& E = L->ed;
+    // a compsognathus (the player: more than 10 of them), else another dinosaur; a person
+    auto looks_of = [&](const std::vector<EnemyLook>& looks, const EnemyLook*& dino, const EnemyLook*& person) {
+        dino = person = nullptr;
+        for (const EnemyLook& l : looks) {
+            if (l.kind == 5 && !dino) dino = &l;
+            if (l.kind == 1 && !person) person = &l;
+        }
+        for (const EnemyLook& l : looks)
+            if (l.kind >= 2 && !dino) dino = &l;
+    };
+    auto add = [&](const EnemyLook& l, int k) {
+        return add_any_enemy(*L, l, (float)(-1500 + (k % 8) * 400), 0.0f, (float)(-1500 + (k / 8) * 400));
+    };
+    if (t < 0) {
+        if (!lib_.ready.load() || !flags_ready_.load()) {   // the kinds of the game (enemy_looks), the flags (the build's picks)
+            if (n > 40 + 60 * 180) {
+                line("the kinds or the flags of the game not read in 3 minutes");
+                finish();
+            }
+            return;
+        }
+        t = n;
+        ensure_edit(*L);
+        keep = E.enemies;
+        dirty_was = E.dirty_enemies;
+        const std::vector<EnemyLook> looks = enemy_looks();
+        const EnemyLook *dino = nullptr, *person = nullptr;
+        looks_of(looks, dino, person);
+        const RoomLimits r0 = room_limits(*L, true);
+        line(strfmt("room %s: %d enemy records; actors %d/%d, queue %d, free slots %d; free death flags %d; a dinosaur: %s (kind %d), a person: %s",
+                    from->stem.c_str(), (int)E.enemies.size(), r0.actors, kActors, r0.queue, r0.qfree, r0.free45,
+                    dino ? dino->name.c_str() : "none", dino ? dino->kind : -1, person ? person->name.c_str() : "none"));
+        check(flags45_.count(149) && flags45_.count(150) && flags45_.count(159), "the cheats' death flags 149..159 are held (a new enemy gets none)");
+        if (!dino || !person || !r0.err.empty()) {
+            line(!r0.err.empty() ? "the room has a build error: " + r0.err : std::string("no dinosaur or no person in the catalog"));
+            finish();
+            return;
+        }
+        const int F = r0.qfree - r0.qdino - r0.qppl, own = r0.actors - r0.qdino - r0.qppl;
+        std::vector<int> mine;   // the added dinosaurs, in their order
+        for (int k = 0; k < F; k++) mine.push_back(add(*dino, k));
+        const RoomLimits r1 = room_limits(*L, true);
+        check(r1.actors == kActors && r1.queue == 0 && r1.err.empty(),
+              strfmt("%d dinosaurs into the %d free slots: actors %d/%d, queue %d (want %d, 0: all in slots, as before)%s", F, F, r1.actors, kActors,
+                     r1.queue, kActors, r1.err.empty() ? "" : (", error: " + r1.err).c_str()));
+        if (F > 0) check(add_why(*L, 0, true).empty(), "then a person is still allowed (the added dinosaurs would go into the queue)");
+        else line("(the room's own actors hold all 10 slots: no person fits)");
+        check(add_why(*L, 0, true, nullptr, true).empty(), "then a dinosaur is allowed (into the queue)");
+        for (int k = 0; k < 4; k++) mine.push_back(add(*dino, F + k));
+        const int D = (int)mine.size();
+        const RoomLimits r2 = room_limits(*L, true);
+        check(r2.queue == D && r2.actors == own && (int)r2.qholders.size() == D && r2.err.empty(),
+              strfmt("4 more: queue %d, actors %d, its holders %d (want %d, %d, %d: every added dinosaur in the queue, the slots the room's own)%s",
+                     r2.queue, r2.actors, (int)r2.qholders.size(), D, own, D, r2.err.empty() ? "" : (", error: " + r2.err).c_str()));
+        bool order = (int)r2.qholders.size() == D;
+        for (int k = 0; order && k < D; k++) order = r2.qholders[k].en == mine[k] && r2.qholders[k].slot == kActors + k;
+        check(order, "the queue in the order of the records: slots 10.. by the records' order");
+        {   // the build's records
+            const Bytes& blk = L->c.blocks[L->c.room_block].data;
+            std::string err;
+            ScriptImage im;
+            std::vector<ScriptAtom> atoms;
+            if (!script_decompose(blk, L->c.room, im, err) || !script_from_text(im, E.script, atoms, err)) {
+                check(false, "the script reads: " + err);
+            } else {
+                PlacementCtx ctx;
+                ctx.ready = true;
+                ctx.used45 = flags45_;
+                ctx.used7 = flags7_;
+                ctx.bits7 = flags_bits7_;
+                ctx.core_item = core_item_b_;
+                std::vector<std::string> notes;
+                const bool ok = room_placement_structure(json{{"enemies", enemies_panel(E)}}, "enemies", atoms, ctx, notes, err);
+                check(ok, "the build takes the room's enemies" + (ok ? std::string() : ": " + err));
+                std::vector<int> qs;
+                std::set<int> fl;
+                bool fl_ok = true;
+                for (auto& a : atoms)
+                    if (a.kind == ScriptAtom::OP && a.b.size() >= 24 && a.b[0] == 0x20 && a.b[1] >= kActors) {
+                        qs.push_back(a.b[1]);
+                        if (!a.b[4] || (a.b[4] >= 149 && a.b[4] <= 159) || !fl.insert(a.b[4]).second) fl_ok = false;
+                    }
+                bool seq = (int)qs.size() == D;
+                for (int k = 0; seq && k < D; k++) seq = qs[k] == kActors + k;
+                check(seq, strfmt("the build's queue records: %d, slots 10.. in their order (want %d)", (int)qs.size(), D));
+                check(fl_ok, strfmt("their death flags: %d of their own, none 0, none of 149..159", (int)fl.size()));
+                for (const std::string& s : notes)
+                    if (s.find("queue") != std::string::npos) line("  build: " + s);
+                // the room's run: the queue comes in at the free slots the script neither places nor addresses
+                unsigned pm = 0, rm = 0;
+                for (auto& a : atoms) {
+                    if (a.kind != ScriptAtom::OP || a.b.size() < 4) continue;
+                    if ((a.b[0] == 0x20 || a.b[0] == 0x59 || a.b[0] == 0x5B) && a.b[1] < 10) pm |= 1u << a.b[1];
+                    if ((a.b[0] == 0x22 || a.b[0] == 0x2F || a.b[0] == 0x48) && a.b[1] == 2 && a.b[2] < 10) rm |= 1u << a.b[2];
+                }
+                int free_n = 0;
+                for (int s = 0; s < 10; s++) free_n += !(((pm | rm) >> s) & 1u);
+                VmOptions o;
+                o.max_ticks = 120;
+                const RoomTimeline tl = room_timeline(L->c.room, im, atoms, o);
+                int came = 0, waits = 0, regina = 0;
+                for (const VmEvent& ev : tl.events) {
+                    if (ev.kind != VmEvent::ACTOR) continue;
+                    if (ev.text.rfind("actor 10 kind ", 0) == 0) regina++;   // one created at Regina's place
+                    if (ev.text.find("(queue ") != std::string::npos) came++;
+                    if (ev.text.rfind("queue ", 0) == 0 && ev.text.find(" waits: no free actor slot") != std::string::npos) waits++;
+                }
+                check(regina == 0, strfmt("the run: nothing into actor 10 (Regina): %d", regina));
+                check(came == std::min(D, free_n) && came + waits == D,
+                      strfmt("the run: %d came in, %d wait (want %d, %d: the free slots the script neither places nor addresses %d)", came, waits,
+                             std::min(D, free_n), D - std::min(D, free_n), free_n));
+            }
+        }
+        qsel = r2.qholders.empty() ? -1 : r2.qholders[0].en;
+        keep_view_next_ = true;
+        select(Sel{from, K_ENEMIES, -1, -1});
+    }
+    if (n == t + 6 && qsel >= 0) {   // the queue's first one open on the Actors page
+        edit_file_ = L->c.file;
+        edit_items_ = 0;
+        edit_sel_ = qsel;
+        edit_scroll_ = true;
+    }
+    if (n == t + 24) snap_path = path_u8(dir / "1_queue_record.png");
+    if (n == t + 30) {   // people to the limit (each takes a slot, the dinosaurs wait); a dinosaur still goes; the queue to its 64
+        const std::vector<EnemyLook> looks = enemy_looks();
+        const EnemyLook *dino = nullptr, *person = nullptr;
+        looks_of(looks, dino, person);
+        const RoomLimits ra = room_limits(*L, true);
+        int np = 0;
+        while (person && np < 12 && add_why(*L, 0, true).empty() && add(*person, 40 + np) >= 0) np++;
+        const RoomLimits rb = room_limits(*L, true);
+        std::string brief;
+        std::string why = add_why(*L, 0, true, &brief);
+        check(np == ra.qfree - ra.qppl && !why.empty(),
+              strfmt("people to the limit: %d (want %d: the free slots, the dinosaurs wait in the queue), actors %d/%d; then a person: %s", np,
+                     ra.qfree - ra.qppl, rb.actors, kActors, brief.c_str()));
+        check(add_why(*L, 0, true, nullptr, true).empty(), "and a dinosaur is still allowed (into the queue)");
+        const int f2 = add_fit(*L, 0, 2), f3 = add_fit(*L, 0, 3, nullptr, 3);
+        check(f2 == 0 && f3 == 3, strfmt("two people fit %d (want 0), three dinosaurs %d (want 3)", f2, f3));
+        int nd = 0;
+        while (dino && nd < 80 && add_why(*L, 0, true, nullptr, true).empty() && add(*dino, 60 + nd) >= 0) nd++;
+        const RoomLimits rc = room_limits(*L, true);
+        why = add_why(*L, 0, true, &brief, true);
+        // the queue's 64, unless the death flags or the room's memory end first
+        const bool other_end = rc.free45 == 0 || brief == T("Room memory full", "Память комнаты полна");
+        check((rc.queue == kQueue || other_end) && rc.err.empty(),
+              strfmt("the queue filled: %d more, queue %d/%d, free death flags %d%s", nd, rc.queue, kQueue, rc.free45,
+                     rc.err.empty() ? "" : (", error: " + rc.err).c_str()));
+        check(!why.empty() && brief != strfmt(T("Room full: %d/%d actors", "Комната полна: актёров %d/%d"), rc.actors, kActors),
+              "one more dinosaur refused, not by the actor slots: " + brief);
+    }
+    if (n == t + 36) {
+        E.enemies = keep;
+        E.dirty_enemies = dirty_was;
+        edit_sel_ = -1;
+        line(strfmt("the room's enemies put back: %d records", (int)E.enemies.size()));
+    }
+    if (n == t + 42) finish();
 }
 
 }  // namespace dc

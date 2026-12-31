@@ -44,7 +44,7 @@ void texts_collect_rooms(Disc& d, std::vector<TextRow>& rows, std::atomic<int>* 
                     t.id = f->stem + "/" + std::to_string(i);
                     t.room = f->stem;
                     t.index = (int)i;
-                    t.game = t.text = r.strings[i].text;
+                    t.game = t.text = t.disc = r.strings[i].text;
                     rows.push_back(std::move(t));
                 }
                 break;
@@ -63,14 +63,14 @@ void texts_collect_program(std::vector<TextRow>& rows) {
             r.pool = pn;
             r.index = t["index"];
             r.id = pn + "/" + std::to_string(r.index);
-            r.game = r.text = t["text"].get<std::string>();
+            r.game = r.text = r.disc = t["text"].get<std::string>();
             rows.push_back(std::move(r));
         }
     }
 }
 
-void texts_read_mods(const fs::path& work, std::vector<TextRow>& rows, std::vector<std::string>* broken) {
-    for (auto& r : rows) r.text = r.game;
+void texts_read_mods(const fs::path& work, std::vector<TextRow>& rows, std::vector<std::string>* broken, const std::vector<fs::path>* under) {
+    for (auto& r : rows) r.text = r.game = r.disc;
     if (work.empty()) return;
     std::map<std::string, std::vector<size_t>> by;   // room, or "#" + pool -> rows by index
     for (size_t k = 0; k < rows.size(); k++) {
@@ -88,20 +88,35 @@ void texts_read_mods(const fs::path& work, std::vector<TextRow>& rows, std::vect
         }
     };
     std::error_code ec;
+    // 22.12.2026 (S182): a game mode - a room's texts as the game has them under it: the strongest layer's file (as the build and the
+    // room's editor take it, room_under_file); the page showed the disc's there, and its Save put them into the mode over the mod's
+    for (auto& kv : by) {
+        if (kv.first[0] == '#' || !under) continue;
+        for (const fs::path& u : *under) {
+            const fs::path p = u / u8path(kv.first) / "texts.json";
+            if (!fs::is_regular_file(p, ec)) continue;
+            json j;
+            if (read_json(p, j) && j.count("texts")) put(kv.first, j["texts"]);
+            for (size_t k : kv.second)
+                if (k != (size_t)-1) rows[k].game = rows[k].text;
+            break;
+        }
+    }
     for (auto& kv : by) {
         if (kv.first[0] == '#') continue;
         const fs::path p = room_file(work, kv.first);
         if (!fs::is_regular_file(p, ec)) continue;
         json j;
-        if (!read_json(p, j)) { if (broken) broken->push_back(path_u8(p)); continue; }
-        if (j.count("texts")) put(kv.first, j["texts"]);
+        // (S182, the review) one with no list of texts is no file of them either: kept as .bak at the next Save
+        if (!read_json(p, j) || !j.is_object() || !j.count("texts") || !j["texts"].is_array()) { if (broken) broken->push_back(path_u8(p)); continue; }
+        put(kv.first, j["texts"]);
     }
     const fs::path p = exe_file(work);
     if (fs::is_regular_file(p, ec)) {
         json j;
-        if (!read_json(p, j)) {
+        if (!read_json(p, j) || !j.is_object() || !j.count("pools") || !j["pools"].is_array()) {
             if (broken) broken->push_back(path_u8(p));
-        } else if (j.count("pools") && j["pools"].is_array()) {
+        } else {
             for (auto& pj : j["pools"])
                 if (pj.is_object() && pj.count("pool") && pj["pool"].is_string() && pj.count("texts")) put("#" + pj["pool"].get<std::string>(), pj["texts"]);
         }
@@ -223,11 +238,12 @@ bool texts_from_csv(const std::string& csv, std::vector<TextRow>& rows, TextsImp
 }
 
 // ---------------------------------------------------------------- texts.json of the work folder
-bool texts_write_mods(const fs::path& work, const std::vector<TextRow>& rows, std::vector<std::string>& lines, std::string& err) {
+bool texts_write_mods(const fs::path& work, const std::vector<TextRow>& rows, std::vector<std::string>& lines, std::string& err,
+                      const std::vector<fs::path>* under) {
     if (work.empty()) { err = "no mods folder"; return false; }
     std::vector<TextRow> now = rows;   // what the folder holds now
     std::vector<std::string> broken;
-    texts_read_mods(work, now, &broken);
+    texts_read_mods(work, now, &broken, under);
     std::map<std::string, std::vector<size_t>> grp;   // room, or "#" - the program
     std::vector<std::string> order;
     for (size_t k = 0; k < rows.size(); k++) {
@@ -247,12 +263,8 @@ bool texts_write_mods(const fs::path& work, const std::vector<TextRow>& rows, st
         if (!differs) continue;
         const fs::path p = key == "#" ? exe_file(work) : room_file(work, key);
         const std::string rel = path_u8(p.lexically_relative(work));
-        if (std::find(broken.begin(), broken.end(), path_u8(p)) != broken.end()) {
-            lines.push_back(rel + ": does not read as JSON, left as it is");
-            continue;
-        }
         if (!modded) {
-            fs::remove(p, ec);
+            if (!remove_gone(p)) { err = "cannot delete " + path_u8(p); return false; }   // (S182) said removed, it was still there
             lines.push_back("removed " + rel + " (as in the game)");
             continue;
         }
@@ -280,9 +292,17 @@ bool texts_write_mods(const fs::path& work, const std::vector<TextRow>& rows, st
             err = rel + ": " + e.what();
             return false;
         }
-        fs::create_directories(p.parent_path(), ec);
-        if (!write_text(p, body)) { err = "cannot write " + path_u8(p); return false; }
-        lines.push_back("wrote " + rel);
+        std::string bak;
+        if (std::find(broken.begin(), broken.end(), path_u8(p)) != broken.end()) {   // (S182) the texts changed here were not saved at all
+            bak = put_aside(p);
+            if (bak.empty()) { err = rel + " does not read as JSON and cannot be put aside"; return false; }
+        }
+        if (!write_text(p, body, WF_DISK)) {
+            put_back(p, bak);
+            err = "cannot write " + path_u8(p);
+            return false;
+        }
+        lines.push_back("wrote " + rel + (bak.empty() ? std::string() : " (the old one did not read: kept as " + bak + ")"));
     }
     return true;
 }

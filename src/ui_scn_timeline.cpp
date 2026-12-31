@@ -145,6 +145,9 @@ int tl_wait_frames(const std::vector<ScriptAtom>& at, int i) { return frames_of(
 
 std::string tl_key_of(const ScriptAtom& a) { return key_of(a); }
 
+// 13.12.2026 (S125): the Script page's Timeline is Display's now - the keys it shows of the event picked, as here (shown_ev)
+bool tl_shown_ev(int from, int to, const std::set<int>& mine, const VmEvent& e) { return shown_ev(from, to, mine, e); }
+
 // (S38g) the word a Motion bar shows - the motion's name as the script's lines name it (the catalog's, else "<set>_NN"), or
 // walking, running, stepping back; tip - what it is and how it plays
 std::string App::tl_motion_word(Loaded& L, const FileContent* core, const VmSpan& s, std::string* tip) {
@@ -241,8 +244,16 @@ bool App::scn_tl_fresh(Loaded& L) {
     }
     const std::string sig = scr_.sig + strfmt("|ev%d", E.scn_ev);
     if (stl_.f == L.c.file && stl_.sig == sig && stl_.tl == scr_.tl) return true;
-    const bool same = stl_.f == L.c.file && stl_.ev == E.scn_ev;
+    // 23.12.2026 (S188, the player in ST404: "there is one main cutscene there... and all of it is split into several separate
+    // pieces"): an event that is a piece of a cutscene - its Timeline is that whole cutscene, every key of it, the playhead at the piece
+    int piece = -1;
+    if (scr_.tl->opt.by >= 0) {
+        const auto it = scr_.tl->ran.find(scr_.tl->opt.start_sub);
+        if (it != scr_.tl->ran.end() && it->second.scene >= 0 && it->second.scene < (int)scr_.tl->scenes.size()) piece = it->second.scene;
+    }
+    const bool same = stl_.f == L.c.file && stl_.ev == E.scn_ev && (stl_.piece >= 0) == (piece >= 0);
     ScnTl r;
+    r.piece = piece;
     r.f = L.c.file;
     r.sig = sig;
     r.ev = E.scn_ev;
@@ -254,6 +265,10 @@ bool App::scn_tl_fresh(Loaded& L) {
     for (int g = 0; g < (int)E.scn.regions.size(); g++)
         for (int k : E.scn.regions[g].subs) region_of[k] = g;
     std::vector<int> todo = {E.scn_ev};
+    if (piece >= 0) {   // (S188) and of the routine that takes the cutscene
+        const auto it = region_of.find(r.tl->scenes[(size_t)piece].sub);
+        if (it != region_of.end()) todo.push_back(it->second);
+    }
     std::set<int> seen, subs;
     while (!todo.empty()) {
         const int g = todo.back();
@@ -292,6 +307,10 @@ bool App::scn_tl_fresh(Loaded& L) {
             scene = true;
         }
     if (!scene) last = std::max(last, std::min(last_sub, last + 600));
+    if (piece >= 0) {   // (S188)
+        r.from = std::min(r.from, tl.scenes[(size_t)piece].from);
+        last = tl.scenes[(size_t)piece].to;
+    }
     r.to = std::clamp(std::max(last + 15, r.from + 60), r.from, std::max(r.from, tl.end));
     for (const VmEvent& e : tl.events)   // the actors of the lanes: their kinds where they first act
         if (lane_of(e) == L_ACTOR && shown_ev(r.from, r.to, r.mine, e) && r.mine.count(e.atom) && !r.kind.count(e.slot))
@@ -300,6 +319,10 @@ bool App::scn_tl_fresh(Loaded& L) {
     stl_st_tick_ = -1;
     stl_cam_tick_ = -1;
     stl_drag_ = -1;
+    if (piece >= 0 && !same && stl_want_tick_ < 0) {   // (S188) a piece picked: where it begins
+        scr_tick_ = std::clamp(tl.sub_tick, stl_.from, stl_.to);
+        scr_play_ = false;
+    }
     if (scr_tick_ < stl_.from || scr_tick_ > stl_.to) {   // the playhead into the event (past the end of the same one - its end)
         scr_tick_ = same && scr_tick_ > stl_.to ? stl_.to : stl_.from;
         scr_play_ = false;
@@ -438,6 +461,8 @@ bool App::scn_timeline(Loaded& L) {
     if (ImGui::IsItemHovered())
         ImGui::SetTooltip("%s", T("The actors' models at the playhead, in the motions the script plays\n(off: markers - a post, a ring)",
                                   "Модели актёров на такте, в движениях скрипта\n(выкл.: метки - столбик, кольцо)"));
+    ImGui::SameLine();
+    scene_lamps_box("###stllamps");   // 25.12.2026 (S193)
     // 11.11.2026 (S38e): the room's placed actors in their rest pose beside the script's - off by default
     ImGui::SameLine();
     bool pla = placed_actors();
@@ -1044,7 +1069,8 @@ void App::tl_overlay(Loaded& L, const RoomTimeline& tl, const VmState& st, const
         float top = 0;
         if (models && vm_actor_fig(L, k, a, s->tick, &top, why ? &why[k] : nullptr)) {
             ImVec2 h;
-            if (pr(a.pos[0], top - 120, a.pos[2], h)) label(h, actor_name(k, a.kind) + (a.exact ? "" : " ~"), c);
+            const float* at = a.posed ? a.body : a.pos;   // (S188) over it, not over its place: a motion carries it away from there
+            if (pr(at[0], top - 120, at[2], h)) label(h, actor_name(k, a.kind) + (a.exact ? "" : " ~"), c);
             continue;
         }
         ImVec2 f, h;

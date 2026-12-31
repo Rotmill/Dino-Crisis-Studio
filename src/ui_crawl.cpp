@@ -294,7 +294,7 @@ void App::crawl_tick() {
         }
         // 7. the sheets
         click_label("the row Edit Mesh", "Edit Mesh", page);
-        click_label("the row Room body", "Room body", page);
+        click_label("the row Textures", "Textures", page);   // (S141: Room body went)
         click_label("the row Texts", "Texts", page);
         // 8. the cameras (the player: "I pick other cameras, nothing changes in the viewport"): a row of Cameras looks through
         // its camera (the second, then the first), so do the rows of the Cameras page and the view's drop-down; another page keeps
@@ -387,7 +387,7 @@ void App::crawl_tick() {
             CStep b;
             b.what = "Back in the Timeline's window (at the bottom again)";
             b.target = []() {
-                return find_in(strfmt("###pop%d", kPopTl), [](const CItem& it) { return it.info && it.label == "Back###tlpop"; });
+                return find_in(strfmt("###pop%d", kPopTl), [](const CItem& it) { return it.info && it.label == "Dock###tlpop"; });
             };
             b.snap = where;
             b.quiet = true;
@@ -471,8 +471,9 @@ void App::crawl_tick() {
 // A line a step, its fields apart by " | ":
 //   wait N | idle (nothing running) | waitfor LABEL [| WINDOW] | click LABEL [| WINDOW [| NTH]] | dclick ... | rclick ... |
 //   hover ... | clickat X Y | dclickat X Y | rclickat X Y | move X Y | drag X0 Y0 X1 Y1 [BUTTON] | wheel X Y TICKS | away |
-//   type TEXT | key [Ctrl+]NAME | answer PATH (what the next file dialog gives: no dialog of Windows comes up in a tour; with
-//   none left it is cancelled) | shot NAME (NAME.png and NAME.items.txt: each labelled item and each window in sight with
+//   type TEXT | key [Ctrl+]NAME | mods Ctrl / Shift / Ctrl+Shift / none (16.12.2026, S156: held from then on - mods Ctrl, then
+//   clickat X Y: a Ctrl+click) | answer PATH (what the next file dialog gives: no dialog of Windows comes up in a tour; with
+//   none left it is cancelled) | drop PATH (25.12.2026, S191: a file dropped on the window) | shot NAME (NAME.png and NAME.items.txt: each labelled item and each window in sight with
 //   its rectangle) | dump NAME (the list only)
 // LABEL: an item's label as ImGui has it, or its part before "##"; ~TEXT - a label that has TEXT. WINDOW: a part of the
 // window's name. tour.txt: a line a step, OK or MISSING (the item was not there)
@@ -484,6 +485,7 @@ struct TCmd {
 std::vector<TCmd> t_cmds;
 std::deque<std::string> t_answers;
 bool t_init = false, t_run = false, t_ctrl = false;
+int t_hold = 0;   // (S156) the keys held from the step mods on: 1 Ctrl, 2 Shift
 int t_i = 0, t_f = 0, t_len = 0, t_mode = 0, t_wait = 0, t_tries = 0, t_calm = 0, t_missing = 0, t_btn = 0, t_presses = 1;
 float t_x = 0, t_y = 0, t_x1 = 0, t_y1 = 0, t_wheel = 0;
 ImGuiKey t_key = ImGuiKey_None;
@@ -576,6 +578,12 @@ void App::tour_feed() {
         break;
     case 6:   // a text typed
         if (t_f == 1) io.AddInputCharactersUTF8(t_text.c_str());
+        break;
+    case 8:   // (S156) the keys held from now on
+        if (t_f == 1) {
+            io.AddKeyEvent(ImGuiMod_Ctrl, (t_hold & 1) != 0);
+            io.AddKeyEvent(ImGuiMod_Shift, (t_hold & 2) != 0);
+        }
         break;
     default:  // the mouse off the window
         if (t_f == 1) io.AddMousePosEvent(-FLT_MAX, -FLT_MAX);
@@ -736,8 +744,21 @@ void App::tour_tick() {
         input(5, 6);
         t_wait = 4;
         done("");
+    } else if (op == "mods") {   // (S156) the keys held from now on: Ctrl, Shift, Ctrl+Shift, none
+        const std::string m = arg(0);
+        t_hold = (m.find("Ctrl") != std::string::npos ? 1 : 0) | (m.find("Shift") != std::string::npos ? 2 : 0);
+        input(8, 2);
+        t_wait = 2;
+        done("");
     } else if (op == "answer") {
         t_answers.push_back(arg(0));
+        done("");
+    } else if (op == "drop") {   // (S191)
+        on_drop(arg(0).c_str());
+        t_wait = 4;
+        done("");
+    } else if (op == "quit") {   // (S182) the window's close button
+        request_quit();
         done("");
     } else if (op == "wait") {
         t_wait = std::max(0, atoi(arg(0).c_str()));

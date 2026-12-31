@@ -348,6 +348,31 @@ void Library::own_textures() {
     for (int mi : meshes_of("doors")) put(meshes[mi].tex, strfmt("m%d", mi));
 }
 
+const std::vector<LibTex>* Library::tex_of(const std::string& owner) const {
+    if (owner.size() < 2) return nullptr;
+    const int i = atoi(owner.c_str() + 1);
+    if (owner[0] == 'a') return i >= 0 && i < (int)actors.size() ? &actors[(size_t)i].tex : nullptr;
+    if (owner[0] == 'm') return i >= 0 && i < (int)meshes.size() ? &meshes[(size_t)i].tex : nullptr;
+    for (auto& r : rooms) if (r.f && r.f->stem == owner.substr(1)) return &r.tex;
+    return nullptr;
+}
+
+const LibTex* Library::later_look(const std::string& cat, const std::string& folder, const std::string& name) const {
+    const std::vector<LibTex>* tex = nullptr;
+    const DiscFile* first = nullptr;
+    if (cat == "characters") {
+        if (const LibActor* a = actor(folder)) tex = &a->tex, first = a->at.f;
+    } else if (cat == "weapons" || cat == "items" || cat == "doors") {
+        if (const LibMesh* m = mesh(folder)) tex = &m->tex, first = m->at.f;
+    }
+    if (!tex) return nullptr;
+    std::string want = name;
+    for (char& c : want) c = (char)tolower((unsigned char)c);
+    for (const LibTex& t : *tex)
+        if (t.f != first && !t.away && t.name == want) return &t;   // the names are lower case (TexCrop::file_name)
+    return nullptr;
+}
+
 const LibRoom* Library::room(const DiscFile* f) const {
     for (auto& r : rooms) if (r.f == f) return &r;
     return nullptr;
@@ -414,21 +439,29 @@ void Library::build_core(Disc& d, std::atomic<int>* done, std::atomic<int>* tota
     // a file read on a thread of the work: its content and the hashes of its textures (crops_for_mesh, crops_for_model: the
     // room's body and the meshes below, the models); without more - only what the catalog takes kept (the blocks, meshes,
     // models, motions), the rest given back there
+    struct Win { std::string hash, name; };                // a texture: its pixels, its window's name in the file
     struct Read {
         FileContent c;
         bool ok = false;                                   // analysed, a container
-        std::vector<std::vector<std::string>> mesh_tex;    // by c.meshes
-        std::vector<std::vector<std::string>> actor_tex;   // by c.actors
+        std::vector<std::vector<Win>> mesh_tex;            // by c.meshes
+        std::vector<std::vector<Win>> actor_tex;           // by c.actors
+        std::vector<Win> lent;                             // (S192) of a model of another file (Regina's in a weapon's)
     };
     const int nf = (int)files.size();
     // each made by its work, gone at its turn: only the files in work hold their content (a FileContent holds its VRAM, 1 MB,
     // from the start - one for every file at once was 236 MB to the textures' catalog, 420 MB with more)
     std::vector<std::unique_ptr<Read>> reads((size_t)nf);
-    auto hashes = [](std::vector<TexCrop>&& cr) {
-        std::vector<std::string> h;
-        h.reserve(cr.size());
-        for (auto& x : cr) h.push_back(std::move(x.hash));
-        return h;
+    auto wins = [](std::vector<TexCrop>&& cr) {
+        std::vector<Win> v;
+        v.reserve(cr.size());
+        for (auto& x : cr) v.push_back({std::move(x.hash), x.file_name()});
+        return v;
+    };
+    // (S192) the windows of every file by its parts (LibTex::part; -1 - the lent ones), for LibTex::away below; a texture of a model at one of
+    // its places, once by its pixels
+    std::unordered_map<const DiscFile*, std::unordered_map<int, std::vector<Win>>> wins_of;
+    auto put_tex = [&](std::vector<LibTex>& tv, const Win& w, const DiscFile* f, int part) {
+        if (std::none_of(tv.begin(), tv.end(), [&](const LibTex& t) { return t.hash == w.hash; })) tv.push_back({w.hash, f, part, w.name});
     };
     work_in_order(nf, 0, [&](int fidx) {
         const DiscFile* f = files[(size_t)fidx];
@@ -443,15 +476,16 @@ void Library::build_core(Disc& d, std::atomic<int>* done, std::atomic<int>* tota
         if (c.is_room)
             for (size_t mi = 0; mi < c.meshes.size(); mi++)
                 if (c.meshes[mi].kind == "room" && c.meshes[mi].block >= 0) {
-                    rd.mesh_tex[mi] = hashes(crops_for_mesh(c.vram, c.meshes[mi].tris));
+                    rd.mesh_tex[mi] = wins(crops_for_mesh(c.vram, c.meshes[mi].tris));
                     break;
                 }
         for (size_t mi = 0; mi < c.meshes.size(); mi++) {
             const MeshPart& mp = c.meshes[mi];
-            if (mp.block >= 0 && !mp.hdrs.empty() && mp.kind != "room") rd.mesh_tex[mi] = hashes(crops_for_mesh(c.vram, mp.tris));
+            if (mp.block >= 0 && !mp.hdrs.empty() && mp.kind != "room") rd.mesh_tex[mi] = wins(crops_for_mesh(c.vram, mp.tris));
         }
         for (size_t ai = 0; ai < c.actors.size(); ai++)
-            if (c.actors[ai].block >= 0) rd.actor_tex[ai] = hashes(crops_for_model(c.vram, c.actors[ai].model));
+            if (c.actors[ai].block >= 0) rd.actor_tex[ai] = wins(crops_for_model(c.vram, c.actors[ai].model));
+            else for (Win& w : wins(crops_for_model(c.vram, c.actors[ai].model))) rd.lent.push_back(std::move(w));
         if (!more) {
             Bytes().swap(c.raw);
             std::vector<DatEntry>().swap(c.ents);
@@ -478,7 +512,7 @@ void Library::build_core(Disc& d, std::atomic<int>* done, std::atomic<int>* tota
                     LibRoom r;
                     r.f = f;
                     for (uint32_t h : m.hdrs) r.keys.push_back(group_key_blk(c.blocks[m.block].data, c.blocks[m.block].dest, h, false));
-                    for (auto& h : rd.mesh_tex[(size_t)(&m - &c.meshes[0])]) r.tex.push_back({h, f, 10000 + (int)(&m - &c.meshes[0])});
+                    for (auto& w : rd.mesh_tex[(size_t)(&m - &c.meshes[0])]) r.tex.push_back({w.hash, f, 10000 + (int)(&m - &c.meshes[0]), w.name});
                     rooms.push_back(std::move(r));
                     break;
                 }
@@ -542,10 +576,7 @@ void Library::build_core(Disc& d, std::atomic<int>* done, std::atomic<int>* tota
                 actors.push_back(std::move(la));
             }
             // текстуры этого места: та же модель в другой комнате бывает в другой раскраске — своя картинка
-            for (auto& h : rd.actor_tex[ai]) {
-                auto& tv = actors[idx].tex;
-                if (std::none_of(tv.begin(), tv.end(), [&](const LibTex& t) { return t.hash == h; })) tv.push_back({h, f, (int)ai});
-            }
+            for (auto& w : rd.actor_tex[ai]) put_tex(actors[idx].tex, w, f, (int)ai);
             // движения файла с тем же числом костей — этой модели
             for (int si : file_sets)
                 if (sets[si].nbones == (int)a.model.bones.size() &&
@@ -574,20 +605,33 @@ void Library::build_core(Disc& d, std::atomic<int>* done, std::atomic<int>* tota
             auto it = mkey.find(mk);
             if (it != mkey.end()) {
                 meshes[it->second].also.push_back(pl);
-                for (auto& h : rd.mesh_tex[mi]) {
-                    auto& tv = meshes[it->second].tex;
-                    if (std::none_of(tv.begin(), tv.end(), [&](const LibTex& t) { return t.hash == h; })) tv.push_back({h, f, 10000 + (int)mi});
-                }
+                for (auto& w : rd.mesh_tex[mi]) put_tex(meshes[it->second].tex, w, f, 10000 + (int)mi);
                 continue;
             }
             LibMesh m;
             m.cat = cat; m.kind = mp.kind; m.keys = keys; m.lit = mp.lit; m.at = pl; m.ntris = nt; m.groups = mp.hdrs;
-            for (auto& h : rd.mesh_tex[mi]) m.tex.push_back({h, f, 10000 + (int)mi});
+            for (auto& w : rd.mesh_tex[mi]) m.tex.push_back({w.hash, f, 10000 + (int)mi, w.name});
             mkey[mk] = (int)meshes.size();
             meshes.push_back(std::move(m));
         }
+        auto& own = wins_of[f];
+        for (size_t mi = 0; mi < rd.mesh_tex.size(); mi++) if (!rd.mesh_tex[mi].empty()) own[10000 + (int)mi] = std::move(rd.mesh_tex[mi]);
+        for (size_t ai = 0; ai < rd.actor_tex.size(); ai++) if (!rd.actor_tex[ai].empty()) own[(int)ai] = std::move(rd.actor_tex[ai]);
+        if (!rd.lent.empty()) own[-1] = std::move(rd.lent);
         return true;
     });
+    // (S192) the other looks whose names are other pictures' elsewhere on their models; of the first file any window counts: the converter
+    // takes a PNG of the model's folder by them
+    auto part_away = [&](std::vector<LibTex>& tex, const LibPlace& at, const std::vector<LibPlace>& also, int add) {
+        for (LibTex& t : tex) {
+            if (t.f == at.f) continue;
+            auto other = [&](const std::vector<Win>& v) { return std::any_of(v.begin(), v.end(), [&](const Win& w) { return w.name == t.name && w.hash != t.hash; }); };
+            for (const auto& p : wins_of[at.f]) t.away = t.away || other(p.second);
+            for (const LibPlace& p : also) t.away = t.away || other(wins_of[p.f][p.part + add]);
+        }
+    };
+    for (LibActor& a : actors) part_away(a.tex, a.at, a.also, 0);
+    for (LibMesh& m : meshes) part_away(m.tex, m.at, m.also, 10000);
     // имена (папки) и подписи. Люди — персонажи игры по модели (ключ по содержимому; опознаны по лицам и комнатам, 06.10.2026):
     // у Гейл три модели (с оружием, без оружия, раненый), у Рика две; одна модель учёного (ST202, ST303 — разные раскраски)
     std::map<std::string, int> n;

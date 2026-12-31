@@ -15,6 +15,7 @@
 #include <set>
 
 #include "pieces.h"
+#include "room_states.h"
 #include "roombake.h"
 
 namespace dc {
@@ -72,6 +73,7 @@ struct Sec {                         // one section record (136 B at gamectx + 0
     uint32_t flags = 0;              // +48: bit 0 alive, bit 1 shown
     uint32_t gp = 0;                 // +60 & 0x1FFFFF
     int type = 0, f2 = 0, st = 0, mode = 0, order = 0;   // +46, +47, +39, +72, +74
+    int by = -1;                     // 25.12.2026 (S193): the command that moved it last (index into atoms)
     int place[3] = {0, 0, 0}, turn[3] = {0, 0, 0};
     int rest_p[3] = {0, 0, 0}, rest_t[3] = {0, 0, 0};   // the CREATE's own place and turn
     int pcat = 0, pnum = -1;         // +64: ATTACH parent (3 section, 2 actor, 4 effect object)
@@ -112,6 +114,7 @@ struct Cam {                         // the camera struct 0x800B7904 (the fields
     int mode = 0, param = 0;         // +0x70 / +0x71
     int rec = -1, recsub = -1;       // the room camera in force (record index; its +2 = field 11)
     int phase = 0;                   // +0x83 (field 10)
+    int end = 0;                     // +0x58: a 36's end (vm_cam_eval), 0 as a camera comes on (S205)
     double eye[3] = {0, 0, 0}, tgt[3] = {0, 0, 0}, deye[3] = {0, 0, 0}, dtgt[3] = {0, 0, 0};
     int espd = 0, eacc = 0, eturn = 0, tspd = 0, tacc = 0, tturn = 0;
     bool orbit = false, odone = true;
@@ -121,6 +124,19 @@ struct Cam {                         // the camera struct 0x800B7904 (the fields
     int shake[2] = {0, 0};           // fields 12 / 13
     bool scripted = false, cut = false, exact = true;
     std::map<int, int32_t> extra;    // fields not modelled (stored as written)
+};
+
+// 23.12.2026 (S188, the player in ST404: "Regina stands not there at all, climbs not so"): the game's motion player (the bytes at
+// actor +76) and what it makes of the model: each part's turns and the root part's place off the actor's. The game steps them
+// toward the frame by a share of the rest a tick, so a pose goes from what was there into the motion (the blend) and from frame
+// to frame; the climb of ST404 is three frames a press, each from the one before
+struct Pose {
+    bool on = false;                 // the figure is known (VmFigs)
+    int clip = -1;                   // VmFigs::clips; -1 - none: the rest pose
+    int fl = 0;                      // +16: 1 loop, 2 backwards, 4 double, 8 half speed, 0x10 the root at once, 0x20 stopped
+    int idx = 0, hold = 0, blend = 0;   // +45 the key, +22 its ticks left, +17 the blend's left
+    int root[3] = {0, 0, 0};         // +68..+72 of the first part
+    std::vector<uint16_t> ang;       // +40..+44 of each part
 };
 
 struct Act {                         // one actor record (608 B; 10 = Regina)
@@ -142,9 +158,28 @@ struct Act {                         // one actor record (608 B; 10 = Regina)
     std::vector<std::array<int, 3>> route;
     size_t ri = 0;
     std::map<int, int32_t> extra;
+    // 23.12.2026 (S188): the game's law of a scripted move of Regina and people (law_step)
+    int md = 0, mstep = 0;           // +61 / +62: the mode under way (0 - none: the motion plays on where it stands), its step
+    int vel[3] = {0, 0, 0};          // +64..+68: the speed along its own axes, mm a tick (a move's; SET fields 23..25)
+    int tturn = 90;                  // +500: the turn on the spot a tick; modes 4 and 11 - the facing to turn to
+    int64_t dprev = -1;              // +464: how far the point was the tick before, squared; -1 - not yet
+    bool nofoot = false;             // +396: a walk of mode 1 / 15 took the standing foot's hold off (till she is given back)
+    bool foot = true;                // +448 bit 0 (Regina's): any other move took it off
+    bool known = false;              // it stands where the script or her door put it (else a walk's length is a guess)
+    Pose pose;
+    int pplay = -1;                  // the `play` the pose is of, where the studio starts the motion (an actor of its own mind)
 };
 
-struct Gim { bool on = false; int type = 0, param = 0, state = 0; int p[4] = {0, 0, 0, 0}; int from = 0; };
+struct Gim {
+    bool on = false;
+    int type = 0, param = 0, state = 0;
+    int p[4] = {0, 0, 0, 0};
+    int from = 0;
+    // 25.12.2026 (S193): a lift's work area (lift_big, lift_cabin): its speed, its way (+1 the walls go down), the way it needs to stop,
+    // the section of the gate that rides now
+    int v = 0, dir = 0, brake = 0, gate = 3;
+    int atom = -1;                          // the command that set it going
+};
 
 struct Mach {
     int tick = -1;                   // the last tick run (-1: the room entered, nothing run)
@@ -187,11 +222,30 @@ struct Mach {
     int mcam = -1;
     uint32_t dk_gp[kVmSections] = {};
     int dk_pl[kVmSections][3] = {};
+    bool mash_on = false;                   // (S188) 0x47: the button presses are counted since mash_from (-1: never yet)
+    int mash_from = -1, presses = 0;
+    int over = -1;                          // (S188) the tick the script ends the game (its main mode made 4)
+    unsigned roster_used = 0;               // (S143) the roster's records ROSTER_DINO put in here (the game's r[3] bit 0)
+    std::vector<VmLamp> lamp;               // 25.12.2026 (S193): the game's table of lamps, as the run has it
+    std::set<int> alone;                    // (S143) the FOLLOWER lines told that nobody follows Regina in
 };
 
 bool flag(const Mach& m, int key) {
     auto it = m.flags.find(key);
     return it != m.flags.end() && it->second;
+}
+
+// 15.12.2026 (S143): the game's test of a point in four corners (func_80076920, as ui_cams.cpp in_zone): q - 4 x (s16 x, s16 z);
+// the R3000's 32-bit products, every edge inclusive
+bool quad_holds(const uint8_t* q, int px, int pz) {
+    int x[4], z[4];
+    for (int k = 0; k < 4; k++) {
+        x[k] = s16(q + k * 4);
+        z[k] = s16(q + 2 + k * 4);
+    }
+    auto mul = [](int a, int b) { return (int32_t)(uint32_t)(uint64_t)((int64_t)a * b); };
+    return mul(z[1] - z[0], px - x[0]) >= mul(x[1] - x[0], pz - z[0]) && mul(x[3] - x[0], pz - z[0]) >= mul(z[3] - z[0], px - x[0]) &&
+           mul(x[1] - x[2], pz - z[2]) >= mul(z[1] - z[2], px - x[2]) && mul(z[3] - z[2], px - x[2]) >= mul(x[3] - x[2], pz - z[2]);
 }
 
 }  // namespace
@@ -208,9 +262,12 @@ struct RoomTimeline::Impl {
     // (gone_setters); an atom of no known sub - all subs can (-1)
     std::map<int, std::set<int>> setter_subs;
     VmOptions opt;
+    int stage = 0;                   // 25.12.2026 (S193): RoomInfo::stage
     int extra_sub = -1, extra_slot = -1, extra_at = -1;
     int door_atom = -1;              // (S122) the FOLLOWER line VmOptions::door_scene names (-1: none)
+    unsigned q_pm = 0, q_rm = 0;     // (S133) the actor slots 0..9 the script places (20 / 59 / 5B) and addresses (22 / 2F / 48 2 s)
     bool extra_zone = false;         // a run zone (0x28 type 3) starts extra_sub: Regina walks in (not while a scene holds her)
+    int extra_zone_atom = -1;        // (S143) that zone's line (the first)
     std::set<int> force_at;          // ticks the studio starts extra_sub although it waits (nothing else changed the tick before)
     std::vector<Mach> keys;
     // (S102) the game's room model (VmOptions::model): the script as it runs here, assembled, each camera record's routine, and the
@@ -236,10 +293,34 @@ struct Run {
     int open = -1;                             // the scene open (index into scenes)
     int nest = 0;
     bool vis = false;                          // a visible event this tick
+    int cur = -1;                              // 25.12.2026 (S193): the command being run
     std::vector<int>* asked = nullptr;         // 03.12.2026 (S101): RoomTimeline::asked (null: a replay for at())
     bool* sub_script = nullptr;                // (S101) RoomTimeline::sub_script (null: a replay for at())
+    std::map<int, VmRan>* ran = nullptr;       // (S188) RoomTimeline::ran (null: a replay for at())
+    bool* mash = nullptr;                      // (S188) RoomTimeline::mash
+    std::vector<VmAsk>* quest = nullptr;       // 25.12.2026 (S193): RoomTimeline::questions
     Run(const Impl& i, Mach& mm) : I(i), m(mm) {}
 };
+
+// (S188) routine `sub` begins in task k by command `how` of routine `by`: noted the first time; with VmOptions::by the run came to
+// the routine asked for
+void ran_note(Run& R, int sub, int k, int how, int by) {
+    Mach& m = R.m;
+    if (R.ran && !R.ran->count(sub)) {
+        VmRan r;
+        r.task = k;
+        r.tick = std::max(0, m.tick);
+        r.how = how;
+        r.by = by;
+        r.scene = R.open;
+        R.ran->emplace(sub, r);
+    }
+    if (R.I.opt.by >= 0 && sub == R.I.opt.start_sub && m.sub_tick < 0) {
+        m.sub_tick = std::max(0, m.tick);
+        m.sub_task = k;
+        if (R.sub_script) *R.sub_script = true;
+    }
+}
 
 // (S101) a story flag a TESTFLAG / 0x52 tests: noted when the start did not name it and the run has not set it (banks 1-3 - the
 // script's own scene state and its task signals - never)
@@ -316,9 +397,17 @@ void emit(Run& R, int k, int atom, VmEvent::Kind kind, bool vis, const std::stri
 void set_flag(Run& R, int key, bool v) { R.m.flags[key] = v; }
 
 void scene_take(Run& R, int k, int atom, const char* why) {
-    if (!R.scenes || R.open >= 0 || atom < 0) return;
+    if (!R.scenes || atom < 0) return;
     const ScriptAtom& a = R.I.atoms[atom];
+    if (R.open >= 0) {   // (S188) one more command of the open scene
+        std::vector<VmScene::Take>& t = (*R.scenes)[(size_t)R.open].takes;
+        for (const VmScene::Take& x : t)
+            if (x.at == a.old && x.nid == a.nid) return;
+        if (t.size() < 64) t.push_back({a.old, a.nid, R.m.tick});
+        return;
+    }
     VmScene s;
+    s.takes.push_back({a.old, a.nid, R.m.tick});
     s.id = a.old >= 0 ? strfmt("S%04X", (unsigned)a.old) : strfmt("N%d", a.nid);
     s.task = k;
     s.sub = k >= 0 ? R.m.t[k].sub : -1;
@@ -347,7 +436,7 @@ void extra_lost(Run& R, int k, int slot, int atom, const std::string& how) {
     if (m.extra_tick == m.tick && m.extra_tries < 3) {
         m.extra_tries++;
         m.extra_started = false;
-        m.sub_tick = m.sub_task = -1;
+        if (R.I.opt.by < 0) m.sub_tick = m.sub_task = -1;
         emit(R, k, atom, VmEvent::TASK, false, strfmt("%s takes task %d in the tick the studio started sub %d there: the studio starts it again", how.c_str(), slot, sub), slot);
         return;
     }
@@ -356,6 +445,25 @@ void extra_lost(Run& R, int k, int slot, int atom, const std::string& how) {
 }
 
 // ------------------------------------------------------------------ camera
+
+// 15.12.2026 (S143): the room's camera of a moving record (not type 1, 34, 35) where the game puts it for Regina where the run has
+// her (vm_cam_eval; with VmOptions::from_room: the run knows where she is) - when it takes the record and each tick while a record
+// leads it (mode 0, 9): a flight of the script then starts where the game's does (ST102 sub 8: from the rail camera's eye
+// -793 -1431 2458). false: the record's own numbers stay
+bool cam_follow(Run& R) {
+    Cam& c = R.m.cam;
+    if (!R.I.opt.from_room || c.rec < 0 || c.rec >= (int)R.I.cams.size()) return false;
+    const uint8_t* p = R.I.cams[c.rec].raw;
+    if (p[0] == 1 || p[0] == 34 || p[0] == 35) return false;
+    const float g[3] = {(float)R.m.a[10].pos[0], (float)R.m.a[10].pos[1], (float)R.m.a[10].pos[2]};
+    float e[3], t[3];
+    if (!vm_cam_eval(p, g, e, t, &c.end)) return false;
+    for (int i = 0; i < 3; i++) {
+        c.eye[i] = c.deye[i] = e[i];
+        c.tgt[i] = c.dtgt[i] = t[i];
+    }
+    return true;
+}
 
 void cam_from_rec(Run& R, int rec) {
     Cam& c = R.m.cam;
@@ -367,6 +475,8 @@ void cam_from_rec(Run& R, int rec) {
     }
     c.rec = rec;
     c.recsub = r[2];
+    c.end = 0;
+    cam_follow(R);   // (S143)
 }
 
 void run_task(Run& R, int k);
@@ -417,6 +527,7 @@ bool start_task(Run& R, int slot, int sub, int atom, int by = -1) {
     t.scene = self && t.scene;
     t.extra = mine && self && !script_own;
     t.from = std::max(0, m.tick);
+    ran_note(R, sub, slot, fork ? 0x01 : 0, by >= 0 && by < kVmTasks && by != slot ? m.t[by].sub : -1);   // (S188)
     return true;
 }
 
@@ -474,17 +585,13 @@ void glide(double* cur, const double* dst, int& spd, int acc, int turn, Cam& c) 
     double d[3] = {dst[0] - cur[0], dst[1] - cur[1], dst[2] - cur[2]};
     const double len = sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
     if (len < 1e-6) return;
-    spd = std::max(10, std::min(10000, spd + acc));
     if (turn != 0) c.exact = false;   // a curved flight (func_800265E4 not decoded): drawn straight
-    if (len <= spd) {
-        for (int i = 0; i < 3; i++) cur[i] = dst[i];
-        return;
-    }
-    for (int i = 0; i < 3; i++) cur[i] += d[i] / len * spd;
+    vm_cam_glide(cur, dst, spd, acc);
 }
 
 void camera_step(Run& R) {
     Cam& c = R.m.cam;
+    if (c.mode == 0 || c.mode == 9) cam_follow(R);   // (S143) a moving record after Regina
     if (c.mode == 2) {
         glide(c.eye, c.deye, c.espd, c.eacc, c.eturn, c);
         glide(c.tgt, c.dtgt, c.tspd, c.tacc, c.tturn, c);
@@ -563,8 +670,12 @@ int32_t getp(Run& R, int k, int cat, int num, int f) {
         if (f == 2) return g.param;
         return 0;
     }
+    case 7:   // 25.12.2026 (S193): a lamp of the room - its place, its colour
+        if (num < 0 || num >= (int)m.lamp.size() || f < 0 || f > 5) return 0;
+        return f < 3 ? m.lamp[(size_t)num].pos[f] : m.lamp[(size_t)num].col[f - 3];
     default: {
-        auto it = m.other.find(okey(cat, num, f));
+        if (cat == 0 && f == 0 && m.mash_from >= 0) return m.presses;   // (S188) the button presses counted (0x47)
+        auto it = m.other.find(okey(cat, cat == 0 ? 0 : num, f));   // (S143) category 0 (the game's) has no number
         const int32_t v = it == m.other.end() ? 0 : it->second;
         return cat == 4 && f == 0 ? (v & 1) : v;   // effect objects share the header: property 0 reads bit 0 only
     }
@@ -587,6 +698,12 @@ bool setp(Run& R, int k, int cat, int num, int f, int32_t v) {
         if (f == 2) { a.variant = v & 0xFF; return false; }
         if (f >= 3 && f <= 5) { a.pos[f - 3] = w16(v); return (a.flags & 3) == 3; }
         if (f >= 6 && f <= 8) { a.rot[f - 6] = w16(v); return (a.flags & 3) == 3; }
+        if (f >= 23 && f <= 25) a.vel[f - 23] = w16(v);   // (S188) its speed: a motion the script walks it with
+        if (f == 19 && (v & 0xFFFF) == 4) {   // (S188) +60..+63: the script holds it, no move (ST404 @0408: before she is placed)
+            a.held = true;
+            a.md = a.mstep = 0;
+            a.moving = a.pend = false;
+        }
         a.extra[f] = v;
         return false;
     }
@@ -598,8 +715,8 @@ bool setp(Run& R, int k, int cat, int num, int f, int32_t v) {
         case 0: { s.flags = (uint32_t)v; s.cam = k == 9; return drawn != ((s.flags & 3) == 3 && s.mode < 4); }   // (S55) cam
         case 1: s.type = v & 0xFF; return false;
         case 2: s.f2 = v & 0xFF; return false;
-        case 3: case 4: case 5: s.place[f - 3] = w16(v); return drawn;
-        case 6: case 7: case 8: s.turn[f - 6] = w16(v); return drawn;
+        case 3: case 4: case 5: s.place[f - 3] = w16(v); s.by = R.cur; return drawn;
+        case 6: case 7: case 8: s.turn[f - 6] = w16(v); s.by = R.cur; return drawn;
         case 10: s.st = v & 0xFF; return false;
         case 14: {
             s.mode = v & 0xFF;
@@ -633,8 +750,14 @@ bool setp(Run& R, int k, int cat, int num, int f, int32_t v) {
         else if (f == 2) g.param = v & 0xFF;
         return false;
     }
+    case 7:   // 25.12.2026 (S193)
+        if (num < 0 || num >= (int)m.lamp.size() || f < 0 || f > 5) return false;
+        (f < 3 ? m.lamp[(size_t)num].pos[f] : m.lamp[(size_t)num].col[f - 3]) = f < 3 ? w16(v) : v & 0xFF;
+        m.lamp[(size_t)num].moved = true;
+        return false;
     default:
-        m.other[okey(cat, num, f)] = v;
+        if (cat == 0 && f == 0) m.presses = v;   // (S188)
+        m.other[okey(cat, cat == 0 ? 0 : num, f)] = v;   // (S143) category 0 has no number
         return false;
     }
 }
@@ -697,9 +820,13 @@ bool live_setter(const Run& R, int key) {
     return false;
 }
 
+bool lift_kind(const Run& R, int type);
+bool lift_on(const Run& R);
+
 bool is_ext(const Run& R, int key, int* from = nullptr) {
     if (R.I.ext_flags.count(key)) return true;
     if (key / 1000 != 3) return false;
+    if (key == 3033 && lift_on(R)) return false;   // 25.12.2026 (S193): the lift raises it itself when it stands
     bool ext = R.I.sets.count(key) == 0 || (R.I.opt.gone_setters && !live_setter(R, key));
     for (const Act& a : R.m.a)
         if (a.pend && a.aflag == key % 1000) {
@@ -728,6 +855,7 @@ void ext_flag_wait(Run& R, int k, int atom, int key, int since) {
         if (!is_ext(R, key))
             emit(R, k, atom, VmEvent::WAIT, false, strfmt("waits for flag %d/%d (%s)", key / 1000, key % 1000,
                                                           s != R.I.sets.end() ? ("a task of the script sets it: SETFLAG " + old_place(s->second)).c_str()
+                                                                              : key == 3033 && lift_on(R) ? "the lift raises it when it stands"
                                                                               : "nothing in this room's script sets it"));
     }
     t.ext_key = key;
@@ -796,6 +924,8 @@ void moves_done(Mach& m, int key) {
         }
         a.moving = false;
         a.pend = false;
+        if (a.md) a.mstep = 99;   // (S188) law_step: over, it stands
+        a.vel[0] = a.vel[1] = a.vel[2] = 0;
     }
 }
 
@@ -940,6 +1070,7 @@ int sync_hold(const Run& R, int k, int* who) {
 // entrance over (estimated: kDoorEntrance ticks, its motion's end is the game's) the camera goes back to the room's, Regina
 // shows, the flags go off. true - over (the line done); false - it stands on the line
 const int kDoorShow = 27, kDoorEntrance = 60;
+void door_pose(const Run& R, int slot, Act& a);   // (S188) its pose: pose_stand, then its entrance (below)
 bool door_step(Run& R, int k, int i, const Bytes& b) {
     Mach& m = R.m;
     const int slot = u8a(b, 1);
@@ -957,6 +1088,7 @@ bool door_step(Run& R, int k, int i, const Bytes& b) {
         a.held = true;
         a.exact = false;
         a.mtick = m.tick;
+        door_pose(R, slot, a);   // (S188)
         m.a[slot] = a;
         set_flag(R, 1002, true);
         set_flag(R, 1005, true);
@@ -983,6 +1115,7 @@ bool door_step(Run& R, int k, int i, const Bytes& b) {
         d.motion = d.kind == 2 ? 8 : -1;
         d.mflags = 0;
         d.mtick = m.tick;
+        door_pose(R, slot, d);   // (S188)
         g.flags &= ~2u;
         Cam& c = m.cam;
         c.mode = 2;
@@ -1023,6 +1156,157 @@ bool door_step(Run& R, int k, int i, const Bytes& b) {
     return true;
 }
 
+// ------------------------------------------------------------------ motions and poses
+
+// 23.12.2026 (S188): the game's motion player, read from its code. A step (func_800607FC) moves the root part's place and every
+// part's turns toward the key's frame by 4096 / (ticks left of the key + the blend's left) of 4096 (the shorter way round), then
+// both counts go down by one. A tick (func_80060B0C) goes on to the next key when the key's ticks ran out - the last key closes
+// the motion: once around with bit 1, else it stops there (bit 0x20: the ticks left stay, so the pose nears the frame by the same
+// share each tick) - and makes a step. 0x24 (func_80061094) starts a motion with a step of its own from its start key; blend 0:
+// every part's turns are zeroed first. A move's own motion (func_80060A20) starts from its first key the same way
+int share12(int a, int b, int s) { return ((a * (4096 - s)) >> 12) + ((b * s) >> 12); }
+
+void pose_step(const VmClip& c, Pose& p) {
+    const int last = (int)c.keys.size() - 1;
+    const int e = std::clamp((p.fl & 2) ? last - p.idx : p.idx, 0, last);
+    const int fr = c.keys[(size_t)e].frame;
+    if (fr < (int)c.fr.size()) {
+        const FramePose& f = c.fr[(size_t)fr];
+        const int left = p.hold + p.blend, s = left > 0 ? 4096 / left : 4096;
+        const int to[3] = {f.tx, f.ty, f.tz};
+        for (int q = 0; q < 3; q++) p.root[q] = (p.fl & 0x10) ? to[q] : share12(p.root[q], to[q], s);
+        const size_t n = std::min(p.ang.size(), f.ang.size());
+        for (size_t q = 0; q < n; q++) {
+            const int a = p.ang[q] & 4095;
+            int b = f.ang[q];
+            if (b - a > 2048) b -= 4096;
+            else if (b - a < -2048) b += 4096;
+            p.ang[q] = (uint16_t)(share12(a, b, s) & 4095);
+        }
+    }
+    if (p.blend > 0) p.blend--;
+    p.hold = (p.hold - 1) & 255;
+}
+
+void pose_tick(const VmFigs& F, Pose& p) {
+    if (!p.on || p.clip < 0) return;
+    const VmClip& c = F.clips[(size_t)p.clip];
+    const int last = (int)c.keys.size() - 1, fl = p.fl;
+    auto ticks = [&](int i) { return (int)c.keys[(size_t)std::clamp(i, 0, last)].hold; };
+    if (fl & 0x20) p.hold = (p.hold + 1) & 255;
+    else if (p.hold == 0) {
+        const int was = p.idx;
+        p.idx = was + 1;
+        if (fl & 4) {   // double speed: the keys of one tick are left out
+            if (last < p.idx) p.idx = (fl & 1) ? 0 : was;
+            if ((ticks(p.idx) >> 1) == 0) p.idx++;
+        }
+        if (p.idx >= last && !(fl & 1)) p.fl |= 0x20;
+        if (last < p.idx) p.idx = (fl & 1) ? 0 : p.idx - 1;
+        p.hold = ticks((fl & 2) ? last - p.idx : p.idx);
+        if ((fl & 4) && p.hold >= 2) p.hold >>= 1;
+        if (fl & 8) p.hold = (p.hold << 1) & 255;
+    }
+    pose_step(c, p);
+}
+
+void pose_play(const VmFigs& F, Pose& p, int clip, int fl, int start, int blend) {   // 0x24
+    const VmClip& c = F.clips[(size_t)clip];
+    const int last = (int)c.keys.size() - 1;
+    p.clip = clip;
+    p.fl = fl;
+    p.idx = (fl & 2) ? std::max(0, last - start) : std::min(start, last);
+    p.hold = c.keys[(size_t)std::clamp(start, 0, last)].hold;
+    if (fl & 8) p.hold = (p.hold << 1) & 255;
+    p.blend = blend;
+    if (blend == 0) std::fill(p.ang.begin(), p.ang.end(), (uint16_t)0);
+    pose_step(c, p);
+}
+
+void pose_begin(const VmFigs& F, Pose& p, int clip, int fl, int blend) {   // a move's own motion
+    p.clip = clip;
+    p.fl = fl;
+    p.idx = 0;
+    p.hold = F.clips[(size_t)clip].keys[0].hold;
+    p.blend = blend;
+    pose_step(F.clips[(size_t)clip], p);
+}
+
+const std::vector<Bone>* figure_of(const VmFigs& F, int n, const Act& a) {
+    if (n == 10) return F.regina.empty() ? nullptr : &F.regina;
+    const auto it = F.models.find(a.model & 0x1FFFFFu);
+    return a.model && it != F.models.end() ? &it->second : nullptr;
+}
+
+// motion i of an actor's own list (0x20 +20 ...); -1 none
+int list_clip(const VmFigs& F, int n, const Act& a, int i) {
+    const std::vector<Bone>* B = figure_of(F, n, a);
+    uint32_t p = 0;
+    return B && a.mlist && i >= 0 && i < 64 && F.word(a.mlist + 4u * (uint32_t)i, p) ? F.clip(p, (int)B->size()) : -1;
+}
+
+// the motion of a scripted move by the entry of the game's list (actor +540): 1 stand, 2 walk, 4 back, 5 run, 6 / 7 of modes 7 and
+// 13; Regina's of CORE, a person's by the game's table 0x8009D004 of its own list
+int mode_clip(const VmFigs& F, int n, const Act& a, int entry) {
+    if (n == 10) return F.reg[entry & 7];
+    static const int people[8] = {0, 0, 1, 3, 0, 2, 0, 0};
+    const int c = list_clip(F, n, a, people[entry & 7]);
+    return c >= 0 ? c : list_clip(F, n, a, 0);
+}
+
+// what an actor the script does not pose plays (VmActor::play): its kind's own - a raptor's 5 walking, 23 running, else its 0
+int own_clip(const VmFigs& F, int n, const Act& a) {
+    if (n == 10 || a.kind == 1) return mode_clip(F, n, a, a.play == 2 ? 2 : a.play == 3 ? 5 : a.play == 4 ? 4 : 1);
+    if (a.kind == 2 && (a.play == 2 || a.play == 3)) return list_clip(F, n, a, a.play == 2 ? 5 : 23);
+    return list_clip(F, n, a, 0);
+}
+
+// at once in its own standing motion, looped (as it comes in); no motion known - its rest pose
+void pose_stand(const Run& R, int n, Act& a) {
+    const VmFigs* F = R.I.opt.figs.get();
+    a.pose = Pose();
+    a.pplay = a.play;
+    const std::vector<Bone>* B = F ? figure_of(*F, n, a) : nullptr;
+    if (!B || B->empty()) return;
+    Pose& p = a.pose;
+    p.on = true;
+    p.ang.assign(B->size() * 3, 0);
+    p.root[0] = (*B)[0].ox;
+    p.root[1] = (*B)[0].oy;
+    p.root[2] = (*B)[0].oz;
+    p.clip = own_clip(*F, n, a);
+    if (p.clip < 0) return;
+    const VmClip& c = F->clips[(size_t)p.clip];
+    p.fl = 1;
+    p.hold = c.keys[0].hold;
+    if (c.keys[0].frame < c.fr.size()) {
+        const FramePose& f = c.fr[c.keys[0].frame];
+        p.root[0] = f.tx;
+        p.root[1] = f.ty;
+        p.root[2] = f.tz;
+        for (size_t q = 0; q < p.ang.size() && q < f.ang.size(); q++) p.ang[q] = f.ang[q];
+    }
+}
+
+// where part `part` of a figure is off the actor's place, its facing taken, mm (the game's skeleton: func_80066260)
+bool part_off(const std::vector<Bone>& B, const Pose& p, int yaw, int part, float o[3]) {
+    if (part < 0 || part >= (int)B.size() || p.ang.size() < B.size() * 3) return false;
+    int way[32], n = 0;
+    for (int b = part; b >= 0 && b < (int)B.size() && n < 32; b = B[(size_t)b].parent) way[n++] = b;
+    M3 r = euler_xyz(0, yaw, 0);
+    o[0] = o[1] = o[2] = 0;
+    for (int q = n - 1; q >= 0; q--) {
+        const Bone& b = B[(size_t)way[q]];
+        const float at[3] = {q == n - 1 ? (float)p.root[0] : (float)b.ox, q == n - 1 ? (float)p.root[1] : (float)b.oy, q == n - 1 ? (float)p.root[2] : (float)b.oz};
+        float w[3];
+        mulv(r, at, w);
+        for (int k = 0; k < 3; k++) o[k] += w[k];
+        const size_t g = (size_t)way[q] * 3;
+        r = mul(r, euler_xyz(p.ang[g], p.ang[g + 1], p.ang[g + 2]));
+    }
+    return true;
+}
+
 // ------------------------------------------------------------------ one command
 
 int exec(Run& R, int k) {
@@ -1036,6 +1320,7 @@ int exec(Run& R, int k) {
         return 1;
     }
     const int i = t.pc;
+    R.cur = i;   // (S193)
     const Bytes& b = A[i].b;
     const int op = b[0];
     const int jt = R.I.jt[i];
@@ -1132,6 +1417,7 @@ int exec(Run& R, int k) {
         t.poll_atom = -1;
         clear_wait(t);
         emit(R, k, i, VmEvent::TASK, false, strfmt("task %d continues as sub %d", k, sub));
+        ran_note(R, sub, k, 0x05, sub_of(R, i));   // (S188)
         return 0;
     }
     case 0x06: {   // KILL
@@ -1207,6 +1493,7 @@ int exec(Run& R, int k) {
         t.depth++;
         t.stack[t.sp++] = i + 1;
         t.pc = a;
+        ran_note(R, sub, k, 0x0F, sub_of(R, i));   // (S188)
         return 0;
     }
     case 0x11:
@@ -1271,10 +1558,24 @@ int exec(Run& R, int k) {
         return 1;
     }
     case 0x20: {   // ACTOR
-        const int slot = u8a(b, 1), death = u8a(b, 4);
+        // 14.12.2026 (S133): slot 10 and up - the game's creature queue (placement.h kQueueMax): it comes in at a free slot (not
+        // live, one the script neither places nor addresses, from 9 down), else it waits for one (here nobody dies)
+        int slot = u8a(b, 1);
+        const int q = slot >= kVmActors - 1 ? slot : -1, death = u8a(b, 4);
         if (death && flag(m, 4000 + death)) {
-            emit(R, k, i, VmEvent::ACTOR, false, strfmt("actor %d not created (dead: flag 4/%d)", slot, death), slot);
+            emit(R, k, i, VmEvent::ACTOR, false,
+                 q >= 0 ? strfmt("queue %d not created (dead: flag 4/%d)", q, death) : strfmt("actor %d not created (dead: flag 4/%d)", slot, death),
+                 q >= 0 ? -1 : slot);
             return next();
+        }
+        if (q >= 0) {
+            slot = -1;
+            for (int s = kVmActors - 2; s >= 0 && slot < 0; s--)
+                if (!(m.a[s].flags & 1) && !(((R.I.q_pm | R.I.q_rm) >> s) & 1u)) slot = s;
+            if (slot < 0) {
+                emit(R, k, i, VmEvent::ACTOR, false, strfmt("queue %d kind %d waits: no free actor slot", q, u8a(b, 2)), -1);
+                return next();
+            }
         }
         if (slot < kVmActors) {
             Act a;
@@ -1286,8 +1587,13 @@ int exec(Run& R, int k) {
             a.model = (uint32_t)s32a(b, 16);   // (S37q) the view's model and motion list
             a.mlist = (uint32_t)s32a(b, 20);
             a.mtick = m.tick;
+            a.known = true;   // (S188)
+            pose_stand(R, slot, a);
             m.a[slot] = a;
-            emit(R, k, i, VmEvent::ACTOR, true, strfmt("actor %d kind %d at %d %d %d turn %d", slot, a.kind, s16a(b, 8), s16a(b, 10), s16a(b, 12), a.rot[1]), slot);
+            emit(R, k, i, VmEvent::ACTOR, true,
+                 strfmt("actor %d kind %d at %d %d %d turn %d", slot, a.kind, s16a(b, 8), s16a(b, 10), s16a(b, 12), a.rot[1]) +
+                     (q >= 0 ? strfmt(" (queue %d)", q) : std::string()),
+                 slot);
         }
         return next();
     }
@@ -1380,6 +1686,19 @@ int exec(Run& R, int k) {
             a.mflags = u8a(b, 1);
             a.play = 1;   // (S37q) the view's model plays it from this tick
             a.mtick = m.tick;
+            // (S188) the handler puts the actor in the held state's motion-only step (+60 = 4, 0, 0, 0; its speed zeroed): a move
+            // under way ends where it is and raises no flag
+            a.md = a.mstep = 0;
+            a.moving = a.pend = false;
+            a.vel[0] = a.vel[1] = a.vel[2] = 0;
+            a.pplay = 1;
+            if (a.pose.on) {
+                const VmFigs& F = *R.I.opt.figs;
+                const uint32_t mv = (uint32_t)a.motion;
+                const int nb = (int)(a.pose.ang.size() / 3);
+                const int c = mv >= 0x80000000u ? F.clip(mv, nb) : sn != 10 ? list_clip(F, sn, a, (int)mv) : -1;
+                if (c >= 0) pose_play(F, a.pose, c, a.mflags, a.frame, u8a(b, 3));
+            }
             if (sn == 10) { m.regina_taken = true; take(R, k, i, "regina"); }
             emit(R, k, i, VmEvent::ACTOR, (a.flags & 3) == 3, strfmt("%s plays motion %X from frame %d", obj_name(2, sn).c_str(), (uint32_t)s32a(b, 4), a.frame), sn);
         }
@@ -1442,6 +1761,12 @@ int exec(Run& R, int k) {
         if (op == 0x2B) v = calc(getp(R, k, sc, sn, f), v, u8a(b, 1));
         const int oldphase = m.cam.phase;
         const bool vis = setp(R, k, sc, sn, f, v);
+        // (S188) the game's main mode (its word +40: field 6, its first half: field 2) made 4 - the game over: ST404's routine 7
+        // (she falls), ST407's 13, ST605's 13; the run ends a second and a half after it
+        if (op == 0x2A && sc == 0 && (f == 6 || f == 2) && v == 4 && m.over < 0) {
+            m.over = m.tick;
+            emit(R, k, i, VmEvent::OTHER, false, "game over");
+        }
         if (sc == 3 && sn < kVmSections) {
             const Sec& s = m.s[sn];
             const int32_t now = f == 0 ? (int32_t)s.flags : getp(R, k, sc, sn, f);   // field 0: the whole word written (it reads bit 0)
@@ -1531,6 +1856,7 @@ int exec(Run& R, int k) {
             Sec& s = m.s[sn];
             int* v = op == 0x31 ? s.place : s.turn;
             for (int q = 0; q < 3; q++) v[q] = w16(v[q] + t.loc[base + q]);
+            s.by = i;   // (S193)
             vis = (s.flags & 3) == 3;
             emit(R, k, i, VmEvent::SECTION, vis, strfmt("k%d %s %d %d %d -> %d %d %d", sn, op == 0x31 ? "MOVE_BY" : "ROTATE_BY", t.loc[base], t.loc[base + 1],
                                                          t.loc[base + 2], v[0], v[1], v[2]), sn);
@@ -1541,8 +1867,10 @@ int exec(Run& R, int k) {
                 else a.rot[q] = w16(a.rot[q] + t.loc[6 + q]);
             }
             emit(R, k, i, VmEvent::ACTOR, (a.flags & 3) == 3, strfmt("%s %s", obj_name(2, sn).c_str(), op == 0x31 ? "MOVE_BY" : "ROTATE_BY"), sn);
-        } else if (op == 0x31 && (sc == 4 || sc == 7)) {
-            for (int q = 0; q < 3; q++) m.other[okey(sc, sn, sc == 7 ? q : 3 + q)] += t.loc[q];
+        } else if (op == 0x31 && sc == 7) {   // (S193) a lamp
+            for (int q = 0; q < 3; q++) setp(R, k, 7, sn, q, getp(R, k, 7, sn, q) + t.loc[q]);
+        } else if (op == 0x31 && sc == 4) {
+            for (int q = 0; q < 3; q++) m.other[okey(sc, sn, 3 + q)] += t.loc[q];
         }
         return next();
     }
@@ -1563,9 +1891,11 @@ int exec(Run& R, int k) {
         if (sc == 2 && sn < kVmActors) {
             Act& a = m.a[sn];
             if (op == 0x36) {
-                a.moving = false;
+                const bool person = sn == 10 || a.kind == 1;   // (S188) only its place is written: a move of hers goes on from there
+                a.moving = person && a.moving;
                 a.exact = true;
-                if (a.play >= 2) { a.play = 0; a.mtick = m.tick; }   // (S37q) put there: a scripted walk ends
+                a.known = true;
+                if (!person && a.play >= 2) { a.play = 0; a.mtick = m.tick; }   // (S37q) put there: a scripted walk ends
             }
             if (sn == 10 && op == 0x36) { m.regina_taken = true; scene_take(R, k, i, "regina"); }
         }
@@ -1600,8 +1930,12 @@ int exec(Run& R, int k) {
                 const bool walk = human ? (md == 1 || md == 2 || md == 3 || md == 7 || md == 8 || md == 9 || md == 10 || md == 12 || md == 13 || md == 15)
                                         : (md == 1 || md == 2 || md == 3);
                 a.speed = run ? 130 : 54;
+                if (!human && a.kind == 2) a.speed = run ? 170 : 45;   // (S188) a raptor's own (g4_31_3C.md)
                 a.moving = walk;
-                if (human && (md == 6 || md == 14)) {   // turn to face the point
+                a.md = human && (md < 14 || md == 15 || md == 16) ? md : 0;   // (S188) the game's own steps (law_step)
+                a.mstep = 0;
+                a.dprev = -1;
+                if (human && md == 14) {   // turn to face the point
                     a.rot[1] = ((int)lround(atan2(a.tgt[0] - a.pos[0], a.tgt[2] - a.pos[2]) * 4096.0 / (2.0 * kPi))) & 4095;
                     a.exact = false;
                 }
@@ -1609,10 +1943,8 @@ int exec(Run& R, int k) {
                 a.pend = !(md == 5 && human);   // mode 5 of Regina / a human does not set the done flag (g4_31_3C.md)
                 // (S37q) what the view's model plays: Regina and a person walk, run or step back while a mode moves them, else
                 // stand (0, 12 and 14 keep their motion); another kind walks or runs while it moves
-                const int was = a.play;
-                if (human) {
-                    if (md != 0 && md != 12 && md != 14) a.play = !a.moving ? 0 : run ? 3 : (md == 3 || md == 13) ? 4 : 2;
-                } else if (a.moving) a.play = md == 2 ? 3 : 2;
+                const int was = a.play;   // (S188) Regina's and a person's: law_step, in this tick
+                if (!human && a.moving) a.play = md == 2 ? 3 : 2;
                 if (a.play != was) a.mtick = m.tick;
             } else {
                 a.amode = u8a(b, 1);
@@ -1623,7 +1955,13 @@ int exec(Run& R, int k) {
                 a.moving = !a.route.empty();
                 if (a.moving) for (int q = 0; q < 3; q++) a.tgt[q] = a.route[0][q];
                 a.pend = true;
-                if (a.moving && a.play != 2) { a.play = 2; a.mtick = m.tick; }   // (S37q) walking the route
+                const bool human = sn == 10 || a.kind == 1;   // (S188) the same steps, point after point
+                a.md = !human || !a.moving ? 0 : a.amode >= 1 && a.amode <= 13 && a.amode != 4 && a.amode != 5 && a.amode != 6 && a.amode != 11 ? a.amode : 1;
+                a.mstep = 0;
+                a.dprev = -1;
+                if (!human && a.kind == 2) a.speed = a.amode == 2 ? 170 : 45;
+                const int pl = !human && a.amode == 2 ? 3 : 2;
+                if (!a.md && a.moving && a.play != pl) { a.play = pl; a.mtick = m.tick; }   // (S37q) walking the route
             }
             a.pend_from = m.tick;
             a.pend_walk = a.moving;   // (S120)
@@ -1639,6 +1977,11 @@ int exec(Run& R, int k) {
             a.held = false;
             a.moving = false;
             a.pend = false;   // routine 1 again: the scripted move will not end and raise its done flag
+            a.md = a.mstep = 0;   // (S188)
+            a.vel[0] = a.vel[1] = a.vel[2] = 0;
+            a.nofoot = false;
+            a.foot = true;
+            a.pplay = -1;         // its own standing motion again
             if (a.play != 0) { a.play = 0; a.mtick = m.tick; }   // (S37q) the view's model: standing
             if (sn == 10) {
                 a.flags |= 2;
@@ -1762,6 +2105,11 @@ int exec(Run& R, int k) {
         ask(R, 11000 + u8a(b, 1));   // (S101)
         t.cond = flag(m, 11000 + u8a(b, 1)) ? 0x02 : 0x40;
         return next();
+    case 0x5F: {   // 25.12.2026 (S193): LIGHT - a lamp of the game's table put elsewhere (0) or recoloured (1)
+        const int n = u8a(b, 1), what = u8a(b, 2);
+        for (int q = 0; q < 3 && what <= 1; q++) setp(R, k, 7, n, what * 3 + q, s16a(b, 4 + 2 * q));
+        return next();
+    }
     case 0x54: {   // ATTACH
         const int pc = u8a(b, 1), pn = u8a(b, 2);
         if (sc == 3 && sn < kVmSections && (pc == 2 || pc == 3 || pc == 4)) {
@@ -1785,18 +2133,107 @@ int exec(Run& R, int k) {
             g.param = u8a(b, 3);
             for (int q = 0; q < 4; q++) g.p[q] = u8a(b, 4 + q);
             g.from = m.tick;
+            g.atom = i;   // (S193)
             m.g[slot] = g;
             std::string what;
             if (g.type == 2) what = strfmt(": k%d spins about Y by 64 per tick (not while flag 2/2)", g.p[0]);
             else if (g.type == 4) what = strfmt(": laser fence k%d / k%d blink every tick while flag 0/%d is clear", g.p[0], g.p[0] + 1, g.p[1]);
-            else what = " (stage code: not run by the studio)";
-            emit(R, k, i, VmEvent::EFFECT, g.type == 2 || g.type == 4, strfmt("gimmick %d type %d%s", slot, g.type, what.c_str()), slot);
+            else if (lift_kind(R, g.type)) {   // 25.12.2026 (S193)
+                auto fl = [](int f) { return f & 1 ? "1F" : f & 2 ? "B1" : "B3"; };
+                what = R.I.stage == 4 ? strfmt(": the lift's walls go %s, up to %d mm a tick", g.p[2] ? "up" : "down", g.p[1])
+                                      : strfmt(": the lift goes from %s to %s, its walls up to %d mm a tick", fl(g.p[2]), fl(g.p[3]), g.p[1]);
+            } else what = " (stage code: not run by the studio)";
+            emit(R, k, i, VmEvent::EFFECT, g.type == 2 || g.type == 4 || lift_kind(R, g.type), strfmt("gimmick %d type %d%s", slot, g.type, what.c_str()), slot);
         }
         return next();
     }
     case 0x59: case 0x5B: {   // ROSTER_DINO, FOLLOWER: the game decides whether it comes
         const int slot = u8a(b, 1);
         if (op == 0x5B && i == R.I.door_atom && m.door_t0 != -2 && slot < kVmActors) return door_step(R, k, i, b) ? next() : 1;   // (S122)
+        // 15.12.2026 (S143, the player: "in the cutscenes the characters sometimes stand not at all where they should"; ST102: two
+        // raptors over the game's one): a FOLLOWER line puts its dinosaur in only when one followed Regina in (VmOptions::followers)
+        // - nobody does here; told once a line (the scripts run it every tick), of no actor (no row of its own on the timeline)
+        if (op == 0x5B && !R.I.opt.followers) {
+            if (slot < kVmActors && !(m.a[slot].flags & 1) && m.alone.insert(i).second)
+                emit(R, k, i, VmEvent::ACTOR, false,
+                     strfmt("actor %d kind %d: no dinosaur follows Regina in from room %02X (she came in alone)", slot, u8a(b, 2), u8a(b, 20)), -1);
+            return next();
+        }
+        // (S143) ROSTER_DINO with the stage's roster (VmOptions::roster): the game's pick (func_80059740) - the record of room +16,
+        // alive (its death flag of bank 4 clear), not put in here yet, the nearest to where Regina came in; at its place and turn.
+        // One not asleep (+0x10 == 0) stands at a point of the place list (+12) of a quad that holds its place (the last such
+        // quad's): the game draws it at random, the studio takes the one VmOptions::random gives (~). None - nothing comes
+        if (op == 0x59 && R.I.opt.roster && R.I.opt.roster->size() >= 240 && slot < kVmActors) {
+            const uint8_t* ro = R.I.opt.roster->data();
+            const int64_t rx = std::llround(R.I.opt.regina[0]), rz = std::llround(R.I.opt.regina[2]);
+            int best = -1;
+            int64_t bd = 0;
+            for (int q = 0; q < 10; q++) {
+                const uint8_t* r = ro + q * 24;
+                if (r[1] != u8a(b, 16) || flag(m, 4000 + r[2]) || ((m.roster_used >> q) & 1u)) continue;
+                const int64_t dx = s16(r + 4) - rx, dz = s16(r + 8) - rz, d = dx * dx + dz * dz;
+                if (best < 0 || d < bd) {
+                    best = q;
+                    bd = d;
+                }
+            }
+            if (best < 0) {
+                emit(R, k, i, VmEvent::ACTOR, false,
+                     strfmt("actor %d kind %d: no live dinosaur of room %02X in the stage's roster - none comes", slot, u8a(b, 2), u8a(b, 16)), -1);
+                return next();
+            }
+            const uint8_t* r = ro + best * 24;
+            m.roster_used |= 1u << best;
+            Act a;
+            a.flags = 3;
+            a.kind = u8a(b, 2);
+            a.variant = u8a(b, 3);
+            a.pos[0] = s16(r + 4);
+            a.pos[1] = s16(r + 6);
+            a.pos[2] = s16(r + 8);
+            a.rot[1] = s16(r + 12);
+            a.exact = true;
+            std::string at = "its place in the roster";
+            if (s16(r + 16) == 0) {   // not asleep: a place list decides
+                const Bytes* blk = R.I.opt.block.get();
+                const uint32_t pa = (uint32_t)s32a(b, 12);
+                bool read = blk && pa >= 0x80100000u && (uint64_t)(pa - 0x80100000u) + 4 <= blk->size();
+                if (read) {
+                    const uint32_t t0 = pa - 0x80100000u, n = le32(blk->data() + t0);
+                    read = n < 256 && (uint64_t)t0 + 4 + (uint64_t)n * 20 <= blk->size();
+                    for (uint32_t e = 0; read && e < n; e++) {
+                        const uint32_t eo = t0 + 4 + e * 20;
+                        if (!quad_holds(blk->data() + eo, s16(r + 4), s16(r + 8))) continue;
+                        const uint64_t lo = (uint64_t)eo + le32(blk->data() + eo + 16);
+                        const uint32_t cnt = lo + 4 <= blk->size() ? le32(blk->data() + lo) : 0;
+                        if (cnt == 0 || cnt > 4096 || lo + 4 + (uint64_t)cnt * 8 > blk->size()) {
+                            read = false;
+                            break;
+                        }
+                        const uint32_t pick = (uint32_t)((R.I.opt.random + R.I.opt.random) & 0xFF) % cnt;
+                        a.pos[0] = s16(blk->data() + lo + 4 + pick * 8);
+                        a.pos[2] = s16(blk->data() + lo + 6 + pick * 8);
+                        a.exact = false;
+                        at = strfmt("point %u of %u of its place list: the game's is one at random", pick + 1, cnt);
+                    }
+                }
+                if (!read) {
+                    a.exact = false;
+                    at = "its place in the roster (its place list not read: the game may stand it elsewhere)";
+                }
+            }
+            a.model = (uint32_t)s32a(b, 4);
+            a.mlist = (uint32_t)s32a(b, 8);
+            a.mtick = m.tick;
+            a.known = a.exact;   // (S188)
+            pose_stand(R, slot, a);
+            m.a[slot] = a;
+            emit(R, k, i, VmEvent::ACTOR, true,
+                 strfmt("%sactor %d kind %d: roster dinosaur %d of room %02X at %d %d %d (%s)", a.exact ? "" : "~", slot, a.kind, r[0],
+                        u8a(b, 16), (int)a.pos[0], (int)a.pos[1], (int)a.pos[2], at.c_str()),
+                 slot);
+            return next();
+        }
         if (slot < kVmActors && !(op == 0x5B && (m.a[slot].flags & 1))) {
             Act a;
             a.flags = 3;
@@ -1807,6 +2244,7 @@ int exec(Run& R, int k) {
             a.model = (uint32_t)s32a(b, op == 0x59 ? 4 : 12);   // (S37q) the view's model and motion list
             a.mlist = (uint32_t)s32a(b, op == 0x59 ? 8 : 16);
             a.mtick = m.tick;
+            pose_stand(R, slot, a);   // (S188)
             m.a[slot] = a;
             emit(R, k, i, VmEvent::ACTOR, true, op == 0x59 ? strfmt("~actor %d kind %d from the stage roster (place: the game's)", slot, a.kind)
                                                            : strfmt("~actor %d kind %d follows Regina in at %d %d %d (if it was following)", slot, a.kind, s16a(b, 4), s16a(b, 6), s16a(b, 8)), slot);
@@ -1835,13 +2273,25 @@ int exec(Run& R, int k) {
     case 0x3F: case 0x41: case 0x6C:
         emit(R, k, i, VmEvent::OTHER, false, strfmt("collision %02X %02X %02X %02X", op, u8a(b, 1), u8a(b, 2), u8a(b, 3)));
         return next();
+    case 0x47:   // (S188) the button presses (g5_3D_4D.md): 1 - counted from none, shown on the screen; else - no more, the count stays
+        if (u8a(b, 1) == 1) {
+            m.mash_on = true;
+            m.mash_from = m.tick;
+            m.presses = 0;
+            if (R.mash) *R.mash = true;
+            emit(R, k, i, VmEvent::OTHER, false, strfmt("the player presses buttons: the presses counted%s", R.I.opt.mash ? "" : " (none in this run)"));
+        } else {
+            if (m.mash_on) emit(R, k, i, VmEvent::OTHER, false, strfmt("the button presses counted: %d", m.presses));
+            m.mash_on = false;
+        }
+        return next();
     default:
         if (op >= 0x72) {
             problem(R, strfmt("unknown opcode %02X at %s (task %d): ended", op, where(R, i).c_str(), k));
             m.t[k] = Task();
             return 1;
         }
-        return next();   // 0x40 0x47 0x4A 0x4E..0x50 0x53 0x56 0x57 0x5D..0x6F: nothing the studio draws
+        return next();   // 0x40 0x4A 0x4E..0x50 0x53 0x56 0x57 0x5D..0x6F: nothing the studio draws
     }
 }
 
@@ -1870,38 +2320,314 @@ void run_slot(Run& R, int k) {
     run_task(R, k);
 }
 
+void door_pose(const Run& R, int slot, Act& a) {
+    if (!a.pose.on || a.play != 1) pose_stand(R, slot, a);
+    const VmFigs* F = R.I.opt.figs.get();
+    const int c = F && a.pose.on && a.play == 1 ? list_clip(*F, slot, a, a.motion) : -1;
+    if (c >= 0) pose_play(*F, a.pose, c, a.mflags, 0, 5);
+    a.pplay = a.play;
+}
+
+// 23.12.2026 (S188): the turn of a tick toward `to` seen from `from` (func_80051CE4), at most `most`; less than twice that - all of it
+int turn_step(int fx, int fz, int tx, int tz, int yaw, int most) {
+    const int an = (int)std::lround(atan2((double)(tx - fx), (double)(tz - fz)) * 4096.0 / (2.0 * kPi)) & 4095;
+    const int d = (an - yaw) & 4095;
+    int s = most;
+    if (d < 2048) {
+        if (d < 2 * most) s = d;
+    } else if (4096 - d < 2 * most)
+        s = 4096 - d;
+    return d < 2049 ? s : -s;
+}
+
+// (S188) the turn of a tick to the facing `to` (func_80051D98)
+int turn_face(int to, int yaw, int most) {
+    int d = (int)(int16_t)(to - yaw);
+    if (d < 0) d += 4096;
+    if (d < 2048) return d < most ? d : most;
+    return 4096 - d < most ? d - 4096 : -most;
+}
+
+// 23.12.2026 (S188, the player in ST404: "Regina stands not there at all"): one update of an actor the script holds, as the game's
+// (func_8004D034 Regina, func_80054F50 a person, func_8002FAAC a raptor): its move's step (Regina's and people's modes: table
+// 0x8009CEF8, steps 0x8009CF3C, the same code), its motion a tick on, then its place by its speed along the facing it had before
+// the step, then the standing foot holding its place where the motion's key says so. A walk (1): the walk begun, the turn on the
+// spot from the next tick (the y's low byte a tick, 90 when 0), 54 mm a tick from the tick it faces the point, steering by 32 at
+// most; it is over once the point is within 500 mm and farther than the tick before: put on the point, the flag raised, a tick
+// later it stands. A run (2): the turn by the walk's motion, then 130 mm, steering by 90, within 700 mm. Checked against the
+// player's record of ST404 tick by tick (moverec.csv, frames 34797..35774)
+void law_step(Run& R, int n) {
+    Mach& m = R.m;
+    Act& a = m.a[n];
+    const VmFigs* F = a.pose.on ? R.I.opt.figs.get() : nullptr;
+    const bool person = n == 10 || a.kind == 1;
+    a.rot[1] &= 4095;
+    const int y0 = a.rot[1];
+    const double p0[3] = {a.pos[0], a.pos[1], a.pos[2]};
+    Pose was;
+    if (F) was = a.pose;
+    auto play = [&](int p) {
+        if (a.play != p) a.mtick = m.tick;
+        a.play = a.pplay = p;
+    };
+    auto begin = [&](int entry, int fl, int blend) {
+        const int c = F ? mode_clip(*F, n, a, entry) : -1;
+        if (c >= 0) pose_begin(*F, a.pose, c, fl, blend);
+    };
+    auto speed = [&](int x, int y, int z) { a.vel[0] = x; a.vel[1] = y; a.vel[2] = z; };
+    auto tick = [&]() {
+        if (F) pose_tick(*F, a.pose);
+    };
+    auto over = [&](const char* how, bool walked) {   // the move is over: its flag (a flag of bits 16..31 reaches the next tick's tasks)
+        a.moving = false;
+        if (!a.pend || a.aflag < 0) return;
+        const int key = 3000 + a.aflag;
+        a.pend = false;
+        m.flags[key] = true;
+        if (walked && !a.known) m.estimated = true;   // from a place the studio does not know: its length is a guess
+        m.raise.erase(key);
+        m.raise_from.erase(key);
+        emit(R, -1, -1, VmEvent::WAIT, false, strfmt("flag 3/%d raised by the game's code: %s's move ends (%s%s, %d ticks)", a.aflag, obj_name(2, n).c_str(),
+                                                     walked && !a.known ? "estimated: " : "", how, m.tick - a.pend_from));
+    };
+    auto stand = [&]() {   // func_80054400 / func_80054E90: its standing motion, once
+        begin(1, 0, 8);
+        speed(0, 0, 0);
+        a.md = a.mstep = 0;
+        a.moving = false;
+        play(0);
+    };
+    auto at = [](double v) { return (int)std::lround(v); };
+    auto toward = [&](int most, bool back) {
+        const int px = at(a.pos[0]), pz = at(a.pos[2]), tx = at(a.tgt[0]), tz = at(a.tgt[2]);
+        return back ? turn_step(tx, tz, px, pz, a.rot[1], most) : turn_step(px, pz, tx, tz, a.rot[1], most);
+    };
+    auto turn_first = [&](int most, bool back) {   // the turn on the spot; true - it faces the point
+        const int d = toward(most, back);
+        a.rot[1] += d;
+        return d == 0;
+    };
+    auto arrive = [&](int steer, int64_t within, bool back) {
+        a.rot[1] += toward(steer, back);
+        const int64_t dx = at(a.pos[0]) - at(a.tgt[0]), dz = at(a.pos[2]) - at(a.tgt[2]), d = dx * dx + dz * dz;
+        const bool farther = a.dprev >= 0 && a.dprev < d;
+        a.dprev = d;
+        if (d <= within && farther) {
+            if (!a.route.empty() && a.ri + 1 < a.route.size()) {   // the next point of its route
+                a.ri++;
+                for (int q = 0; q < 3; q++) a.tgt[q] = a.route[a.ri][q];
+                a.dprev = -1;
+            } else {
+                for (int q = 0; q < 3; q++) a.pos[q] = a.tgt[q];
+                speed(0, 0, 0);
+                a.mstep++;
+                over("it arrives", true);
+                a.known = true;
+            }
+        }
+        tick();
+    };
+    if (person && a.md) {
+        const int s = a.mstep, y = at(a.tgt[1]);
+        const int spot = y ? (y & 255) : 90;
+        constexpr int64_t kNear = 249999, kNearRun = 489999;   // 500 and 700 mm
+        if (s >= 99) stand();
+        else switch (a.md) {
+        case 1: case 8: case 15:   // walk (8: no turn on the spot; 15: of the second list, the same motions here)
+            if (s == 0) {
+                a.dprev = -1;
+                a.nofoot = true;
+                a.tturn = spot;
+                speed(0, 0, a.md == 8 ? 54 : 0);
+                begin(2, 1, 5);
+                play(2);
+                a.mstep = a.md == 8 ? 2 : 1;
+            } else if (s == 1) {
+                if (turn_first(a.tturn, false)) {
+                    a.vel[2] = 54;
+                    a.mstep = 2;
+                }
+                tick();
+            } else if (s == 2) arrive(32, kNear, false);
+            else stand();
+            break;
+        case 2: case 9:   // run (9: no turn on the spot)
+            if (s == 0) {
+                a.dprev = -1;
+                a.foot = false;
+                if (a.md == 9) {
+                    a.vel[0] = a.vel[1] = 0;
+                    a.vel[2] = 130;
+                } else speed(0, 0, 0);
+                begin(a.md == 9 ? 5 : 2, 1, 5);
+                play(a.md == 9 ? 3 : 2);
+                a.mstep = a.md == 9 ? 2 : 1;
+            } else if (s == 1) {
+                if (turn_first(90, false)) {
+                    begin(5, 1, 5);
+                    play(3);
+                    a.vel[2] = 130;
+                    a.mstep = 2;
+                }
+                tick();
+            } else if (s == 2) arrive(90, kNearRun, false);
+            else stand();
+            break;
+        case 3: case 13:   // back to the point (13: no turn on the spot)
+            if (s == 0) {
+                a.dprev = -1;
+                a.foot = false;
+                a.vel[0] = a.vel[1] = 0;
+                if (a.md == 13) a.vel[2] = -30;
+                begin(a.md == 13 ? 7 : 4, 1, 5);
+                play(4);
+                a.mstep = a.md == 13 ? 2 : 1;
+            } else if (s == 1) {
+                if (turn_first(90, true)) {
+                    a.vel[2] = -30;
+                    a.mstep = 2;
+                }
+                tick();
+            } else if (s == 2) arrive(32, kNear, true);
+            else stand();
+            break;
+        case 7: case 10:   // to the point in its motion +24 (10: no turn on the spot)
+            if (s == 0) {
+                a.dprev = -1;
+                a.foot = false;
+                speed(0, 0, a.md == 10 ? 43 : 0);
+                begin(6, 1, 10);
+                play(2);
+                a.mstep = a.md == 10 ? 2 : 1;
+            } else if (s == 1) {
+                if (turn_first(90, false)) {
+                    a.vel[2] = 43;
+                    a.mstep = 2;
+                }
+                tick();
+            } else if (s == 2) arrive(32, kNear, false);
+            else stand();
+            break;
+        case 4: case 11: {   // turn by y / right round
+            const int most = a.md == 4 ? 90 : 200;
+            if (s == 0) {
+                a.foot = false;
+                a.tturn = (a.rot[1] + (a.md == 4 ? y : 2048)) & 4095;
+                begin(2, 1, a.md == 4 ? 5 : 2);
+                play(2);
+                a.mstep = 1;
+            } else if (s == 1) {
+                const int d = turn_face(a.tturn, a.rot[1], most);
+                a.rot[1] += d;
+                if (d == 0) {
+                    over("it turned", false);
+                    a.mstep = 2;
+                }
+                tick();
+            } else stand();
+            break;
+        }
+        case 6:   // turn to the point
+            if (s == 0) {
+                a.foot = false;
+                a.tturn = spot;
+                speed(0, 0, 0);
+                begin(2, 1, 5);
+                play(2);
+                a.mstep = 1;
+            } else if (s == 1) {
+                if (turn_first(a.tturn, false)) {
+                    over("it turned", false);
+                    a.mstep = 2;
+                }
+                tick();
+            } else stand();
+            break;
+        case 12:   // to the point in the motion and at the speed it has; it plays on after
+            if (s == 0) {
+                a.dprev = -1;
+                a.foot = false;
+                a.mstep = 2;
+            } else if (s == 2) arrive(32, kNear, false);
+            else {
+                a.md = a.mstep = 0;
+                tick();
+            }
+            break;
+        default: stand(); break;   // 5, 16: it stands at once, no flag
+        }
+        a.rot[1] &= 4095;
+    } else {
+        if (F && a.play != 1 && a.pplay != a.play) {   // its own mind's: standing, walking, running (a loop)
+            const int c = own_clip(*F, n, a);
+            if (c >= 0) pose_begin(*F, a.pose, c, 1, person ? 8 : 5);
+        }
+        a.pplay = a.play;
+        tick();
+    }
+    if (!a.held) return;   // the player's, or its own mind's
+    if (a.vel[0] || a.vel[2]) {   // (its height is the floor's)
+        const double w = y0 * 2.0 * kPi / 4096.0;
+        const int s = (int)std::lround(sin(w) * 4096.0), c = (int)std::lround(cos(w) * 4096.0);
+        a.pos[0] += (double)((c * a.vel[0] + s * a.vel[2]) >> 12);
+        a.pos[2] += (double)((c * a.vel[2] - s * a.vel[0]) >> 12);
+    }
+    // the standing foot (func_80065A80; the key's third byte: 0x80 it holds its place on the floor, 0x40 its ankle 116 mm over it,
+    // 0x20 its height; bit 0 - which): the actor goes as the foot would have slid - so a scripted motion walks. An actor of a
+    // stage's own code has none
+    if (!F || a.nofoot || a.moving || a.pose.clip < 0 || (n == 10 && !a.foot) || !(person || a.kind == 2)) return;
+    const VmClip& c = F->clips[(size_t)a.pose.clip];
+    const int fl = c.keys[(size_t)std::min(a.pose.idx, (int)c.keys.size() - 1)].ev_flags;
+    if (!(fl & 0xE0)) return;
+    const std::vector<Bone>* B = figure_of(*F, n, a);
+    const int part = person ? ((fl & 1) ? 14 : 11) : ((fl & 1) ? 11 : 19);
+    float o0[3], o1[3];
+    if (!B || !part_off(*B, was, y0, part, o0) || !part_off(*B, a.pose, a.rot[1], part, o1)) return;
+    if (fl & 0x80)
+        for (int q = 0; q < 3; q += 2) a.pos[q] -= (double)(at(a.pos[q] + o1[q]) - at(p0[q] + o0[q]));
+    if (fl & 0x40) a.pose.root[1] -= at(o1[1]) + 116;
+    else if (fl & 0x20) a.pose.root[1] -= at(o1[1]) - at(o0[1]);
+}
+
 void actors_step(Run& R) {
     for (int n = 0; n < kVmActors; n++) {
         Act& a = R.m.a[n];
-        if (!a.moving) continue;
-        const double dx = a.tgt[0] - a.pos[0], dz = a.tgt[2] - a.pos[2];
-        const double d = sqrt(dx * dx + dz * dz);
-        a.exact = false;
-        if (d <= a.speed) {
-            a.pos[0] = a.tgt[0];
-            a.pos[2] = a.tgt[2];
-            a.pos[1] = a.tgt[1];
-            if (!a.route.empty() && a.ri + 1 < a.route.size()) {
-                a.ri++;
-                for (int q = 0; q < 3; q++) a.tgt[q] = a.route[a.ri][q];
-            } else {
-                a.moving = false;
-                if (a.play >= 2) { a.play = 0; a.mtick = R.m.tick; }   // (S37q) arrived: standing (mode 12 keeps its own motion)
-            }
+        if (n == 10 || a.kind == 1) {   // (S188) by the game's own steps
+            law_step(R, n);
             continue;
         }
-        a.pos[0] += dx / d * a.speed;
-        a.pos[2] += dz / d * a.speed;
-        a.rot[1] = ((int)lround(atan2(dx, dz) * 4096.0 / (2.0 * kPi))) & 4095;
+        if (a.moving) {   // a dinosaur's walk (its own code: not read tick by tick): straight to the point
+            const double dx = a.tgt[0] - a.pos[0], dz = a.tgt[2] - a.pos[2];
+            const double d = sqrt(dx * dx + dz * dz);
+            a.exact = false;
+            if (d <= a.speed) {
+                a.pos[0] = a.tgt[0];
+                a.pos[2] = a.tgt[2];
+                a.pos[1] = a.tgt[1];
+                if (!a.route.empty() && a.ri + 1 < a.route.size()) {
+                    a.ri++;
+                    for (int q = 0; q < 3; q++) a.tgt[q] = a.route[a.ri][q];
+                } else {
+                    a.moving = false;
+                    if (a.play >= 2) { a.play = 0; a.mtick = R.m.tick; }   // (S37q) arrived: standing
+                }
+            } else {
+                a.pos[0] += dx / d * a.speed;
+                a.pos[2] += dz / d * a.speed;
+                a.rot[1] = ((int)lround(atan2(dx, dz) * 4096.0 / (2.0 * kPi))) & 4095;
+            }
+        }
+        if (a.flags & 1) law_step(R, n);   // (S188) its motion, its speed, a raptor's standing foot
     }
     // 10.12.2026 (S120): a scripted move's end raises its done flag in the game's actor update, after the task runner (the dev,
     // ST60B: func_80053D30 / func_8005451C set 3/17 or 3/16 between the two clears of func_8004A554) - whether a task waits on it
     // or not: a walk when the actor arrives, any other mode ext_wait ticks after it began (its time is not modelled). A flag of
-    // bits 16..31 then reaches the next tick's tasks once, one of bits 0..15 none (zeroed before the camera, as in the game)
+    // bits 16..31 then reaches the next tick's tasks once, one of bits 0..15 none (zeroed before the camera, as in the game).
+    // 23.12.2026 (S188): Regina's and a person's modes raise theirs in law_step, when the game does
     Mach& m = R.m;
     for (int n = 0; n < kVmActors; n++) {
         Act& a = m.a[n];
-        if (!a.pend || a.moving || a.aflag < 0) continue;
+        if (!a.pend || a.moving || a.aflag < 0 || a.md) continue;
         if (!a.pend_walk && m.tick < a.pend_from + std::max(1, R.I.opt.ext_wait)) continue;
         const int key = 3000 + a.aflag;
         a.pend = false;
@@ -1914,11 +2640,344 @@ void actors_step(Run& R) {
     }
 }
 
+// 25.12.2026 (S193, the player: "there are lifts in the game that work by running these wall polygons round, hiding and showing them in
+// time, while the lift stands still"; "I must have a choice where to go, to the first floor, to the second, and the segments put in or
+// taken away as the game's scripts do it"): THE LIFTS. In two rooms the walls ride by the stage's own code, a mechanism of op 0x58, not
+// by the script; the rest of the rides are the script's (MOVE_BY). Run here instruction by instruction as the game's code does it:
+//   lift_big    ST60F (type 0x16 of stage 6, 800FAD2C of its overlay; stage 9 has the same code): the walls k0..k2, a ring of 15 m, the
+//               gate k3 of 1F and B1, the gate k4 of B3. The command's bytes: its step of speed, its speed, the floor it is at, the
+//               floor it goes to (1 - 1F, 2 - B1, 4 - B3). A gate rides with the section it stands in, in front of it (order 950) while
+//               it is the floor's, behind it (1000) or hidden while it is not
+//   lift_cabin  ST40C (type 0x16 of stage 4, 800F9854): the walls k0, k1, a ring of 8 m, the floor's section k2; its last byte: 0 - the
+//               walls go down, else up
+// Both start the braking when the script raises 3/32 and raise 3/33 when they stand (the script waits for it), and both carry the
+// room's first four lamps along with the walls, each back by one section past its end (VmState::lamps)
+bool lift_kind(const Run& R, int type) { return type == 0x16 && (R.I.stage == 6 || R.I.stage == 9 || R.I.stage == 4); }
+
+// the lamp's way: y by d, then - past one end of its section - the section's height back
+void lift_lamps(Mach& m, int d, int lo, int hi, int back_lo, int back_hi, bool set) {
+    for (int n = 0; n < 4 && n < (int)m.lamp.size(); n++) {
+        int& y = m.lamp[(size_t)n].pos[1];
+        y = w16(y + d);
+        if (y < lo) y = set ? back_lo : w16(y + back_lo);
+        else if (y > hi) y = set ? back_hi : w16(y + back_hi);
+        m.lamp[(size_t)n].moved = true;
+    }
+}
+
+void lift_big(Run& R, Gim& g) {
+    Mach& m = R.m;
+    int& step = g.param;
+    int& acc = g.p[0];
+    const int vmax = g.p[1], from = g.p[2], to = g.p[3];
+    constexpr int kNone = 20000, kIn = 0x3B6, kOut = 0x3E8;   // no wrap this tick; the gate's order: before the walls, behind them
+    auto y = [&](int k) -> int& { return m.s[k].place[1]; };
+    auto show = [&](int k, bool on) { m.s[k].flags = on ? m.s[k].flags | 2u : m.s[k].flags & ~2u; };
+    auto flag_take = [&]() {   // 3/32: the script says - stop at the next gate
+        if (!flag(m, 3032)) return false;
+        m.flags[3032] = false;
+        return true;
+    };
+    auto done = [&]() { m.flags[3033] = true; };
+    auto up = [&]() {   // 800FBCE8: the walls go up by the speed; what k0 came back to, kNone - it did not
+        int r = kNone;
+        for (int k = 0; k < 3; k++) {
+            y(k) = w16(y(k) - g.v);
+            if (y(k) < -10000) {
+                y(k) = w16(y(k) + 15000);
+                if (k == 0) r = y(k);
+            }
+        }
+        y(g.gate) = w16(y(g.gate) - g.v);
+        if (y(g.gate) < -10000) y(g.gate) = w16(y(g.gate) + 15000);
+        lift_lamps(m, -g.v, -5000, 32767, 5000, 0, false);
+        return r;
+    };
+    auto down = [&]() {   // 800FBB04: ... go down; what k0 (or, after it, the gate) came back to
+        int r = kNone;
+        for (int k = 0; k < 3; k++) {
+            y(k) = w16(y(k) + g.v);
+            if (y(k) > 5000) {
+                y(k) = w16(y(k) - 15000);
+                if (k == 0) r = y(k);
+            }
+        }
+        y(g.gate) = w16(y(g.gate) + g.v);
+        if (acc ? y(g.gate) > 5000 : y(g.gate) > 10000) {
+            y(g.gate) = w16(y(g.gate) - (acc ? 15000 : 20000));
+            r = y(g.gate);
+        }
+        lift_lamps(m, g.v, -32768, 0, 0, -5000, false);
+        return r;
+    };
+    auto lamps_run = [&](int d) {   // 800FB86C, 800FBE98: from B3 the lamps are only watched at the upper end
+        if (from & 4) lift_lamps(m, d, -5000, 32767, 5000, 0, false);
+        else lift_lamps(m, d, -32768, 0, 0, -5000, false);
+    };
+    auto gather = [&]() {   // 800FB86C: it gathers speed; a step more once it has it
+        const int d = g.v * g.dir;
+        for (int k : {0, g.gate, 1, 2}) y(k) = w16(y(k) + d);
+        lamps_run(d);
+        for (int k = 0; k < 3; k++) {
+            if (g.dir < 0 && y(k) < -10000) y(k) = w16(y(k) + 15000);
+            if (g.dir >= 0 && y(k) > 5000) y(k) = w16(y(k) - 15000);
+        }
+        if (g.dir < 0 ? y(g.gate) < -5000 : y(g.gate) > 5000) {   // the gate it left waits behind the walls
+            y(g.gate) = g.dir < 0 ? -5000 : 5000;
+            m.s[g.gate].order = kOut;
+        }
+        g.v += acc;
+        if (g.v > vmax) {
+            g.v = vmax;
+            step++;
+        }
+    };
+    auto stop = [&]() {   // 800FBE98: it slows down so that the gate comes to its place
+        const int d = g.v * g.dir;
+        for (int k : {0, g.gate, 1, 2}) y(k) = w16(y(k) + d);
+        lamps_run(d);
+        if (g.dir < 0 ? y(g.gate) < g.brake : y(g.gate) > -g.brake) g.v -= acc;
+        const bool there = g.dir < 0 ? y(g.gate) < 0 : y(g.gate) > 0;
+        if (there || g.v <= 0) {
+            y(g.gate) = 0;
+            done();
+            g.on = false;
+        }
+    };
+    auto put = [&](int k, int at, bool shown) {   // the gate k stands at `at`, before the walls and seen, or not
+        y(k) = w16(at);
+        show(k, shown);
+        m.s[k].order = shown ? kIn : kOut;
+    };
+    R.vis = R.ev ? true : R.vis;
+    switch (g.state) {
+    case 0: {   // 800FAD68: from which floor to which
+        g.gate = 3;
+        if (!acc) acc = 1;
+        step = 0;
+        g.v = 0;
+        g.brake = vmax;
+        for (int d = (int)(int8_t)(vmax - acc); d != 0 && g.brake < 32000; d = (int)(int8_t)(d - acc)) g.brake += d;
+        g.dir = from - to >= 0 ? 1 : -1;
+        if (from & 1) {   // from 1F it is met on its way
+            g.v = vmax;
+            g.state = to & 2 ? 1 : 2;
+        } else if (from & 2) g.state = to & 1 ? 3 : 4;
+        else {
+            g.gate = 4;
+            g.state = to & 1 ? 5 : 6;
+        }
+        return;
+    }
+    case 1:   // 1F to B1
+        if (step == 0) {
+            g.v = vmax;
+            up();
+            if (flag_take()) step++;
+        } else if (step == 1) {
+            const int r = up();
+            if (y(0) == r) {
+                put(g.gate, r, true);
+                step++;
+            }
+        } else if (step == 2) stop();
+        return;
+    case 2:   // 1F to B3
+        if (step == 0) {
+            g.v = vmax;
+            up();
+            if (flag_take()) step++;
+        } else if (step == 1) {   // B1 goes by
+            const int r = up();
+            if (y(0) == r) {
+                put(g.gate, r, true);
+                step++;
+            }
+        } else if (step == 2) {
+            const int r = up();
+            if (y(0) == r) {
+                g.gate = 4;
+                put(4, r, false);
+                step++;
+            }
+        } else if (step == 3) {
+            up();
+            if (flag_take()) step++;
+        } else if (step == 4) {
+            const int r = up();
+            if (y(0) == r) {
+                put(4, r + 5000, true);
+                step++;
+            }
+        } else if (step == 5) stop();
+        return;
+    case 3:   // B1 to 1F
+        if (step == 0) step++;
+        else if (step == 1) gather();
+        else if (step == 2) {
+            const int r = down();
+            if (y(0) == r) {
+                put(g.gate, r, false);
+                step++;
+            }
+        } else if (step == 3) {
+            down();
+            done();
+        }
+        return;
+    case 4:   // B1 to B3
+        if (step == 0) step++;
+        else if (step == 1) gather();
+        else if (step == 2) {
+            const int r = up();
+            if (y(0) == r) {
+                g.gate = 4;
+                put(4, r, false);
+                step++;
+            }
+        } else if (step == 3) {
+            up();
+            if (flag_take()) step++;
+        } else if (step == 4) {
+            const int r = up();
+            if (y(0) == r) {
+                put(4, r + 5000, true);
+                step++;
+            }
+        } else if (step == 5) stop();
+        return;
+    case 5:   // B3 to 1F
+    case 6:   // B3 to B1
+        if (step == 0) step++;
+        else if (step == 1) {
+            gather();
+            if (step == 2) {   // B3's gate, two sections high, goes on to 10 m
+                acc = 0;
+                show(g.gate, true);
+                if (g.state == 6) m.s[g.gate].order = kIn;
+            }
+        } else if (step == 2) {
+            const int r = down();
+            if (y(g.gate) == r) {
+                g.gate = 3;
+                put(3, r, false);
+                step++;
+                acc = 1;
+            }
+        } else if (step == 3) {
+            down();
+            if (flag_take()) step++;
+        } else if (step == 4) {
+            const int r = down();
+            if (y(0) == r) {
+                put(g.gate, r, true);
+                step++;
+            }
+        } else if (step == 5) {
+            if (g.state == 6) {
+                stop();
+                return;
+            }
+            const int r = down();
+            if (y(0) == r) {
+                put(g.gate, r, false);
+                step++;
+            }
+        } else if (step == 6 && g.state == 5) {
+            down();
+            done();
+        }
+        return;
+    default: return;
+    }
+}
+
+void lift_cabin(Run& R, Gim& g) {
+    Mach& m = R.m;
+    const int acc = g.p[0], vmax = g.p[1];
+    const bool up = g.p[2] != 0;
+    auto y = [&](int k) -> int& { return m.s[k].place[1]; };
+    auto lamps = [&](int d) {   // past its end a lamp starts its section again
+        if (up) lift_lamps(m, d, -4000, 32767, 0, 0, true);
+        else lift_lamps(m, d, -32768, 0, 0, -4000, true);
+    };
+    auto walls = [&](int d) {
+        for (int k = 0; k < 3; k++) {
+            y(k) = w16(y(k) + d);
+            if (k < 2) {
+                if (up && y(k) < -4000) y(k) = 4000;
+                if (!up && y(k) > 4000) y(k) = -4000;
+            } else {   // the floor it left waits past the ring
+                if (up && y(k) < -8000) y(k) = -8000;
+                if (!up && y(k) > 4000) y(k) = 4000;
+            }
+        }
+    };
+    R.vis = R.ev ? true : R.vis;
+    switch (g.state) {
+    case 0:   // 800F9890
+        g.v = 0;
+        g.brake = vmax;
+        for (int d = (int)(int8_t)(vmax - acc); d != 0 && acc && g.brake < 32000; d = (int)(int8_t)(d - acc)) g.brake += d;
+        g.dir = up ? -1 : 1;
+        g.state = 1;
+        return;
+    case 1:   // 800F9954: it gathers speed
+        walls(g.v * g.dir);
+        lamps(g.v * g.dir);
+        g.v += acc;
+        if (g.v > vmax) {
+            g.v = vmax;
+            g.state = up ? 3 : 2;
+        }
+        return;
+    case 2:   // 800F9B88
+    case 3: { // 800F9D18: on its way; 3/32 set - at the ring's next turn the floor's section takes k0's place
+        walls(up ? -g.v : g.v);
+        lamps(up ? -g.v : g.v);
+        const int turn = up ? 4000 : -4000;
+        if (flag(m, 3032) && y(0) == turn) {
+            y(2) = turn;
+            y(0) = 2 * turn;
+            g.state = 4;
+            m.flags[3032] = false;
+        }
+        return;
+    }
+    case 4: {   // 800F9EA4: it slows down
+        const int d = g.v * g.dir;
+        for (int k = 0; k < 3; k++) y(k) = w16(y(k) + d);
+        lamps(d);
+        if (up ? y(2) < g.brake : y(2) > -g.brake) g.v -= acc;
+        if (g.v < 0) {
+            y(2) = 0;
+            m.flags[3033] = true;
+            g.on = false;
+        }
+        return;
+    }
+    default: return;
+    }
+}
+
+// a lift rides or is about to: 3/33 is its own to raise (no wait of the studio's lets it go)
+bool lift_on(const Run& R) {
+    for (const Gim& g : R.m.g)
+        if (g.on && lift_kind(R, g.type)) return true;
+    return false;
+}
+
 void gimmicks(Run& R) {
     Mach& m = R.m;
     for (int q = 0; q < 10; q++) {
         Gim& g = m.g[q];
         if (!g.on) continue;
+        if (lift_kind(R, g.type)) {   // 25.12.2026 (S193)
+            if (R.I.stage == 4) lift_cabin(R, g);
+            else lift_big(R, g);
+            for (int k = 0; k < (R.I.stage == 4 ? 3 : 5); k++) m.s[k].by = g.atom;
+            continue;
+        }
         if (g.type == 2) {
             const int k = g.p[0];
             if (k < kVmSections && !flag(m, 2002) && (m.s[k].flags & 1)) {
@@ -2023,11 +3082,24 @@ void externals(Run& R) {
             // to it only with yes to "There's a switch. Will you press it?"): the game sets flag 2/(4 + the answer) (ST30B: yes -
             // 2/4; "Left Center Right Cancel": cancel - 2/7). The studio answers the first (yes: what the script goes on with) and,
             // when the same question comes again, the last (no, cancel: out of a loop that asks again)
-            const int n = m.msg_answers, again = m.asked[m.msg_ask]++, pick = again ? n - 1 : 0;
+            const ScriptAtom& qa = R.I.atoms[(size_t)m.msg_ask];
+            const auto want = R.I.opt.pick.find(qa.old >= 0 ? qa.old : -1 - (int64_t)qa.nid);   // 25.12.2026 (S193)
+            const int n = m.msg_answers, again = m.asked[m.msg_ask]++;
+            const int pick = again ? n - 1 : want != R.I.opt.pick.end() ? std::max(0, std::min(n - 1, want->second)) : 0;
+            if (R.quest && R.quest->size() < 64) {
+                VmAsk qs;
+                qs.at = qa.old >= 0 ? qa.old : -1 - (int64_t)qa.nid;
+                qs.tick = T;
+                qs.sub = sub_of(R, m.msg_ask);
+                qs.answer = pick;
+                for (const ScriptSym& s : qa.syms)
+                    if (s.type == 2) { qs.words = script_text_words(R.I.atoms, s); break; }
+                R.quest->push_back(std::move(qs));
+            }
             for (int q = 0; q < 5; q++) m.flags[2004 + q] = false;
             m.flags[2004 + pick] = true;
             emit(R, -1, -1, VmEvent::TEXT, true, strfmt("the player answers %d of %d (flag 2/%d): the studio's pick - %s", pick + 1, n, 4 + pick,
-                                                        again ? "the last, the same question again" : "the first"));
+                                                        again ? "the last, the same question again" : want != R.I.opt.pick.end() ? "the one asked for" : "the first"));
         }
         m.msg_answers = 0;
         m.msg_ask = -1;
@@ -2071,6 +3143,37 @@ std::string extra_hold(const Run& R, int slot) {
     return "";
 }
 
+// 15.12.2026 (S143): a sub a run zone starts - Regina walked into the zone (VmOptions::from_room: the studio knows where she came
+// in): she stands in it (its middle, on its floor) when she was not in it, and the room's camera is the record that holds her
+// there (the game switches it as she walks; one the script holds stays), its routine in task 9 at once
+void regina_into_zone(Run& R, int atom) {
+    Mach& m = R.m;
+    const Bytes& zb = R.I.atoms[atom].b;
+    if (zb.size() < 24) return;
+    Act& g = m.a[10];
+    if (!quad_holds(zb.data() + 4, (int)std::lround(g.pos[0]), (int)std::lround(g.pos[2]))) {
+        int sx = 0, sz = 0;
+        for (int q = 0; q < 4; q++) {
+            sx += s16(zb.data() + 4 + q * 4);
+            sz += s16(zb.data() + 6 + q * 4);
+        }
+        g.pos[0] = (double)std::lround(sx / 4.0);
+        g.pos[2] = (double)std::lround(sz / 4.0);
+        g.pos[1] = -425.0 * zb[22];
+        emit(R, -1, atom, VmEvent::ACTOR, true,
+             strfmt("Regina walks into zone %d: at its middle %d %d %d", zb[1], (int)g.pos[0], (int)g.pos[1], (int)g.pos[2]), 10);
+    }
+    if (m.cam_taken) return;
+    const int rec = vm_rec_at(R.I.cams, (int)std::lround(g.pos[0]), (int)std::lround(g.pos[2]),
+                              std::clamp((int)std::lround(-g.pos[1] / 425.0), 0, 255), m.cam.phase);
+    if (rec < 0 || rec == m.cam.rec) return;
+    cam_from_rec(R, rec);
+    m.cam.cut = true;
+    emit(R, -1, atom, VmEvent::CAMERA, true, strfmt("room camera %d: it holds Regina in the zone", rec));
+    if (R.I.cams[rec].raw[0] != 0 && !m.t[9].extra && start_task(R, 9, m.cam.recsub, -1))
+        emit(R, -1, atom, VmEvent::TASK, false, strfmt("task 9 runs the camera's sub %d at once", m.cam.recsub));
+}
+
 void extra_start(Run& R) {
     Mach& m = R.m;
     const int sub = R.I.extra_sub;
@@ -2078,9 +3181,10 @@ void extra_start(Run& R) {
         if (m.t[q].state && (m.t[q].sub == sub || m.t[q].began == sub)) {
             emit(R, -1, -1, VmEvent::TASK, false, m.t[q].sub == sub ? strfmt("sub %d already runs in task %d (the script started it)", sub, q)
                                                                     : strfmt("sub %d already ran in task %d (the script started it; it goes on as sub %d)", sub, q, m.t[q].sub), q);
-            if (R.sub_script) *R.sub_script = true;   // (S101)
             m.extra_started = true;
             m.extra_wait = -1;
+            if (R.I.opt.by >= 0) return;   // (S188) ran_note: when the run comes to start_sub
+            if (R.sub_script) *R.sub_script = true;   // (S101)
             m.sub_tick = m.t[q].from;
             m.sub_task = q;
             return;
@@ -2107,9 +3211,12 @@ void extra_start(Run& R) {
     if (start_task(R, slot, sub, -1)) {
         m.t[slot].extra = true;
         m.extra_tick = m.tick;
-        m.sub_tick = m.tick;
-        m.sub_task = slot;
+        if (R.I.opt.by < 0) {
+            m.sub_tick = m.tick;
+            m.sub_task = slot;
+        }
         emit(R, -1, -1, VmEvent::TASK, false, txt, slot);
+        if (R.I.extra_zone && R.I.extra_zone_atom >= 0 && R.I.opt.from_room) regina_into_zone(R, R.I.extra_zone_atom);   // (S143)
     }
 }
 
@@ -2372,6 +3479,7 @@ void step(Run& R) {
     R.vis = false;
     m.cam.cut = false;
     if (!m.extra_started && R.I.extra_sub >= 0 && m.tick >= R.I.extra_at) extra_start(R);
+    if (m.mash_on && R.I.opt.mash && m.tick > m.mash_from && ((m.tick - m.mash_from) & 1) == 0) m.presses++;   // (S188) a press
     externals(R);
     if (!flag(m, 1007)) {
         m.glob[0] = (uint32_t)R.I.opt.random;
@@ -2409,10 +3517,11 @@ void fingerprint(const Mach& m, std::vector<int64_t>& o) {
         o.push_back(llround(c.tgt[q] * 16));
     }
     for (const Act& a : m.a) {
-        o.insert(o.end(), {(int64_t)a.flags, a.kind, a.moving ? 1 : 0, a.rot[1], a.motion, a.pend ? 1 : 0});
+        o.insert(o.end(), {(int64_t)a.flags, a.kind, a.moving ? 1 : 0, a.rot[1], a.motion, a.pend ? 1 : 0, a.md, a.mstep});   // (S188) not its pose: a
+                                                                                                                              // loop goes on for ever
         for (int q = 0; q < 3; q++) o.push_back(llround(a.pos[q] * 16));
     }
-    for (const Gim& g : m.g) o.insert(o.end(), {g.on ? 1 : 0, g.type, g.state});
+    for (const Gim& g : m.g) o.insert(o.end(), {g.on ? 1 : 0, g.type, g.state, g.param, g.v});   // (S193) a lift's step, its speed
     for (uint32_t v : m.glob) o.push_back(v);
     for (auto& kv : m.flags)
         if (kv.second) o.push_back(kv.first);
@@ -2515,6 +3624,7 @@ VmState view(const Impl& I, const Mach& m) {
         v.data = q.ptr;
     }
     s.model = I.model;   // (S102)
+    s.lamps = m.lamp;    // (S193)
     s.cam = cam_view(m.cam);
     for (int n = 0; n < kVmActors; n++) {
         const Act& a = m.a[n];
@@ -2534,6 +3644,16 @@ VmState view(const Impl& I, const Mach& m) {
         v.mtick = a.mtick;
         v.mflags = a.mflags;
         v.moving = a.moving;   // (S38g)
+        v.posed = a.pose.on;   // (S188)
+        for (int j = 0; j < 3; j++) v.body[j] = v.pos[j];
+        if (a.pose.on) {
+            for (int j = 0; j < 3; j++) v.root[j] = a.pose.root[j];
+            v.ang = a.pose.ang;
+            const double w = a.rot[1] * 2.0 * kPi / 4096.0;
+            v.body[0] += (float)(cos(w) * v.root[0] + sin(w) * v.root[2]);
+            v.body[1] += (float)v.root[1];
+            v.body[2] += (float)(cos(w) * v.root[2] - sin(w) * v.root[0]);
+        }
     }
     for (int k = 0; k < kVmTasks; k++) {
         const Task& t = m.t[k];
@@ -2637,10 +3757,17 @@ RoomTimeline room_timeline(const RoomInfo& r, const ScriptImage& orig, const std
     t.opt = o;
     auto I = std::make_shared<RoomTimeline::Impl>();
     I->atoms = atoms;
+    script_keep_pieces(I->atoms);   // (S200) the player's own pieces stay, as in the game
     I->opt = o;
     I->opt.keyframe_every = std::max(1, o.keyframe_every);
     I->cams = r.cameras;
+    I->stage = r.stage;   // (S193)
     I->dir = script_dir_atoms(orig, atoms);
+    for (const ScriptAtom& a : atoms) {   // (S133) the creature queue's free slots are none of these (the game's aq_masks)
+        if (a.kind != ScriptAtom::OP || a.b.size() < 4) continue;
+        if ((a.b[0] == 0x20 || a.b[0] == 0x59 || a.b[0] == 0x5B) && a.b[1] < 10) I->q_pm |= 1u << a.b[1];
+        if ((a.b[0] == 0x22 || a.b[0] == 0x2F || a.b[0] == 0x48) && a.b[1] == 2 && a.b[2] < 10) I->q_rm |= 1u << a.b[2];
+    }
     if (!o.door_scene.empty())   // (S122) the FOLLOWER line whose door scene this run plays
         for (size_t q = 0; q < atoms.size() && I->door_atom < 0; q++) {
             const ScriptAtom& a = atoms[q];
@@ -2651,7 +3778,7 @@ RoomTimeline room_timeline(const RoomInfo& r, const ScriptImage& orig, const std
     for (size_t k = 0; k < r.groups.size(); k++) I->gi_of.emplace((0x80100000u + r.groups[k].hdr) & 0x1FFFFFu, (int)k);
     if (o.model) {   // (S102) the game's room model: the script as it runs here, assembled, and each camera record's routine
         std::string err;
-        if (script_assemble(orig, atoms, I->msec, err)) {
+        if (script_assemble(orig, I->atoms, I->msec, err)) {
             if (!o.model_roots.empty()) I->mroots = o.model_roots;   // the player's cameras
             else
                 for (const CameraRec& c : r.cameras) I->mroots.push_back(c.raw[2]);
@@ -2670,6 +3797,8 @@ RoomTimeline room_timeline(const RoomInfo& r, const ScriptImage& orig, const std
         if (atoms[i].old >= 0) by_old.emplace(atoms[i].old, (int)i);
         if (atoms[i].nid >= 0) by_nid.emplace(atoms[i].nid, (int)i);
     }
+    // (S188) the routine the studio starts: start_sub, or - VmOptions::by - the one whose run comes to it
+    const int xs = o.start_sub > 0 && o.by >= 0 ? o.by : o.start_sub;
     I->jt.assign(atoms.size(), -1);
     std::set<uint32_t> named;
     bool forked = false, zoned = false;   // a FORK / a run zone of the script starts start_sub
@@ -2681,13 +3810,14 @@ RoomTimeline room_timeline(const RoomInfo& r, const ScriptImage& orig, const std
         if (op == 0x23 && a.b.size() >= 12) named.insert((uint32_t)s32a(a.b, 8) & 0x1FFFFFu);
         if (op == 0x28 && u8a(a.b, 2) == 2 && a.b.size() >= 32) I->ext_flags.insert(u8a(a.b, 28) * 1000 + u8a(a.b, 29));
         if (op == 0x25 && u8a(a.b, 3) != 0) I->sets.emplace(u8a(a.b, 1) * 1000 + u8a(a.b, 2), a.old >= 0 ? a.old : -1 - (int64_t)a.nid);
-        if (o.start_sub > 0) {
-            forked = forked || (op == 0x01 && s16a(a.b, 2) == o.start_sub);
-            zoned = zoned || (op == 0x28 && u8a(a.b, 2) == 3 && u16a(a.b, 30) == o.start_sub);
+        if (xs > 0) {
+            forked = forked || (op == 0x01 && s16a(a.b, 2) == xs);
+            zoned = zoned || (op == 0x28 && u8a(a.b, 2) == 3 && u16a(a.b, 30) == xs);
+            if (op == 0x28 && u8a(a.b, 2) == 3 && u16a(a.b, 30) == xs && I->extra_zone_atom < 0) I->extra_zone_atom = (int)i;   // (S143)
         }
-        if (o.start_sub > 0 && I->extra_slot < 0) {
-            if (op == 0x01 && s16a(a.b, 2) == o.start_sub && s8a(a.b, 1) >= 1 && s8a(a.b, 1) <= 9) I->extra_slot = s8a(a.b, 1);
-            if (op == 0x28 && u8a(a.b, 2) == 3 && u16a(a.b, 30) == o.start_sub && u8a(a.b, 28) <= 9) I->extra_slot = u8a(a.b, 28);
+        if (xs > 0 && I->extra_slot < 0) {
+            if (op == 0x01 && s16a(a.b, 2) == xs && s8a(a.b, 1) >= 1 && s8a(a.b, 1) <= 9) I->extra_slot = s8a(a.b, 1);
+            if (op == 0x28 && u8a(a.b, 2) == 3 && u16a(a.b, 30) == xs && u8a(a.b, 28) <= 9) I->extra_slot = u8a(a.b, 28);
         }
     }
     I->extra_zone = zoned && !forked;   // only Regina walking in starts it: never while a scene holds her
@@ -2737,9 +3867,31 @@ RoomTimeline room_timeline(const RoomInfo& r, const ScriptImage& orig, const std
         }
     }
     t.named.assign(named.begin(), named.end());
-    if (o.start_sub > 0 && I->extra_slot < 0)   // a camera record's sub runs in task 9 (the camera's)
+    if (xs > 0 && I->extra_slot < 0)   // a camera record's sub runs in task 9 (the camera's)
         for (const CameraRec& c : r.cameras)
-            if (c.raw[0] != 0 && c.raw[2] == o.start_sub) { I->extra_slot = 9; break; }
+            if (c.raw[0] != 0 && c.raw[2] == xs) { I->extra_slot = 9; break; }
+    if (xs > 0 && I->extra_slot < 0) {
+        // (S188) only a RESTART goes on as it: in the task of the one that does (ST404 routine 5: the room start's, task 0 - in the
+        // first free one, task 1, its own FORK 12 at tick 103 took the task from it and the scene ended there)
+        const VmWays w = room_ways(r, orig, atoms);
+        std::vector<int> up{xs};
+        std::set<int> met{xs};
+        for (size_t h = 0; h < up.size() && I->extra_slot < 0; h++) {
+            const auto it = w.restart.find(up[h]);
+            if (it == w.restart.end()) continue;
+            for (int s : it->second) {
+                if (I->extra_slot >= 0 || !met.insert(s).second) continue;
+                if (s == 0) I->extra_slot = 0;
+                for (size_t i = 0; i < atoms.size() && I->extra_slot < 0; i++) {
+                    const ScriptAtom& a = atoms[i];
+                    if (a.kind != ScriptAtom::OP || a.b.empty()) continue;
+                    if (a.b[0] == 0x01 && s16a(a.b, 2) == s && s8a(a.b, 1) >= 1 && s8a(a.b, 1) <= 9) I->extra_slot = s8a(a.b, 1);
+                    if (a.b[0] == 0x28 && u8a(a.b, 2) == 3 && u16a(a.b, 30) == s && u8a(a.b, 28) <= 9) I->extra_slot = u8a(a.b, 28);
+                }
+                up.push_back(s);
+            }
+        }
+    }
     if (o.start_slot >= 0 && o.start_slot < kVmTasks) I->extra_slot = o.start_slot;
 
     Mach m;
@@ -2748,6 +3900,21 @@ RoomTimeline room_timeline(const RoomInfo& r, const ScriptImage& orig, const std
     m.a[10].kind = 0;
     for (int q = 0; q < 3; q++) m.a[10].pos[q] = o.regina[q];
     m.a[10].rot[1] = o.regina_yaw;
+    if (o.from_room) m.other[okey(0, 0, 7)] = o.from_room;   // (S143) the room she came from (property 0/7, 0x800C132C)
+    m.a[10].known = o.from_room != 0;   // (S188)
+    if (r.lights.size() >= 36) {        // 25.12.2026 (S193): the room's table of lamps (lights.h: the head of 36 bytes, 20 a lamp)
+        const int nl = le16(&r.lights[0]) + le16(&r.lights[2]);
+        for (int n = 0; n < nl && n < 64 && 56u + 20u * (uint32_t)n <= r.lights.size(); n++) {
+            const uint8_t* p = &r.lights[36 + 20 * (size_t)n];
+            VmLamp q;
+            for (int j = 0; j < 3; j++) {
+                q.pos[j] = s16(p + 4 + 2 * j);
+                q.col[j] = p[j];
+            }
+            q.on = p[3] != 0;
+            m.lamp.push_back(q);
+        }
+    }
     std::vector<VmEvent> evs;
     std::vector<std::string> probs;
     std::vector<VmScene> scenes;
@@ -2757,6 +3924,10 @@ RoomTimeline room_timeline(const RoomInfo& r, const ScriptImage& orig, const std
     R.scenes = &scenes;
     R.asked = &t.asked;   // (S101)
     R.sub_script = &t.sub_script;
+    R.ran = &t.ran;   // (S188)
+    R.mash = &t.mash;
+    R.quest = &t.questions;   // (S193)
+    pose_stand(R, 10, m.a[10]);   // (S188)
     if (o.start_rec >= 0 && o.start_rec < (int)r.cameras.size()) cam_from_rec(R, o.start_rec);
     const bool room = o.start_sub <= 0 || o.room_start;
     if (I->dir.empty()) {
@@ -2767,26 +3938,68 @@ RoomTimeline room_timeline(const RoomInfo& r, const ScriptImage& orig, const std
     if (room) {
         start_task(R, 0, 0, -1);
         if (m.cam.rec >= 0 && r.cameras[m.cam.rec].raw[0] != 0) start_task(R, 9, m.cam.recsub, -1);
-        if (o.start_sub > 0) {
-            I->extra_sub = o.start_sub;
+        if (xs > 0) {
+            I->extra_sub = xs;
             I->extra_at = 1;
-        } else {
+        } else if (o.start_sub <= 0) {   // (S188: of a run of the room start's that comes to start_sub - ran_note)
             m.sub_tick = 0;
             m.sub_task = 0;
         }
     } else {
         int slot = I->extra_slot >= 0 ? I->extra_slot : 1;
-        if (start_task(R, slot, o.start_sub, -1)) {
+        if (start_task(R, slot, xs, -1) && o.by < 0) {
             m.sub_tick = 0;
             m.sub_task = slot;
         }
     }
     I->keys.push_back(m);
+    // 25.12.2026 (S193): where the big pieces were (VmOptions::big): what moves of them, tick by tick (RoomTimeline::goes)
+    struct Was { bool on = false; int64_t at = -1; uint32_t gp = 0; int gi = -1, p[3] = {0, 0, 0}, r[3] = {0, 0, 0}; } was[kVmSections];
+    auto big_note = [&](bool note) {
+        for (int k = 0; k < kVmSections; k++) {
+            const Sec& s = m.s[k];
+            Was w;
+            const auto g = (s.flags & 1) ? I->gi_of.find(s.gp) : I->gi_of.end();
+            if (g != I->gi_of.end() && g->second < (int)o.big.size() && o.big[(size_t)g->second]) {
+                w.on = true;
+                w.at = s.at;
+                w.gp = s.gp;
+                w.gi = g->second;
+                memcpy(w.p, s.place, sizeof w.p);
+                memcpy(w.r, s.turn, sizeof w.r);
+            }
+            const Was& q = was[k];
+            if (note && (w.on != q.on || (w.on && (q.at != w.at || q.gp != w.gp)))) {
+                VmBig v;
+                v.tick = m.tick;
+                v.slot = k;
+                if (w.on) {
+                    v.gi = w.gi;
+                    v.at = w.at;
+                    memcpy(v.p, w.p, sizeof v.p);
+                }
+                t.bigs.push_back(v);
+            }
+            if (note && w.on && q.on && q.at == w.at && q.gp == w.gp && (memcmp(q.p, w.p, sizeof w.p) || memcmp(q.r, w.r, sizeof w.r))) {
+                VmGo v;
+                v.tick = m.tick;
+                v.slot = k;
+                v.gi = w.gi;
+                v.by = s.by;
+                for (int j = 0; j < 3; j++) v.d[j] = w.p[j] - q.p[j];
+                v.turned = memcmp(q.r, w.r, sizeof w.r) != 0;
+                v.seen = s.cam || ((s.flags & 2) && s.mode < 4 && !(s.pcat == 3 && s.pnum >= 0 && s.pnum < kVmSections && !(m.s[s.pnum].flags & 2)));
+                t.goes.push_back(v);
+            }
+            was[k] = w;
+        }
+    };
     std::vector<int64_t> fp, fp_prev;
     const int every = I->opt.keyframe_every;
     const int maxt = std::max(1, o.max_ticks);
     for (;;) {
         step(R);
+        if (!o.big.empty()) big_note(true);   // (S193)
         t.cams.push_back(cam_view(m.cam));
         t.looks.push_back(look_of(*I, m, t.cams.back()));   // 09.11.2026 (S31)
         if (R.vis) t.changes.push_back(m.tick);
@@ -2804,11 +4017,18 @@ RoomTimeline room_timeline(const RoomInfo& r, const ScriptImage& orig, const std
         } else if (m.tick + 1 >= maxt) {
             t.end_why = "max ticks";
             stop = true;
+        } else if (m.over >= 0 && m.tick >= m.over + 45) {
+            t.end_why = "game over: the script ends the game there";   // (S188)
+            stop = true;
+        } else if (o.until_sub && m.sub_tick >= 0) {
+            t.end_why = "came to the routine";   // (S188) a try of room_sub_part's
+            stop = true;
         } else {
             fingerprint(m, fp);
             bool future = !m.raise.empty() || m.msg_until >= 0 || m.voice_until >= 0;
             for (auto& kv : o.raise_at) future = future || kv.second > m.tick;
             future = future || m.door_t0 >= 0;   // (S122) a door scene under way: its steps come by the ticks
+            future = future || (m.mash_on && I->opt.mash);   // (S188) the presses go on
             if (!future && fp == fp_prev) {
                 if (pending) {
                     // nothing else will change: the scene the studio's start waits on does not end - start it in the next tick
@@ -2857,6 +4077,18 @@ RoomTimeline room_timeline(const RoomInfo& r, const ScriptImage& orig, const std
     return t;
 }
 
+// 25.12.2026 (S193): as scr_shots_of tells a new shot - the script takes the camera or lets it go, the room's camera changes, it is put
+// 600 mm and more away in a tick (or it is a cut and moves 250)
+bool vm_cam_cut(const RoomTimeline& t, int tick) {
+    if (tick < 1 || tick >= (int)t.cams.size()) return false;
+    const VmCamera &p = t.cams[(size_t)tick - 1], &c = t.cams[(size_t)tick];
+    if (p.scripted != c.scripted || (!c.scripted && c.rec != p.rec)) return true;
+    float mv = 0;
+    for (const auto& [a, b] : {std::pair<const float*, const float*>{p.eye, c.eye}, {p.target, c.target}})
+        mv = std::max(mv, std::sqrt((a[0] - b[0]) * (a[0] - b[0]) + (a[1] - b[1]) * (a[1] - b[1]) + (a[2] - b[2]) * (a[2] - b[2])));
+    return c.scripted && mv > (c.cut ? 250.f : 600.f);
+}
+
 bool vm_hid_by_camera(const VmState& s, int k) {   // 13.11.2026 (S55), as room_tris_vm tells a drawn section
     if (k < 0 || k >= kVmSections) return false;
     const VmSection& q = s.sec[k];
@@ -2865,6 +4097,49 @@ bool vm_hid_by_camera(const VmState& s, int k) {   // 13.11.2026 (S55), as room_
     const int p = q.parent_cat == 3 ? q.parent_num : -1;   // drawn by itself: hidden only by its parent
     if (p < 0 || p >= kVmSections || p == k || s.sec[p].shown) return false;
     return s.sec[p].cam_set;
+}
+
+// the world matrix of section k: place + R(turn); a child: the parent's world times its own (a chain, depth capped). 25.12.2026 (S193):
+// out of room_tris_vm; rest - as its CREATE put it, at rest
+static void section_pose(const FileContent& c, const VmState& s, int k, float M[9], float T[3], bool rest, int depth) {
+    const VmSection& q = s.sec[k];
+    const int* p = rest || q.type != 0 ? q.rest_place : q.place;
+    const int* r = rest || q.type != 0 ? q.rest_turn : q.turn;
+    float L[9], pl[3] = {(float)p[0], (float)p[1], (float)p[2]};
+    piece_rot(r[0], r[1], r[2], L);
+    // 13.11.2026 (S54, the player: "the board breaks in the cutscene"): a section the game moves by an animation (type 3,
+    // its CREATE's +18 the animation's address) - posed by it: its frame at the ticks since the CREATE; one made at the
+    // room start (tick 0) - at rest, as Display draws it
+    if (q.type == 3 && q.data) anim_pose(c, q.data, p[0], p[1], p[2], !rest && q.made > 0 ? s.tick - q.made : -1, L, pl);
+    float PM[9], PT[3];
+    bool par = false;
+    if (rest) {   // where Display draws its piece: by its CREATE alone
+    } else if (q.parent_cat == 3 && q.parent_num >= 0 && q.parent_num < kVmSections && q.parent_num != k && depth < 8 && s.sec[q.parent_num].alive) {
+        section_pose(c, s, q.parent_num, PM, PT, false, depth + 1);
+        par = true;
+    } else if (q.parent_cat == 2 && q.parent_num >= 0 && q.parent_num < kVmActors && s.act[q.parent_num].live) {
+        piece_rot(0, s.act[q.parent_num].yaw, 0, PM);
+        for (int j = 0; j < 3; j++) PT[j] = s.act[q.parent_num].pos[j];
+        par = true;
+    }
+    if (!par) {
+        memcpy(M, L, sizeof(L));
+        for (int j = 0; j < 3; j++) T[j] = pl[j];
+        return;
+    }
+    for (int a = 0; a < 3; a++) {
+        for (int b = 0; b < 3; b++) M[a * 3 + b] = PM[a * 3] * L[b] + PM[a * 3 + 1] * L[3 + b] + PM[a * 3 + 2] * L[6 + b];
+        T[a] = PT[a] + PM[a * 3] * pl[0] + PM[a * 3 + 1] * pl[1] + PM[a * 3 + 2] * pl[2];
+    }
+}
+void vm_section_pose(const FileContent& c, const VmState& s, int k, float M[9], float T[3], bool rest) {
+    if (k < 0 || k >= kVmSections) return;
+    section_pose(c, s, k, M, T, rest, 0);
+}
+bool vm_section_drawn(const VmState& s, int k) {
+    if (k < 0 || k >= kVmSections || !s.sec[k].alive) return false;
+    const VmSection& q = s.sec[k];
+    return q.shown && q.sort_mode < 4 && !(q.parent_cat == 3 && q.parent_num >= 0 && q.parent_num < kVmSections && !s.sec[q.parent_num].shown);
 }
 
 std::vector<MTri> room_tris_vm(const FileContent& c, const RoomTimeline& t, const VmState& s, std::vector<int>* src,
@@ -2883,37 +4158,7 @@ std::vector<MTri> room_tris_vm(const FileContent& c, const RoomTimeline& t, cons
     struct W { float M[9]; float T[3]; };
     W w[kVmSections];
     bool have[kVmSections] = {};
-    // the world matrix of section k: place + R(turn); a child: the parent's world times its own (a chain, depth capped)
-    std::function<void(int, W&, int)> world = [&](int k, W& out, int depth) {
-        const VmSection& q = s.sec[k];
-        const int* p = q.type != 0 ? q.rest_place : q.place;
-        const int* r = q.type != 0 ? q.rest_turn : q.turn;
-        float L[9], pl[3] = {(float)p[0], (float)p[1], (float)p[2]};
-        piece_rot(r[0], r[1], r[2], L);
-        // 13.11.2026 (S54, the player: "the board breaks in the cutscene"): a section the game moves by an animation (type 3,
-        // its CREATE's +18 the animation's address) - posed by it: its frame at the ticks since the CREATE; one made at the
-        // room start (tick 0) - at rest, as Display draws it
-        if (q.type == 3 && q.data) anim_pose(c, q.data, p[0], p[1], p[2], q.made > 0 ? s.tick - q.made : -1, L, pl);
-        W P;
-        bool par = false;
-        if (q.parent_cat == 3 && q.parent_num >= 0 && q.parent_num < kVmSections && q.parent_num != k && depth < 8 && s.sec[q.parent_num].alive) {
-            world(q.parent_num, P, depth + 1);
-            par = true;
-        } else if (q.parent_cat == 2 && q.parent_num >= 0 && q.parent_num < kVmActors && s.act[q.parent_num].live) {
-            piece_rot(0, s.act[q.parent_num].yaw, 0, P.M);
-            for (int j = 0; j < 3; j++) P.T[j] = s.act[q.parent_num].pos[j];
-            par = true;
-        }
-        if (!par) {
-            memcpy(out.M, L, sizeof(L));
-            for (int j = 0; j < 3; j++) out.T[j] = pl[j];
-            return;
-        }
-        for (int a = 0; a < 3; a++) {
-            for (int b = 0; b < 3; b++) out.M[a * 3 + b] = P.M[a * 3] * L[b] + P.M[a * 3 + 1] * L[3 + b] + P.M[a * 3 + 2] * L[6 + b];
-            out.T[a] = P.T[a] + P.M[a * 3] * pl[0] + P.M[a * 3 + 1] * pl[1] + P.M[a * 3 + 2] * pl[2];
-        }
-    };
+    auto world = [&](int k, W& out, int) { vm_section_pose(c, s, k, out.M, out.T); };   // (S193) by itself, for the view of a ride too
     std::map<int, std::vector<int>> by_gi, off_gi;   // each group's drawn sections; its live ones not drawn (for hid)
     std::vector<std::pair<int, const std::vector<MTri>*>> own_on, own_off;   // (S57) the sections with triangles of their own
     for (int k = 0; k < kVmSections; k++) {
@@ -2923,8 +4168,7 @@ std::vector<MTri> room_tris_vm(const FileContent& c, const RoomTimeline& t, cons
         if (own)
             if (const auto ot = own->find(q.at); ot != own->end()) mine = ot->second;
         if (!mine && (q.gi < 0 || q.gi >= (int)mp->hdrs.size())) continue;
-        const bool drawn = q.shown && q.sort_mode < 4 &&
-                           !(q.parent_cat == 3 && q.parent_num >= 0 && q.parent_num < kVmSections && !s.sec[q.parent_num].shown);
+        const bool drawn = vm_section_drawn(s, k);
         if (!drawn && !hid) continue;
         world(k, w[k], 0);
         have[k] = true;
@@ -3020,6 +4264,187 @@ std::vector<int> room_scene_subs(const ScriptImage& orig, const std::vector<Scri
     for (size_t i = 0; i < atoms.size(); i++)
         if (sc[i]) out.insert(atoms[i].sub);
     return std::vector<int>(out.begin(), out.end());
+}
+
+// 23.12.2026 (S188, the player in ST404: "one main cutscene... split into several separate pieces")
+VmWays room_ways(const RoomInfo& r, const ScriptImage& orig, const std::vector<ScriptAtom>& atoms) {
+    VmWays w;
+    w.outer.insert(0);
+    for (const CameraRec& c : r.cameras)
+        if (c.raw[0] != 0) w.outer.insert(c.raw[2]);
+    std::map<int64_t, int> by_old;
+    std::map<int, int> by_nid;
+    for (size_t i = 0; i < atoms.size(); i++) {
+        if (atoms[i].kind == ScriptAtom::DIR) continue;
+        if (atoms[i].old >= 0) by_old.emplace(atoms[i].old, (int)i);
+        if (atoms[i].nid >= 0) by_nid.emplace(atoms[i].nid, (int)i);
+    }
+    const std::vector<int> dir = script_dir_atoms(orig, atoms);
+    // the room start's and the cameras' own code: it falls through, jumps, calls - not what a RESTART goes on as
+    std::vector<char> own(atoms.size(), 0);
+    std::vector<int> todo;
+    for (int s : w.outer)
+        if (s >= 0 && s < (int)dir.size() && dir[(size_t)s] >= 0) todo.push_back(dir[(size_t)s]);
+    while (!todo.empty()) {
+        const int i = todo.back();
+        todo.pop_back();
+        if (i < 0 || i >= (int)atoms.size() || own[(size_t)i]) continue;
+        own[(size_t)i] = 1;
+        const ScriptAtom& a = atoms[(size_t)i];
+        if (a.kind != ScriptAtom::OP || a.b.empty()) continue;
+        const int op = a.b[0], to = resolve(a, by_old, by_nid);
+        if (to >= 0) todo.push_back(to);
+        if (op == 0x0F && a.b.size() >= 4) {
+            const int n = s16a(a.b, 2);
+            if (n >= 0 && n < (int)dir.size() && dir[(size_t)n] >= 0) todo.push_back(dir[(size_t)n]);
+        }
+        if (op == 0x04 || op == 0x05 || op == 0x0C || op == 0x10 || op == 0x11 || (op == 0x0E && s8a(a.b, 1) == 0)) continue;
+        todo.push_back(i + 1);
+    }
+    for (size_t i = 0; i < atoms.size(); i++) {
+        const ScriptAtom& a = atoms[i];
+        if (a.kind != ScriptAtom::OP || a.b.size() < 4) continue;
+        const Bytes& b = a.b;
+        if (b[0] == 0x28 && b.size() >= 32 && b[2] == 3) w.outer.insert(u16a(b, 30));          // a run zone: Regina walks in
+        if (b[0] == 0x5B && b.size() >= 44) w.outer.insert(u8a(b, 27));                         // a door scene's (S122)
+        if (b[0] != 0x01 && b[0] != 0x05 && b[0] != 0x0F) continue;
+        const int to = s16a(b, 2);
+        if (b[0] == 0x01 && own[i]) w.outer.insert(to);
+        if (to < 0 || a.sub < 0 || a.sub == to) continue;
+        (b[0] == 0x01 ? w.fork : b[0] == 0x05 ? w.restart : w.call)[to].insert(a.sub);
+    }
+    return w;
+}
+
+bool room_sub_part(const RoomInfo& r, const ScriptImage& orig, const std::vector<ScriptAtom>& atoms, const VmOptions& o, VmPart& out, int tries,
+                   int* runs) {
+    const int sub = o.start_sub;
+    if (runs) *runs = 0;
+    if (sub <= 0) return false;
+    const VmWays w = room_ways(r, orig, atoms);
+    std::vector<int> tops, up{sub};   // the routines the game starts by itself that lead to it, the nearest first
+    std::set<int> met{sub};
+    for (size_t h = 0; h < up.size(); h++)
+        for (const auto* m : {&w.restart, &w.fork, &w.call}) {
+            const auto it = m->find(up[h]);
+            if (it == m->end()) continue;
+            for (int s : it->second)
+                if (met.insert(s).second) (w.outer.count(s) ? tops : up).push_back(s);
+        }
+    constexpr int kMaxSet = 3, kTops = 4;
+    for (size_t q = 0; q < tops.size() && q < (size_t)kTops; q++) {
+        VmOptions t = o;
+        t.by = tops[q];
+        t.until_sub = true;
+        t.keyframe_every = 1 << 20;
+        std::string visit;   // the flags of the visit its actors are in, as that routine picked by itself has them (room_sub_flags)
+        if (t.by > 0) room_sub_flags(orig, atoms, t.by, o.flags, t.flags, &visit);
+        std::set<std::vector<int>> seen{{}};
+        std::deque<std::vector<int>> wait{{}};
+        for (int made = 0; !wait.empty() && made < tries;) {
+            const std::vector<int> set = wait.front();
+            wait.pop_front();
+            bool counts = false;
+            for (int press = o.mash ? 1 : 0; press >= 0; press--) {   // the other end only where the run counts the presses
+                if (press == 0 && o.mash && !counts) break;
+                VmOptions v = t;
+                v.mash = press != 0;
+                for (int k : set) v.flags[k] = true;
+                const RoomTimeline tl = room_timeline(r, orig, atoms, v);
+                made++;
+                if (runs) (*runs)++;
+                counts = tl.mash;
+                if (tl.sub_tick >= 0) {
+                    out = VmPart();
+                    out.by = t.by;
+                    out.mash = v.mash;
+                    out.tick = tl.sub_tick;
+                    out.task = tl.sub_task;
+                    out.story = visit;
+                    for (const auto& kv : t.flags) {
+                        const auto it = o.flags.find(kv.first);
+                        if (it == o.flags.end() || it->second != kv.second) out.flags[kv.first] = kv.second;
+                    }
+                    for (int k : set) {
+                        out.flags[k] = true;
+                        out.story += strfmt("%s%d/%d set", out.story.empty() ? "" : ", ", k / 1000, k % 1000);
+                    }
+                    return true;
+                }
+                if ((int)set.size() >= kMaxSet) continue;
+                for (int k : tl.asked) {
+                    if (std::find(set.begin(), set.end(), k) != set.end()) continue;
+                    std::vector<int> n = set;
+                    n.push_back(k);
+                    std::sort(n.begin(), n.end());
+                    if (seen.insert(n).second) wait.push_back(n);
+                }
+            }
+        }
+    }
+    return false;
+}
+
+// ---- 23.12.2026 (S188): the figures of a room (VmFigs)
+
+int VmFigs::clip(uint32_t addr, int nb) const {
+    const auto it = at.find({addr & 0x1FFFFFu, nb});
+    return it == at.end() ? -1 : it->second;
+}
+
+bool VmFigs::word(uint32_t addr, uint32_t& v) const {
+    addr &= 0x1FFFFFu;
+    for (const auto& b : ram)
+        if (addr >= b.first && addr + 4 <= b.first + b.second.size()) {
+            v = le32(b.second.data() + (addr - b.first));
+            return true;
+        }
+    return false;
+}
+
+std::shared_ptr<const VmFigs> vm_figs(const FileContent& room, const FileContent* core) {
+    auto F = std::make_shared<VmFigs>();
+    for (const FileContent* c : {&room, core}) {   // the room's first: what an address names there (ui_cams.cpp vm_actor_fig)
+        if (!c) continue;
+        for (const ActorPart& p : c->actors)
+            if (!p.model.prims.empty() && !p.model.bones.empty()) F->models.emplace((p.block_dest + p.model.hdr) & 0x1FFFFFu, p.model.bones);
+        for (const MotionSet& s : c->motion_sets) {
+            if (s.ext) continue;   // a set of another file the studio shows with this one's models: not in the memory at these addresses
+            const Bytes* blk = s.block >= 0 && s.block < (int)c->blocks.size() ? &c->blocks[(size_t)s.block].data : nullptr;
+            if (!blk) continue;
+            for (const Motion& m : s.motions) {
+                const int nb = m.nbones ? m.nbones : s.nbones;
+                const std::pair<uint32_t, int> key((s.block_dest + m.hdr) & 0x1FFFFFu, nb);
+                if (nb <= 0 || m.keys.empty() || F->at.count(key)) continue;
+                VmClip v;
+                v.nb = nb;
+                v.keys = m.keys;
+                for (int k = 0; k < m.nframes; k++) v.fr.push_back(read_frame(*blk, m.data + (uint32_t)k * (uint32_t)m.fsize, nb));
+                F->at.emplace(key, (int)F->clips.size());
+                F->clips.push_back(std::move(v));
+            }
+        }
+        for (const RamBlock& b : c->blocks)
+            if (b.dest && !b.data.empty()) F->ram.push_back({b.dest & 0x1FFFFFu, b.data});
+    }
+    if (core)   // Regina (ui_cams.cpp regina_core): her model of 15 parts, her set of the most motions: 26 stand, 27 walk, 28 run, 29 back
+        for (const ActorPart& p : core->actors) {
+            if (p.kind != "regina" || p.model.bones.size() != 15 || p.model.prims.empty()) continue;
+            const MotionSet* ms = nullptr;
+            for (int si : p.motion_sets)
+                if (si >= 0 && si < (int)core->motion_sets.size() && core->motion_sets[(size_t)si].motions.size() > 29 &&
+                    (!ms || core->motion_sets[(size_t)si].motions.size() > ms->motions.size()))
+                    ms = &core->motion_sets[(size_t)si];
+            if (!ms) break;
+            F->regina = p.model.bones;
+            static const int of[8] = {26, 26, 27, 27, 29, 28, 27, 29};
+            for (int q = 0; q < 8; q++) {
+                const Motion& m = ms->motions[(size_t)of[q]];
+                F->reg[q] = F->clip(ms->block_dest + m.hdr, m.nbones ? m.nbones : ms->nbones);
+            }
+            break;
+        }
+    return F;
 }
 
 bool room_sub_moment(const RoomInfo& r, const ScriptImage& orig, const std::vector<ScriptAtom>& atoms, const VmOptions& o,
@@ -3393,6 +4818,185 @@ std::vector<std::string> room_vm_golden(const std::string& room, int sub, const 
         G.line(okn == 4, strfmt("ST202 sub 14: external waits (tick of the wait, tick released by ext_wait 30):%s", w.c_str()));
     }
     return G.out;
+}
+
+// ---------------------------------------------------------------- 15.12.2026 (S143): where Regina comes in
+
+bool vm_cam_glide(double cur[3], const double dst[3], int& spd, int acc) {   // (S205) as the script's flights had it here (glide)
+    const double d[3] = {dst[0] - cur[0], dst[1] - cur[1], dst[2] - cur[2]};
+    const double len = sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+    spd = std::max(10, std::min(10000, spd + acc));
+    if (len <= spd) {
+        for (int i = 0; i < 3; i++) cur[i] = dst[i];
+        return true;
+    }
+    for (int i = 0; i < 3; i++) cur[i] += d[i] / len * spd;
+    return false;
+}
+
+// the game's camera handlers (S37k, 10.11.2026: checked against the live eye and target of 65 quicksaves - types 1, 3, 4, 8, 9, 10,
+// 17, 18, 31: within 2 mm); r(n): the s16 at +n, R: her feet. Moved here from ui_cams.cpp cam_eval as it was (S143)
+bool vm_cam_eval(const uint8_t* p, const float R[3], float e[3], float t[3], int* end) {
+    auto r = [&](int o) { return (float)s16(p + o); };
+    auto get3 = [&](int off, float o[3]) {
+        for (int k = 0; k < 3; k++) o[k] = (float)s16(p + off + k * 2);
+    };
+    // (4, 31) the target the point at +44, the eye k away on her far side, `pitch` up (the game: RotMatrix(pitch, ratan2 + 2048)
+    // times (0, 0, k), added to the point)
+    auto turn = [&](float k, float pitch) {
+        get3(44, t);
+        const float yaw = atan2f(R[0] - t[0], R[2] - t[2]) + 3.14159265f;
+        e[0] = t[0] + k * sinf(yaw) * cosf(pitch);
+        e[1] = t[1] - k * sinf(pitch);
+        e[2] = t[2] + k * cosf(yaw) * cosf(pitch);
+    };
+    switch (p[0]) {
+    case 1: case 34: case 35:   // 0x80027C00, 0x800289A0, 0x800289D4
+        get3(44, t);
+        get3(52, e);
+        break;
+    case 3:   // 0x80027C24: the eye fixed, the target her, r(52) over her feet
+        get3(44, e);
+        t[0] = R[0], t[1] = R[1] - r(52), t[2] = R[2];
+        break;
+    case 4:   // 0x80027C78: up by ratan2(-r(54), r(52) read unsigned), the eye -r(52) away (a halfword)
+        turn((float)(int16_t)(uint16_t)(-(int)s16(p + 52)), atan2f(-r(54), (float)(uint16_t)s16(p + 52)));
+        break;
+    case 31: {   // 0x800287AC: up by ratan2(r(54), her distance from the point), the eye r(52) away
+        const float dx = R[0] - r(44), dy = R[1] - r(46), dz = R[2] - r(48);
+        turn(r(52), atan2f(r(54), sqrtf(dx * dx + dy * dy + dz * dz)));
+        break;
+    }
+    case 8: case 9: {   // 0x80027E60 (x fixed at r(44)), 0x80027F4C (z fixed): the target her, r(50) up; the eye r(46) away at
+        // the angle r(48), r(52) over the target
+        t[0] = p[0] == 8 ? r(44) : R[0], t[1] = R[1] - r(50), t[2] = p[0] == 8 ? R[2] : r(44);
+        const float a = s16(p + 48) * 6.2831853f / 4096.0f;
+        e[0] = t[0] + r(46) * sinf(a), e[1] = t[1] - r(52), e[2] = t[2] - r(46) * cosf(a);
+        break;
+    }
+    case 17: case 18: {   // 0x800281A0 (the eye's x fixed at r(44)), 0x80028294 (its z): r(46) to one side of her, as r(48)
+        t[0] = R[0], t[1] = R[1] - r(50), t[2] = R[2];
+        const int a = s16(p + 48) & 0xFFF;
+        e[1] = t[1] - r(52);
+        if (p[0] == 17) e[0] = r(44), e[2] = R[2] + (a >= 1025 && a <= 3071 ? r(46) : -r(46));
+        else e[0] = R[0] + ((a & 0x800) ? r(46) : -r(46)), e[2] = r(44);
+        break;
+    }
+    // 29.12.2026 (S205): the two left, by the game's code (no quicksave has them on)
+    case 26: {   // 0x80028540 (ST201, ST202): the target the point at +44; the eye on the line from +52 to +60, where the line from
+        // her through the point meets it. They never meet - the view stays as it is
+        get3(44, t);
+        const float dx = r(60) - r(52), dz = r(64) - r(56), ux = t[0] - R[0], uz = t[2] - R[2], det = dx * uz - dz * ux;
+        if (det == 0 || (fabsf(dx) <= 1000 && fabsf(dz) <= 1000)) return false;
+        const float k = ((r(56) - R[2]) * ux - (r(52) - R[0]) * uz) / det;
+        e[0] = r(52) + dx * k, e[1] = r(54) + (r(62) - r(54)) * k, e[2] = r(56) + dz * k;
+        break;
+    }
+    case 36: {   // 0x80028A08 (ST613, the chase): the target her place along the line of the points at +44 and +52, r(60) up; the eye
+        // r(64) from there toward the far end - the one farther from her as the camera comes on (end) - and r(62) up
+        auto d2 = [&](int o) {
+            const float x = r(o) - R[0], y = r(o + 2) - (R[1] - 1024), z = r(o + 4) - R[2];
+            return x * x + y * y + z * z;
+        };
+        const int s = end && *end ? *end : d2(44) < d2(52) ? 1 : 2;
+        if (end) *end = s;
+        const int a = s == 1 ? 44 : 52, q = s == 1 ? 52 : 44;
+        const float dx = r(q) - r(a), dz = r(q + 4) - r(a + 4), l2 = dx * dx + dz * dz;
+        if (l2 < 1) return false;
+        const float k = (dx * (R[0] - r(a)) + dz * (R[2] - r(a + 4))) / l2;
+        t[0] = r(a) + dx * k, t[1] = -r(60), t[2] = r(a + 4) + dz * k;
+        const float yaw = atan2f(r(q) - t[0], r(q + 4) - t[2]);
+        e[0] = t[0] + r(64) * sinf(yaw), e[1] = -r(62), e[2] = t[2] + r(64) * cosf(yaw);
+        break;
+    }
+    default: return false;
+    }
+    const float dx = e[0] - t[0], dy = e[1] - t[1], dz = e[2] - t[2];
+    return dx * dx + dy * dy + dz * dz >= 1;   // an eye on its target looks nowhere
+}
+
+int vm_room_code(const std::string& stem) {
+    auto hx = [](char c) { return c >= '0' && c <= '9' ? c - '0' : c >= 'A' && c <= 'F' ? c - 'A' + 10 : c >= 'a' && c <= 'f' ? c - 'a' + 10 : -1; };
+    if (stem.size() != 5 || stem[0] != 'S' || stem[1] != 'T' || stem[2] < '1' || stem[2] > '9' || hx(stem[3]) < 0 || hx(stem[4]) < 0) return 0;
+    return (stem[2] - '0') << 8 | hx(stem[3]) << 4 | hx(stem[4]);
+}
+
+int vm_rec_at(const std::vector<CameraRec>& cams, int x, int z, int level, int phase) {
+    if (phase < 0 || phase > 3) return -1;
+    for (int i = 0; i < (int)cams.size(); i++) {
+        const uint8_t* p = cams[i].raw;
+        if (p[3] != level || (p[1] & (1 << phase)) == 0 || p[0] == 0 || !quad_holds(p + 4, x, z)) continue;
+        return i;
+    }
+    return -1;
+}
+
+void vm_enter(VmOptions& o, const VmDoorIn& d, const std::vector<CameraRec>& cams, int phase) {
+    o.from_room = d.from;
+    o.regina[0] = (float)d.x;
+    o.regina[1] = (float)d.y;
+    o.regina[2] = (float)d.z;
+    o.regina_yaw = d.rot;
+    const int rec = vm_rec_at(cams, d.x, d.z, std::clamp((int)std::lround(-d.y / 425.0), 0, 255), phase);
+    if (rec >= 0) o.start_rec = rec;
+}
+
+int vm_entry_pick(const std::vector<ScriptAtom>& atoms, int sub, const std::string& door, int stage, const std::vector<VmDoorIn>& doors) {
+    if (doors.empty()) return -1;
+    auto door_from = [&](int room) {   // that room's door - an open one first
+        for (size_t i = 0; i < doors.size(); i++)
+            if (doors[i].from == room && !doors[i].locked) return (int)i;
+        for (size_t i = 0; i < doors.size(); i++)
+            if (doors[i].from == room) return (int)i;
+        return -1;
+    };
+    if (!door.empty())   // a door scene: the room its dinosaur follows Regina from
+        for (const ScriptAtom& a : atoms)
+            if (a.kind == ScriptAtom::OP && a.b.size() >= 44 && a.b[0] == 0x5B &&
+                (a.old >= 0 ? strfmt("S%04X", (unsigned)a.old) : strfmt("N%d", a.nid)) == door) {
+                const int d = door_from(stage << 8 | a.b[20]);
+                if (d >= 0) return d;
+                break;
+            }
+    std::map<int, std::vector<int>> of;   // a routine -> its commands, in the script's order
+    int cur = -1;
+    for (size_t i = 0; i < atoms.size(); i++) {
+        if (atoms[i].sub >= 0) cur = atoms[i].sub;
+        if (atoms[i].kind == ScriptAtom::OP && atoms[i].b.size() >= 4 && cur >= 0) of[cur].push_back((int)i);
+    }
+    std::vector<int> order;
+    std::set<int> seen;
+    auto walk = [&](int s0) {   // the routine, then the ones it starts (breadth first)
+        std::vector<int> q{s0};
+        for (size_t h = 0; h < q.size(); h++) {
+            if (!seen.insert(q[h]).second) continue;
+            order.push_back(q[h]);
+            const auto it = of.find(q[h]);
+            if (it == of.end()) continue;
+            for (int i : it->second) {
+                const Bytes& b = atoms[i].b;
+                if (b[0] == 0x01 || b[0] == 0x05 || b[0] == 0x0F) q.push_back((int16_t)(b[2] | b[3] << 8));
+            }
+        }
+    };
+    walk(std::max(0, sub));
+    if (sub > 0) walk(0);
+    for (int s : order) {
+        const auto it = of.find(s);
+        if (it == of.end()) continue;
+        int cat = -1;
+        for (int i : it->second) {
+            const Bytes& b = atoms[i].b;
+            if (b[0] == 0x22) cat = b[1];
+            if ((b[0] == 0x29 || b[0] == 0x15) && b.size() >= 8 && cat == 0 && b[2] == 7) {
+                const int d = door_from((int)le32(b.data() + 4));
+                if (d >= 0) return d;
+            }
+        }
+    }
+    for (size_t i = 0; i < doors.size(); i++)
+        if (!doors[i].locked) return (int)i;
+    return 0;
 }
 
 }  // namespace dc

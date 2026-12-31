@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cstring>
 #include <cwchar>
+#include <mutex>
 #include <set>
 #include <string>
 #include <vector>
@@ -32,6 +33,7 @@ static bool is_meta(const std::string& rel_top) {
 static bool merged_file(const std::string& rel) {
     const std::string u = upper(rel);
     if (u == "NAMES.TXT" || u == "OTHER\\SLUS_009.22") return true;
+    if (u == "TEXTURES\\UI\\MAP\\COLORS.TXT") return true;   // 22.12.2026 (S187d): line by line, a later package's over an earlier one's
     if (u.size() > 15 && u.compare(u.size() - 15, 15, "\\EDIT_MESH.JSON") == 0 && u.compare(0, 6, "ROOMS\\") == 0) return true;
     return u.size() >= 9 && u.compare(u.size() - 9, 9, "INDEX.TXT") == 0;
 }
@@ -60,22 +62,68 @@ static void files_of(const fs::path& dir, bool root, const std::set<std::wstring
 }
 
 // 02.11.2026 (b2 fixes, finding 5): the packages in the game's order (dc_mods.c vpack_order) - the one rule of the Mods manager
-// and the mods views (mods_scan.cpp): the folders with mod.json, the ones load_order.txt lists first ("-" in front - off; names
+// and the mods views (mods_scan.cpp): the mods (pack_folder), the ones load_order.txt lists first ("-" in front - off; names
 // case aside, a BOM and blanks skipped), the rest on, by name case aside
 const char* const kMergedPack = "_merged";
 bool is_merged_pack(const std::string& dir) { return _stricmp(dir.c_str(), kMergedPack) == 0; }
 
+// (S198) dc_mods.c vcat_dir, is_pack_dir - the same names, the same order of the tests
+static bool game_folder(const std::wstring& nm) {
+    static const wchar_t* const kGame[] = {L"rooms", L"doors", L"characters", L"items", L"weapons", L"screens", L"textures",
+                                           L"other", L"movie", L"videos", L"sound", L"sounds", L"collision"};
+    for (const wchar_t* g : kGame)
+        if (!_wcsicmp(nm.c_str(), g)) return true;
+    return false;
+}
+bool pack_name(const fs::path& dir) {
+    const std::wstring nm = dir.filename().wstring();
+    if (nm.empty() || nm[0] == L'.' || nm[0] == L'-' || nm[0] == L'_' || game_folder(nm)) return false;
+    for (const wchar_t* q : {L"source", L"modes", L"Third-Party Texture Packs", L"Texture Packs"})
+        if (!_wcsicmp(nm.c_str(), q)) return false;
+    return true;
+}
+bool pack_folder(const fs::path& dir) {
+    std::error_code ec;
+    if (fs::is_regular_file(dir / "mod.json", ec)) return true;
+    if (!pack_name(dir)) return false;
+    for (auto it = fs::directory_iterator(dir, ec); !ec && it != fs::directory_iterator(); it.increment(ec)) {
+        std::error_code e2;
+        if (it->is_directory(e2) && game_folder(it->path().filename().wstring())) return true;
+    }
+    return false;
+}
+
+// (S124) a mod.json read whole (false: none, or not a JSON object)
+static bool mod_json_of(const fs::path& dir, json& j) {
+    Bytes b;
+    if (!read_file(dir / "mod.json", b)) return false;
+    try {
+        j = json::parse(b.begin(), b.end());
+    } catch (...) {
+        return false;
+    }
+    return j.is_object();
+}
+
+// (S124) a game mode's package: its mod.json has a "mode" block
+static bool is_mode_pack(const fs::path& dir) {
+    json j;
+    return mod_json_of(dir, j) && j.contains("mode") && j["mode"].is_object();
+}
+
 std::vector<std::pair<std::string, bool>> pack_order(const fs::path& mods) {
     std::vector<std::pair<std::string, bool>> out;
     std::vector<std::string> found;
+    std::set<std::string> modes;   // 13.12.2026 (S124): the game modes' packages - off for the game (a layer only in their mode)
     std::error_code ec;
     for (auto it = fs::directory_iterator(mods, ec); !ec && it != fs::directory_iterator(); it.increment(ec)) {
         std::error_code e2;
         if (!it->is_directory(e2)) continue;
         const std::string d = path_u8(it->path().filename());
         if (d.empty() || d[0] == '.') continue;
-        if (!fs::is_regular_file(it->path() / "mod.json", e2)) continue;
+        if (!pack_folder(it->path())) continue;
         found.push_back(d);
+        if (is_mode_pack(it->path())) modes.insert(d);   // (S124)
     }
     std::vector<bool> used(found.size(), false);
     Bytes lo;
@@ -117,6 +165,7 @@ std::vector<std::pair<std::string, bool>> pack_order(const fs::path& mods) {
     for (size_t i : rest) out.push_back({found[i], true});
     // 08.11.2026 (review item 24): the merged rooms go over every package (the studio writes it last too)
     std::stable_partition(out.begin(), out.end(), [](const std::pair<std::string, bool>& p) { return !is_merged_pack(p.first); });
+    for (auto& p : out) if (modes.count(p.first)) p.second = false;   // (S124)
     return out;
 }
 
@@ -149,9 +198,17 @@ bool PackSet::scan(const fs::path& mods_dir) {
                 p.author = j.value("author", "");
                 p.version = j.value("version", "");
                 p.description = j.value("description", "");
+                if (j.contains("mode") && j["mode"].is_object()) {   // (S124) a game mode
+                    p.mode = true;
+                    p.mode_title = j["mode"].value("title", std::string());
+                }
+                if (j.contains("made_on") && j["made_on"].is_object()) {   // 16.12.2026 (S158): the disc its game files were built on
+                    p.made_on = j["made_on"].value("disc", std::string());
+                    p.made_on_name = j["made_on"].value("name", std::string());
+                }
             } catch (...) {
             }
-        }
+        } else p.by_hand = true;   // (S198)
         packs.push_back(p);
     }
     // files and conflicts (the packages that are on, in order; the own files of mods first)
@@ -167,7 +224,7 @@ bool PackSet::scan(const fs::path& mods_dir) {
         std::vector<std::string> fl;
         files_of(mods / u8path(packs[i].dir), false, pl, fl);
         packs[i].files = (int)fl.size();
-        if (!packs[i].on || packs[i].merged) continue;   // 08.11.2026: the merged rooms are told apart (the window)
+        if (!packs[i].on || packs[i].merged || packs[i].mode) continue;   // 08.11.2026: the merged rooms are told apart (the window)
         for (auto& r : fl) {
             if (merged_file(r)) continue;
             const std::wstring k = lower_w(u8path(r).wstring());
@@ -191,10 +248,46 @@ bool PackSet::scan(const fs::path& mods_dir) {
     return true;
 }
 
+namespace {
+std::string order_line_name(std::string l, bool& off);   // below: a line of load_order.txt as pack_order reads it
+}
+
+// 13.12.2026 (S128, the game's answer to S124: "a package with a mode block is never an ordinary layer; the mode is offered on the
+// screen of difficulty only when its package is not off: a line "-<folder>" in load_order.txt - no mode in the menu ... so do not
+// write a mode's package with "-": either not at all, or as an ordinary line - the order of the lines decides which of the same ids
+// wins"): a game mode's package (off for the studio: never a layer, pack_order) gets an ordinary line; "-" only when load_order.txt
+// has it so already (written by hand: the game does not offer that mode)
 bool PackSet::save_order(std::string& err) const {
+    std::set<std::wstring> hidden;   // (S128) the folders load_order.txt has with "-" now
+    Bytes lo;
+    if (read_file(mods / "load_order.txt", lo)) {
+        const std::string was(lo.begin(), lo.end());
+        for (size_t a = 0; a < was.size();) {
+            size_t e = was.find('\n', a);
+            if (e == std::string::npos) e = was.size();
+            bool off = false;
+            const std::string n = order_line_name(was.substr(a, e - a), off);
+            a = e + 1;
+            if (!off || n.empty()) continue;
+            try {
+                hidden.insert(lower_w(u8path(n).wstring()));
+            } catch (...) {
+            }
+        }
+    }
     std::string t = "# Dino Crisis ME: mod packages in load order (the studio writes it). A later one wins. \"-\" in front: off.\n";
-    for (auto& p : packs) t += (p.on ? "" : "-") + p.dir + "\n";
-    if (!write_text(mods / "load_order.txt", t)) { err = "cannot write " + path_u8(mods / "load_order.txt"); return false; }
+    for (auto& p : packs) {
+        bool off = !p.on;
+        if (p.mode || is_mode_pack(mods / u8path(p.dir))) {   // (S128)
+            off = false;
+            try {
+                off = hidden.count(lower_w(u8path(p.dir).wstring())) > 0;
+            } catch (...) {
+            }
+        }
+        t += (off ? "-" : "") + p.dir + "\n";
+    }
+    if (!write_text(mods / "load_order.txt", t, WF_DISK)) { err = "cannot write " + path_u8(mods / "load_order.txt"); return false; }
     return true;
 }
 
@@ -215,13 +308,144 @@ std::string pack_dir_name(const fs::path& mods, const std::string& name) {
 }
 
 bool pack_save_info(const fs::path& mods, const ModPack& p, std::string& err) {
-    json j = {{"name", p.name}, {"author", p.author}, {"version", p.version}, {"description", p.description},
-              {"game", "Dino Crisis ME"}};
-    if (!write_text(mods / u8path(p.dir) / "mod.json", j.dump(2) + "\n")) {
+    // 13.12.2026 (S124, MODES_SPEC 2): the fields it does not set stay (a game mode's "mode" block, a newer studio's fields)
+    json j;
+    if (!mod_json_of(mods / u8path(p.dir), j)) j = json::object();
+    j["name"] = p.name;
+    j["author"] = p.author;
+    j["version"] = p.version;
+    j["description"] = p.description;
+    j["game"] = "Dino Crisis ME";
+    if (!write_text(mods / u8path(p.dir) / "mod.json", j.dump(2) + "\n")) {   // (each letter typed: no flush of the disk)
         err = "cannot write " + path_u8(mods / u8path(p.dir) / "mod.json");
         return false;
     }
     return true;
+}
+
+// ---------------------------------------------------------------- game modes (S124, MODES_SPEC.md)
+bool mode_read(const fs::path& dir, ModeInfo& m) {
+    m = ModeInfo();
+    json j;
+    if (dir.empty() || !mod_json_of(dir, j) || !j.contains("mode") || !j["mode"].is_object()) return false;
+    const json& b = j["mode"];
+    auto str = [&](const char* k, std::string& out) { if (b.contains(k) && b[k].is_string()) out = b[k].get<std::string>(); };
+    auto list = [&](const char* k, std::vector<std::string>& out) {
+        if (b.contains(k) && b[k].is_array())
+            for (const json& x : b[k]) if (x.is_string()) out.push_back(x.get<std::string>());
+    };
+    str("id", m.id);
+    str("title", m.title);
+    str("about", m.about);
+    str("base", m.base);
+    str("start", m.start);
+    str("settings", m.settings);
+    if (b.contains("order") && b["order"].is_number_integer()) m.order = b["order"].get<int>();
+    if (b.contains("player_cheats") && b["player_cheats"].is_boolean()) m.player_cheats = b["player_cheats"].get<bool>();
+    list("uses", m.uses);
+    list("disc", m.disc);
+    return true;
+}
+
+bool mode_write(const fs::path& dir, const ModeInfo& m, std::string& err) {
+    json j;
+    if (!mod_json_of(dir, j)) j = json::object();
+    json b = j.contains("mode") && j["mode"].is_object() ? j["mode"] : json::object();   // a newer studio's fields of the block stay
+    b["id"] = m.id;
+    b["title"] = m.title;
+    b["base"] = m.base;
+    b["order"] = m.order;
+    b["uses"] = m.uses;
+    b["player_cheats"] = m.player_cheats;
+    auto opt = [&](const char* k, const std::string& v) { if (v.empty()) b.erase(k); else b[k] = v; };
+    opt("about", m.about);
+    opt("start", m.start);
+    opt("settings", m.settings);
+    if (m.disc.empty()) b.erase("disc");
+    else b["disc"] = m.disc;
+    j["mode"] = b;
+    if (!j.contains("name")) j["name"] = m.title;
+    if (!j.contains("version")) j["version"] = "1.0";
+    j["game"] = "Dino Crisis ME";
+    std::error_code ec;
+    fs::create_directories(dir, ec);
+    if (!write_text(dir / "mod.json", j.dump(2) + "\n", WF_DISK)) {
+        err = "cannot write " + path_u8(dir / "mod.json");
+        return false;
+    }
+    return true;
+}
+
+bool mode_id_ok(const std::string& id) {
+    if (id.empty() || id.size() > 24) return false;
+    for (char c : id) if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_')) return false;
+    return true;
+}
+
+bool mode_title_ok(const std::string& t) {
+    if (t.empty() || t.size() > 16) return false;
+    for (char c : t)
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == ' ' || c == '-' || c == '!' || c == '?' ||
+              c == '.')) return false;
+    return true;
+}
+
+std::string mode_id_of(const std::string& title) {
+    std::string id;
+    for (char c : title) {
+        if (id.size() >= 24) break;
+        if (c >= 'A' && c <= 'Z') id += (char)(c - 'A' + 'a');
+        else if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) id += c;
+        else if (!id.empty() && id.back() != '_') id += '_';
+    }
+    while (!id.empty() && id.back() == '_') id.pop_back();
+    return id.empty() ? std::string("mode") : id;
+}
+
+static std::mutex g_mv_mu;
+static ModeView g_mv;
+static bool g_mv_on = false;
+
+void mode_view_set(const ModeView& v) {
+    std::lock_guard<std::mutex> lk(g_mv_mu);
+    g_mv = v;
+    g_mv_on = true;
+}
+
+void mode_view_clear() {
+    std::lock_guard<std::mutex> lk(g_mv_mu);
+    g_mv = ModeView();
+    g_mv_on = false;
+}
+
+static bool same_dir_ci(const fs::path& a, const fs::path& b) {
+    return lower_w(a.lexically_normal().wstring()) == lower_w(b.lexically_normal().wstring());
+}
+
+std::vector<std::pair<fs::path, std::string>> mods_layers(const fs::path& root) {
+    std::vector<std::pair<fs::path, std::string>> out;
+    std::error_code ec;
+    if (root.empty() || !fs::is_directory(root, ec)) return out;
+    ModeView v;
+    bool on = false;
+    {
+        std::lock_guard<std::mutex> lk(g_mv_mu);
+        on = g_mv_on && same_dir_ci(g_mv.mods, root);
+        if (on) v = g_mv;
+    }
+    out.push_back({root, "mods"});
+    if (!on || v.packs)
+        for (auto& p : pack_order(root))
+            if (p.second) out.push_back({root / u8path(p.first), "mods\\" + p.first});
+    if (on) {
+        for (const auto& u : v.uses) {
+            bool have = false;
+            for (const auto& o : out) have = have || same_dir_ci(o.first, u.first);
+            if (!have && fs::is_directory(u.first, ec)) out.push_back(u);
+        }
+        out.push_back({v.dir, v.label});
+    }
+    return out;
 }
 
 bool pack_create(const fs::path& mods, const std::string& name, std::string& dir_out, std::string& err) {
@@ -299,7 +523,7 @@ void order_rename(const fs::path& mods) {
     l = l.substr(0, s) + kTexPacks + l.substr(s + strlen(kTexPacksOld));
     std::string out;
     for (auto& x : ls) out += x;
-    write_text(mods / "load_order.txt", out);
+    write_text(mods / "load_order.txt", out, WF_DISK);
 }
 
 // the package's mod.json: the name kTexPacksOld (as tex_packs_ready wrote it) -> kTexPacks; a name of the player's own stays
@@ -311,7 +535,7 @@ void info_rename(const fs::path& dir) {
         if (!j.is_object() || !j.contains("name") || !j["name"].is_string()) return;
         if (_stricmp(j["name"].get<std::string>().c_str(), kTexPacksOld)) return;
         j["name"] = kTexPacks;
-        write_text(dir / "mod.json", j.dump(2) + "\n");
+        write_text(dir / "mod.json", j.dump(2) + "\n", WF_DISK);
     } catch (...) {
     }
 }

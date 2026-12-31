@@ -12,8 +12,10 @@
 
 #include "content.h"
 #include "convert.h"
+#include "faces.h"
 #include "gltf_read.h"
 #include "library.h"
+#include "packs.h"
 #include "script_edit.h"
 
 #include "../deps/stb/stb_image.h"
@@ -69,6 +71,7 @@ const char* const kErrGltf = "glTF that does not load";
 const char* const kErrPic = "a model's picture is missing (the game reads it from next to the model)";
 const char* const kErrPng = "PNG that does not open";
 const char* const kErrJson = "JSON that does not parse";
+const char* const kErrFace = "face contours the game cannot use";
 const char* const kErrWav = "not a WAV file";
 const char* const kErrMp4 = "not an MP4 file";
 const char* const kErrList = "a list names a file that is not there";
@@ -220,7 +223,7 @@ struct Checker {
                 // the disc (cheatpacks.cpp): not the mod's files
                 else if (!pack && it.depth() == 0 && nm == "_cheats") it.disable_recursion_pending();
                 else if (!nm.empty() && nm[0] == '.') { junk_folder(p); it.disable_recursion_pending(); }
-                else if (!pack && it.depth() == 0 && fs::is_regular_file(p / "mod.json", e2)) it.disable_recursion_pending();   // a package
+                else if (!pack && it.depth() == 0 && pack_folder(p)) it.disable_recursion_pending();   // a package
                 continue;
             }
             if (!it->is_regular_file(e2)) continue;
@@ -233,8 +236,8 @@ struct Checker {
             f.size = it->file_size(e2);
             if (f.depth == 0) {
                 const std::string u = upper(nm);
-                if (pack ? (u == "MOD.JSON" || u == "PREVIEW.PNG" || u == "README.TXT" || u == "FLAGS.JSON")
-                     : (u == "NAMES.TXT" || u == "LOAD_ORDER.TXT" || u == "FLAGS.JSON")) {   // 02.11.2026 (4.2.16): the Studio's names of flags
+                // 02.11.2026 (4.2.16): the Studio's names of flags; (S198) a readme and a picture are no matter in a folder with no mod.json either
+                if (u == "PREVIEW.PNG" || u == "README.TXT" || u == "FLAGS.JSON" || (pack ? u == "MOD.JSON" : u == "NAMES.TXT" || u == "LOAD_ORDER.TXT")) {
                     if (u == "MOD.JSON") check_mod_json(p);
                     continue;
                 }
@@ -365,7 +368,13 @@ struct Checker {
                 std::istringstream ss(l);
                 std::string tok;
                 int n = 0;
-                while (n < 8 && ss >> tok) n++;
+                while (n < 8 && ss >> tok) {
+                    n++;
+                    if (tok == "face" && n == 1) {   // (S191) face <id> <costume> <file>
+                        ss >> tok >> tok;
+                        n = 8;
+                    }
+                }
                 std::string rest;
                 std::getline(ss, rest);
                 while (!rest.empty() && (rest[0] == ' ' || rest[0] == '\t')) rest.erase(0, 1);
@@ -517,6 +526,18 @@ struct Checker {
         }
     }
 
+    // ---- 25.12.2026 (S191): the contours of the animated faces (faces.h): as the game's - an export; not to be read - why
+    void faces() {
+        for (auto& f : files) {
+            if (f.done || f.depth != 2 || f.top != "characters" || !face_of_name(f.p)) continue;
+            std::vector<FaceChange> ch;
+            std::string err;
+            if (!face_file_changes(f.p, ch, err)) add(3, kErrFace, f, err);
+            else if (ch.empty()) add(2, kGameExport, f);
+            else f.seen = true;
+        }
+    }
+
     // ---- textures tp*.png: the window in the file the folder is named after; the game's pixels - the game's own texture
     void textures() {
         struct Pic { File* f; const DiscFile* owner; unsigned tp; int cx, cy, u0, u1, v0, v1; };
@@ -527,7 +548,7 @@ struct Checker {
             char tail = 0;
             if (sscanf(f.name.c_str(), "tp%x_cx%d_cy%d_u%d-%d_v%d-%d.pn%c", &p.tp, &p.cx, &p.cy, &p.u0, &p.u1, &p.v0, &p.v1, &tail) != 8)
                 continue;
-            p.owner = texture_folder_owner(d, lib, f.top, f.folder);
+            p.owner = texture_owner(d, lib, f.top, f.folder, f.name);
             if (!p.owner || !texture_owner_file(*p.owner)) { add(0, kNoteOwner, f); continue; }
             pics.push_back(p);
         }
@@ -688,6 +709,7 @@ void mod_check(Disc& d, const Library& lib, const fs::path& root, const fs::path
     c.places();
     c.lists();
     c.models();
+    c.faces();
     c.textures();
     c.pictures();
     c.formats();

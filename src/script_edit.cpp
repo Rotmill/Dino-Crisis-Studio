@@ -329,6 +329,31 @@ int script_next_nid(const std::vector<ScriptAtom>& atoms) {
     return m + 1;
 }
 
+// 26.12.2026 (S200): the game's sk_load / sk_patch (pt_renderer.c)
+std::set<int> script_kept_slots(const std::vector<ScriptAtom>& atoms) {
+    std::set<int> mine, other;
+    for (const ScriptAtom& a : atoms) {
+        if (a.kind != ScriptAtom::OP || a.b.size() < 4) continue;
+        const bool added = a.old < 0;
+        if (a.b[0] == 0x23) (added ? mine : other).insert(a.b[1]);
+        else if (added && a.b[0] == 0x2F && a.b[1] == 3) other.insert(a.b[2]);
+    }
+    for (int k : other) mine.erase(k);
+    return mine;
+}
+
+int script_keep_pieces(std::vector<ScriptAtom>& atoms) {
+    const std::set<int> mine = script_kept_slots(atoms);
+    int n = 0;
+    if (!mine.empty())
+        for (ScriptAtom& a : atoms)
+            if (a.kind == ScriptAtom::OP && a.b.size() >= 4 && a.b[0] == 0x2F && a.b[1] == 3 && mine.count(a.b[2])) {
+                a.b[1] = 0;   // a category the handler passes by
+                n++;
+            }
+    return n;
+}
+
 // the code words of a text up to its end mark 0xA000, across atoms; false - no such text or no end
 static bool text_codes(const std::vector<ScriptAtom>& atoms, const ScriptSym& sy, std::vector<uint16_t>& codes) {
     auto take = [&](const ScriptAtom& a, size_t from) {
@@ -365,6 +390,46 @@ int script_text_answers(const std::vector<ScriptAtom>& atoms, const ScriptSym& s
     for (uint16_t w : codes)
         if ((w & 0xFF00) == 0x0800 && (w & 0xFF) <= 3) return (w & 0xFF) + 2;
     return 0;
+}
+
+std::vector<std::string> script_text_words(const std::vector<ScriptAtom>& atoms, const ScriptSym& sy) {
+    std::vector<uint16_t> codes;
+    std::vector<std::string> out;
+    const int n = script_text_answers(atoms, sy);
+    if (!n || !text_codes(atoms, sy, codes)) return out;
+    size_t from = 0, to = codes.size();
+    for (size_t i = 0; i < codes.size(); i++) {
+        if (codes[i] == 0xC000) from = i + 1;                    // the last line before the question's code
+        if ((codes[i] & 0xFF00) == 0x0800 && (codes[i] & 0xFF) <= 3) {
+            to = i;
+            break;
+        }
+    }
+    std::vector<uint16_t> word;
+    int gap = 0;
+    auto put = [&]() {
+        if (!word.empty()) out.push_back(font_signs(decode_text(word.data(), word.size())));
+        word.clear();
+    };
+    for (size_t i = from; i < to; i++) {
+        const uint16_t w = codes[i];
+        if (!(w & 0x8000)) continue;                              // the typing speed, a colour
+        if (w == 0x8000) {
+            gap++;
+            continue;
+        }
+        if (gap >= 2) put();
+        else if (gap && !word.empty()) word.push_back(0x8000);
+        gap = 0;
+        word.push_back(w);
+    }
+    put();
+    if ((int)out.size() == n) return out;
+    out.clear();
+    if (n == 2) out = {"Yes", "No"};
+    else
+        for (int i = 0; i < n; i++) out.push_back(strfmt("Answer %d", i + 1));
+    return out;
 }
 
 // 10.12.2026 (S120): script_edit.h - a code wait W reads the next code W + 1 ticks later (the update counts +25 down and reads

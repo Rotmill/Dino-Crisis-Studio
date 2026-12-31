@@ -366,10 +366,14 @@ void App::win_tstate() {
     if (!show_tstate_) return;
     ts_load();
     win_keep("tstate", ImVec2(520, 580));   // 30.11.2026 (S94): the size the player dragged it to (was until the studio closed)
+    // 22.12.2026 (S183, the audit: it came up on the left, over the tree, far from its arrow): under its button, at the right
+    const ImGuiViewport* vp = ImGui::GetMainViewport();
+    ImGui::SetNextWindowPos(ImVec2(vp->WorkPos.x + vp->WorkSize.x - 12, vp->WorkPos.y + ImGui::GetFrameHeight() + 18), ImGuiCond_Appearing, ImVec2(1, 0));
     if (!ImGui::Begin("Test in game state###tstate", &show_tstate_)) {
         ImGui::End();
         return;
     }
+    win_esc(show_tstate_);
     win_kept("tstate");
     bool store = false;
     TsSave cur;
@@ -416,9 +420,9 @@ void App::win_tstate() {
     // light the game is set to (the dev's .bat sets DC_LIGHTS_JSON=0, DC_ROOM_RELIGHT=0 for 1.07, only when they are not set)
     if (ImGui::Checkbox("New light", &ts_.light)) store = true;
     if (ImGui::IsItemHovered())
-        ImGui::SetTooltip("%s", "On: the test's game takes the new light - your mod's lights.json (Lights) and RoomBake\n"
-                                "(Bake lights, Room Lighting), baked into the room in place of the painted light\n"
-                                "(DC_LIGHTS_JSON=1, DC_ROOM_RELIGHT=1). Off: the light the game is set to (1.07: the painted one)");
+        ImGui::SetTooltip("%s", "On: the test's game shows your lights and their light map (Light sources, Bake lights) in place of\n"
+                                "the painted light. Off: as the game is set.\n"
+                                "The game shows it with its GRAPHICS > Lighting on Full");
     const uint8_t* r = cur.path.empty() ? nullptr : ts_ram(cur.path);
     ImGui::Spacing();
     // the bag
@@ -575,6 +579,32 @@ void App::win_tstate() {
             }
             if (hits.empty()) ImGui::TextDisabled("%s", "No flag like that");
         }
+    }
+    // 13.12.2026 (S124, MODES_SPEC 3, S2): working in a game mode - this state as the mode's start (start.json): its NEW GAME
+    // begins with the bag, the weapons and the flags set here (the ones off: NEW GAME's own), in the start's room and place (a
+    // room's right click: The mode starts here), or with no start yet in the room open, entered through a door that leads into
+    // it (S126: the place and the door's scene always - mode_start_from_state)
+    if (mode_on()) {
+        ImGui::Separator();
+        const std::string sn = mode_start_note();
+        ImGui::TextColored(ImVec4(0.95f, 0.75f, 0.35f, 1), "Mode %s - start: %s", mode_.title.c_str(), sn.empty() ? "the game's NEW GAME" : sn.c_str());
+        const DiscFile* open = sel_.f && sel_.f->cat == "rooms" ? sel_.f : nullptr;
+        std::string tip;
+        const bool can = mode_start_from_state(open, tip, false);   // (S126) what a click would do, or why not
+        ImGui::BeginDisabled(!can);
+        if (ImGui::Button("Write into the mode's start")) {
+            std::string msg;
+            mode_start_from_state(open, msg, true);
+            status_ = msg;
+        }
+        ImGui::EndDisabled();
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ImGui::SetTooltip("%s", tip.c_str());
+        ImGui::SameLine();
+        ImGui::BeginDisabled(job_ != nullptr);
+        if (ImGui::Button("New game of the mode")) mode_new_game();
+        ImGui::EndDisabled();
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+            ImGui::SetTooltip("%s", "Saves and builds first, then the game starts the mode's NEW GAME: its start, its settings");
     }
     ImGui::Separator();
     ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));

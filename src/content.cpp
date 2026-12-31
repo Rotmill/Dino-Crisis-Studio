@@ -356,6 +356,7 @@ bool analyze_raw(Disc& disc, const DiscFile& f, Bytes raw, FileContent& c) {
         if (f.cat == "rooms" && b.dest == 0x80100000 && !c.is_room) {
             RoomInfo r;
             if (parse_room(b.data, b.dest, r)) {
+                if (f.stem.size() == 5 && f.stem[2] >= '1' && f.stem[2] <= '9') r.stage = f.stem[2] - '0';   // 25.12.2026 (S193)
                 c.is_room = true;
                 c.room = r;
                 c.room_block = (int)bi;

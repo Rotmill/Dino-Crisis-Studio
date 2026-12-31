@@ -84,11 +84,11 @@ float dstep(vec3 mv, vec3 cen){ float ml = length(mv); if (ml <= 0.0) return 0.0
 static const char* kVS = R"(#version 330 core
 layout(location=0) in vec3 aPos; layout(location=1) in vec2 aUV; layout(location=2) in vec4 aCol; layout(location=3) in vec3 aNrm;
 layout(location=4) in float aId; layout(location=5) in float aGp; layout(location=6) in float aZb;
-layout(location=7) in vec3 aMv; layout(location=8) in vec3 aCen;
+layout(location=7) in vec3 aMv; layout(location=8) in vec3 aCen; layout(location=9) in float aEmOff; layout(location=10) in vec3 aLm;
 uniform mat4 uMVP; uniform int uLit; uniform float uZb; uniform vec3 uDEye; uniform float uDP;
-out vec2 vUV; out vec4 vCol; out float vL; flat out float vId; out vec3 vP; out vec3 vN; flat out float vGp; flat out float vSm;)" DSTEP_GLSL R"(
+out vec2 vUV; out vec4 vCol; out float vL; flat out float vId; out vec3 vP; out vec3 vN; flat out float vGp; flat out float vSm; flat out float vEmOff; out vec3 vLm;)" DSTEP_GLSL R"(
 void main(){ gl_Position = uMVP*vec4(aPos,1.0); if (mod(aZb, 2.0) > 0.5) gl_Position.z += uZb; gl_Position.z += dstep(aMv, aCen);
-  vUV=aUV; vCol=aCol; vId=aId; vP=aPos; vN=aNrm; vGp=aGp; vSm = aZb > 1.5 ? 1.0 : 0.0;
+  vUV=aUV; vCol=aCol; vId=aId; vP=aPos; vN=aNrm; vGp=aGp; vSm = aZb > 1.5 ? 1.0 : 0.0; vEmOff=aEmOff; vLm=aLm;
   vL = uLit!=0 ? 0.45+0.55*max(dot(normalize(aNrm), normalize(vec3(0.35,0.85,0.4))),0.0) : 1.0; })";
 // (06.11.2026: uIdOn - ids_in_box: the triangle's number + 1 in the colour, after the same test of transparent texels)
 // (08.11.2026, S22f: uStp - a see-through triangle as the PS1 draws it: only its texels with STP set are blended (alpha 0.75 in
@@ -102,26 +102,80 @@ void main(){ gl_Position = uMVP*vec4(aPos,1.0); if (mod(aZb, 2.0) > 0.5) gl_Posi
 // a glowing texture takes no fixture's light)
 // (12.11.2026, S47: uOpq - Opaque (MTri::opq): a texel the PS1 leaves see-through (0000) taken as the black it draws (8000, STP) -
 // solid in a solid triangle, blended in a see-through one, as the other STP texels)
+// (13.12.2026, S125c, the player: "some polygons light up on their back: the light falls from above and the polygon glows from below;
+// it should be in shadow, dark"): the view draws a back by its look (X-ray, Wireframe: every back) and the backs of two-sided and
+// see-through polygons (the game too: two_sided always, tex_two in Modern); a polygon of the map on the side it was not baked for
+// (one not marked Two-sided) - no lamp of the map reaches it: the bake's ambient x the texel (uGAmb; its painted light no longer),
+// then the moon and the fixtures by the side the eye sees (nAt), as before
 // (09.12.2026, S113: vSm - a polygon the bake's "smooth" smooths (TriFx::sn), as dc_raster.frag draws it: no relight map (its
 // painted light - the texel x its smoothed colours), the moon and the fixtures by its corners' normal turned to the side of its
 // face that looks at the eye (the face's normal by the derivatives of the place, taken before any discard); nAt - the normal
 // of the lit views)
+// (14.12.2026, S139b, the game session: "losing the relight in Full is not allowed"; the player: "Full lighting is the baked light
+// on the environment and the same light, dynamic, on the dynamic objects, characters and enemies"): uRelOn - the room's relight
+// map is live in the view (set_game_light got a map: My light, My light + original); then a polygon of "smooth" takes its map as
+// any other, and the moon and the fixtures go by its face's normal, not its corners' (the game sets no bit 4096 while the room's
+// relight is live); its colours ("rgb") stay - they change its painted light only. Without a live map (Original, the painted
+// light until the map is baked) as S113
+// (14.12.2026, S129, the player: "mark the area of a texture that glows, as an emissive"): uEmN areas of the batch's texture (uEmR -
+// the box u0 v0 u1 v1 in its page's texels, uEmP - round, soft, power; uEmM - the batch's UV to its page's texels): a polygon of the
+// relight map (both its sides) - its texel times the most of their power at the texel's middle added to its light (glow_cover)
+// (14.12.2026, S137, the player: "only certain lamps should glow"; "a sharp emissive - the edges should be smoothable"): vEmOff - the
+// areas of its texture this triangle does not glow with (bit n the n-th, set_emissive); a soft area (soft > 0) at the point the
+// fragment samples, fading smoothly across its texels (glow_cover_at), a sharp one at the texel's middle as before
+// (14.12.2026, S130, the player: "my light and the original light shown at once" - his pick: the painted light and my lamps over it):
+// uPaint - My light + original: a polygon of the relight map on the side it was baked for - its painted light (as Original, c0)
+// plus its texel times what the map's light has over the bake's ambient (uGAmb: the lamps' light, their shadows, the bounces); on
+// its other side the painted light alone; then the emissive, the moon and the fixtures as My light. The studio's view only
+// (19.12.2026, S171, the player in ST404: "if the texture is already emissive, show it glowing in the studio; I need no double
+// emissive, no over-light"; to the rule put to him - "In the studio and in the game"): uGlS - a texel of the game's glowing list
+// (RL_GLOWS, fl & 1) glows by itself where the room's light is live (uRelOn: My light, My light + original, Light map): at least
+// its own colour (an emissive of power 1), the brighter of that and its painted light, not their sum; an emissive area adds
+// nothing on it (rel only), the moon after it as before. dc_raster.frag - the same (the game session). DCME_GLOWS_SELF=0 - off
+// (19.12.2026, S172, as the game made it: dc_raster.frag F_GLOWOK and g_col): not a glowing line bound to a room (RL_GLOW_ROOM,
+// bit 4 of fl: a one-colour or shared window - the ST10F railings) and not paint of pure black (the game's "off": max of the
+// vertex colour under 0.5 of 255)
+// (20.12.2026, S175, the player: "there are scenes where I picked the very polygons the emissive must glow on ... and you applied
+// it to everything ... to the whole texture"; "what already glows in the game stays as it is ... if there already was an emissive,
+// an already glowing material, you just replace it with my parameters ... if not, you leave the emissive as it is"): uGlS is off
+// unless asked for (DCME_GLOWS_SELF=1) - a polygon of the game's glowing list keeps its painted light, as the game draws it.
+// uEmG - such a polygon (RL_GLOWS alone of the low four flags) that an emissive area of its texture glows on (an area of the
+// batch that vEmOff does not take off it: every polygon with the texture, or the picked ones) is lit as a polygon of the map with
+// that area instead of its paint; without a patch in the map it keeps the paint. Not with My light + original (the paint is the
+// base there). dc_raster.frag emRepl - the same. DCME_EMIS_GLOWS=0 - areas do not act on the game's glowing textures, as before
+// (22.12.2026, S182, the player: "without the dynamic parts is just how the light map must be baked; they are dynamic because they
+// appear and disappear"): uRlR - the row of the room's lamps under the table of polygons (relight.h relight_live_row; -1 none): a
+// polygon of the room with no patch in the map (what moves, comes or goes, a later version, his Dynamic) is lit by them live as the
+// game lights it (dc_raster.frag rlObjLit, rlPaintTone, rlShoulder: the ambient, the map's mean light, the directional lights and
+// each lamp by its falloff, beam, face and cosine; no shadow of the walls; its texel keeps the colour of its paint without the
+// paint's light). It showed them in their painted light before - the game does not. DCME_VIEW_LIVE=0 - as before
+// (25.12.2026, S193): uMvd - pieces of the room moved by a ride (View3D::set_moves): a polygon's texel of the map is where it was baked
+// (vLm), its side - by the turn of its face there and here (the derivatives of both places); 0 - by its place, as before
+// (25.12.2026, S194, the player: "maybe you simply make the lift a dynamic object?"): fl & 64 (set_move_light) - a polygon that stands
+// while walls with lamps ride past it (the platform of a lift): the light the map has on it, its own shadows in it, times what the
+// lamps give there now over what they give at home (rlFollow: the ambient, the directional lights, the lamps that stand, the ones
+// that ride by their falloff and cosine; at most twice; the lamps' row, texel 15 + 8 b: from where lamp b is to its home place, how much
+// of it is out)
+// (25.12.2026, S190): the sky (RL_SKY, fl & 32) - its texel x its painted colours in every light of the view, as the game draws it
+// (dc_raster.frag F_SKY): no light of the map or the lamps, no moon, no fixture's light
 static const char* kFS = R"(#version 330 core
-in vec2 vUV; in vec4 vCol; in float vL; flat in float vId; in vec3 vP; in vec3 vN; flat in float vGp; flat in float vSm; out vec4 o;
-uniform int uGame; uniform int uBl; uniform sampler2D uLm; uniform sampler2D uLmT; uniform sampler2D uGlw; uniform int uGN;
-uniform int uMoon; uniform vec3 uMDir; uniform vec3 uMCol;
+in vec2 vUV; in vec4 vCol; in float vL; flat in float vId; in vec3 vP; in vec3 vN; flat in float vGp; flat in float vSm; flat in float vEmOff; in vec3 vLm; out vec4 o;
+uniform int uGame; uniform int uBl; uniform int uUnlit; uniform int uPaint; uniform int uLmOnly; uniform int uRelOn; uniform sampler2D uLm; uniform sampler2D uLmT; uniform sampler2D uGlw; uniform int uGN;
+uniform int uGlS; uniform int uEmG;
+uniform int uMoon; uniform vec3 uMDir; uniform vec3 uMCol; uniform vec3 uGAmb; uniform int uEmN; uniform vec4 uEmR[8]; uniform vec4 uEmP[8]; uniform vec4 uEmM;
 uniform sampler2D uTex; uniform int uTexOn; uniform int uColOn; uniform float uAlpha; uniform vec4 uFlat; uniform vec4 uMul; uniform int uIdOn;
 uniform int uStp; uniform int uOpq;
 uniform int uLitOn; uniform vec3 uEye; uniform vec3 uLAmb; uniform int uLDOn; uniform vec3 uLD[2]; uniform vec3 uLDC[2];
 uniform int uLN; uniform vec4 uLP[32]; uniform vec4 uLC[32];
 uniform int uLAll; uniform vec4 uLS[32]; uniform vec4 uLU[32]; uniform vec4 uLA[32]; uniform vec4 uLW[32];
-vec3 gDx, gDy;
+uniform int uRlR; uniform int uMvd;
+vec3 gDx, gDy, gLx, gLy;
 vec3 nAt(vec3 e) {
   vec3 n = vN; float nl = length(n);
   n = nl > 1e-12 ? n / nl : (length(e) > 1e-9 ? normalize(e) : vec3(0.0, 1.0, 0.0));
   if (vSm > 0.5) {
     vec3 f = cross(gDx, gDy); float fq = length(f);
-    if (fq > 1e-20) { f /= fq; if (dot(f, e) < 0.0) f = -f; return dot(n, f) < 0.0 ? -n : n; }
+    if (fq > 1e-20) { f /= fq; if (dot(f, e) < 0.0) f = -f; return uRelOn != 0 ? f : (dot(n, f) < 0.0 ? -n : n); }
   }
   if (dot(n, e) < 0.0) n = -n;
   return n; }
@@ -149,28 +203,167 @@ vec3 litAt(vec3 p, vec3 n) {
     L += uLC[i].rgb * ((1.0 - dd / uLP[i].w) * ndl * f);
   }
   return L; }
+float emAt() {
+  vec2 s = vUV * uEmM.xy + uEmM.zw, sc = floor(s) + 0.5; float e = 0.0; int off = int(vEmOff + 0.5);
+  for (int i = 0; i < 8; i++) {
+    if (i >= uEmN) break;
+    if (((off >> i) & 1) != 0) continue;
+    vec4 R = uEmR[i], P = uEmP[i];
+    vec2 p = P.y > 0.0 ? s : sc;
+    vec2 h = max((R.zw - R.xy) * 0.5, vec2(0.0)), q = abs(p - (R.xy + R.zw) * 0.5);
+    float r = clamp(P.x, 0.0, 1.0) * min(h.x, h.y);
+    vec2 d = q - (h - r);
+    float sd = length(max(d, vec2(0.0))) + min(max(d.x, d.y), 0.0) - r;
+    float k = P.y > 0.0 ? smoothstep(0.0, 1.0, clamp(-sd / P.y, 0.0, 1.0)) : (sd <= 0.0 ? 1.0 : 0.0);
+    e = max(e, k * P.z);
+  }
+  return e; }
+vec4 rlT(int x) { return texelFetch(uLmT, ivec2(x, uRlR), 0); }
+float rlSpot(int b, vec3 r) {
+  vec4 t2 = rlT(10 + b * 8), t3 = rlT(11 + b * 8), t4 = rlT(12 + b * 8), t5 = rlT(13 + b * 8);
+  float z = dot(r, t2.xyz);
+  if (z <= 0.0) return 0.0;
+  float x = dot(r, t3.xyz), y = dot(r, t4.xyz);
+  bool rect = t5.z > 0.5;
+  vec2 io, oo;
+  for (int i = 0; i < 2; i++) {
+    float an = (rect && i == 1) ? t3.w : t2.w, ar = (rect && i == 1) ? t5.y : t5.x;
+    float a = clamp(an, 1.0, 89.0), sf = clamp(t4.w, 0.0, a), h = max(ar, 0.0) * 0.5;
+    oo[i] = h + z * tan(radians(a));
+    io[i] = h + z * tan(radians(a - sf));
+  }
+  if (!rect) return edgeOf(length(vec2(x, y)), io.x, oo.x);
+  return edgeOf(abs(x), io.x, oo.x) * edgeOf(abs(y), io.y, oo.y); }
+vec3 rlFace(int b, vec3 P, vec3 C, vec3 Lc) {
+  vec4 t5 = rlT(13 + b * 8);
+  if (!(t5.x > 0.0)) return Lc;
+  vec3 su = rlT(11 + b * 8).xyz, sv = rlT(12 + b * 8).xyz, r = P - C;
+  vec2 q = vec2(dot(r, su), dot(r, sv)), h = vec2(t5.x, t5.z > 0.5 ? t5.y : t5.x) * 0.5;
+  if (t5.z > 0.5) q = clamp(q, -h, h);
+  else { float l = length(q); if (l > h.x) q *= h.x / l; }
+  vec3 toQ = (C + su * q.x + sv * q.y) - P;
+  float lq = length(toQ);
+  return lq > 1e-3 ? toQ / lq : Lc; }
+bool rlDirIn(int d, vec3 P, vec3 L) {
+  vec4 a0 = rlT(712 + d * 3);
+  if (a0.x > 0.5 && !(dot(a0.yzw - P, L) > 0.0)) return false;
+  vec4 a1 = rlT(713 + d * 3);
+  if (a1.x > 0.5) {
+    vec4 a2 = rlT(714 + d * 3);
+    if (a1.x < 1.5) return all(greaterThanEqual(P, a1.yzw)) && all(lessThanEqual(P, a2.xyz));
+    vec3 r = P - a1.yzw;
+    return dot(r, r) <= a2.x * a2.x;
+  }
+  return true; }
+float rlWrap(float nol, float sinA2) {
+  float sa = sqrt(clamp(sinA2, 0.0, 1.0));
+  if (nol >= sa) return nol;
+  if (nol <= -sa) return nol + sa;
+  return (sa + nol) * (sa + nol) / (4.0 * max(sa, 1e-4)); }
+vec3 rlDirs(vec3 P, vec3 N) {
+  vec3 E = vec3(0.0);
+  int nd = int(rlT(1).w + 0.5);
+  for (int d = 0; d < 2; d++) {
+    if (d >= nd) break;
+    vec3 L = rlT(3 + d * 2).xyz;
+    if (!rlDirIn(d, P, L)) continue;
+    E += rlT(2 + d * 2).rgb * max(dot(N, L), 0.0);
+  }
+  return E; }
+float rlLamp(int b, vec3 P, vec3 N, vec3 sh) {
+  vec4 t0 = rlT(8 + b * 8) + vec4(sh, 0.0), t6 = rlT(14 + b * 8);
+  bool cap = t6.w > 0.5;
+  vec3 toL = t0.xyz - P, capA = vec3(0.0), capB = vec3(0.0);
+  if (cap) {
+    capA = toL - t6.xyz * t6.w; capB = toL + t6.xyz * t6.w;
+    vec3 ab = capB - capA;
+    toL = capA + ab * clamp(-dot(capA, ab) / max(dot(ab, ab), 1e-6), 0.0, 1.0);
+  }
+  float d2 = dot(toL, toL);
+  if (d2 >= t0.w * t0.w) return 0.0;
+  float dd = sqrt(d2);
+  vec3 L = dd > 1e-3 ? toL / dd : N;
+  float sinA2 = 0.0;
+  if (cap) {
+    vec3 m = 0.5 * (normalize(capA) + normalize(capB));
+    float lm = length(m);
+    if (lm > 1e-4) L = m / lm;
+    sinA2 = clamp(1.0 - lm * lm, 0.0, 1.0);
+  }
+  float att = 1.0 - dd / t0.w;
+  if (int(rlT(9 + b * 8).w + 0.5) == 2) {
+    att *= rlSpot(b, P - t0.xyz);
+    if (att > 0.0) L = rlFace(b, P, t0.xyz, L);
+  }
+  float ndl = cap ? max(rlWrap(dot(N, L), sinA2), 0.0) : dot(N, L);
+  return att > 0.0 && ndl > 0.0 ? att * ndl : 0.0; }
+vec3 rlLive(vec3 P, vec3 N) {
+  vec3 E = rlT(0).rgb + rlT(1).rgb + rlDirs(P, N);
+  int nb = int(rlT(0).w + 0.5);
+  for (int b = 0; b < 64; b++) {
+    if (b >= nb) break;
+    E += rlT(9 + b * 8).rgb * (rlLamp(b, P, N, vec3(0.0)) * (1.0 - rlT(15 + b * 8).w));
+  }
+  return E; }
+vec3 rlFollow(vec3 P, vec3 N) {
+  vec3 S = rlT(0).rgb + vec3(0.01) + rlDirs(P, N), W = vec3(0.0), H = vec3(0.0);
+  int nb = int(rlT(0).w + 0.5);
+  for (int b = 0; b < 64; b++) {
+    if (b >= nb) break;
+    vec4 t7 = rlT(15 + b * 8);
+    vec3 c = rlT(9 + b * 8).rgb, n = c * rlLamp(b, P, N, vec3(0.0));
+    if (t7 == vec4(0.0)) S += n;
+    else { W += n * (1.0 - t7.w); H += c * rlLamp(b, P, N, t7.xyz); }
+  }
+  return min((S + W) / (S + H), vec3(2.0)); }
+vec3 rlShoulder(vec3 c, float knee) {
+  if (!(knee > 0.0)) return min(c, vec3(255.0));
+  float m = max(c.r, max(c.g, c.b));
+  if (!(m > knee)) return max(c, vec3(0.0));
+  float w = max(255.0 - knee, 1.0);
+  return max(c, vec3(0.0)) * ((knee + w * (1.0 - exp(-(m - knee) / w))) / m); }
+vec3 rlObj(vec3 alb, vec3 g, vec3 c0, vec3 P, vec3 N) {
+  vec3 pc = g * (255.0 / 128.0);
+  vec3 a = alb * clamp(pc / max(max(pc.r, max(pc.g, pc.b)), 0.03), vec3(0.0), vec3(1.0));
+  vec3 E = clamp(rlLive(P, N), vec3(0.0), vec3(255.0 / 128.0));
+  if (uPaint != 0) return min(c0 + a * max(E - clamp(rlT(0).rgb, vec3(0.0), vec3(255.0 / 128.0)), vec3(0.0)), vec3(1.0));
+  vec4 lk = rlT(718);
+  return rlShoulder(a * E * 255.0, lk.w > 0.5 ? lk.y : 0.0) / 255.0; }
 vec3 gameAt(vec3 t) {
   int gp = int(vGp + 0.5), pid = gp & 65535, fl = gp >> 16;
   bool tex = (fl & 8) == 0;
-  vec3 g = vCol.rgb, alb = tex ? t : g;
+  vec3 g = vCol.rgb, alb = uLmOnly != 0 ? vec3(0.5) : (tex ? t : g);
+  if (uUnlit != 0) return alb;
   vec3 c = !tex ? g : ((fl & 4) != 0 ? t : min(t * g * (255.0 / 128.0), vec3(1.0)));
-  if (uBl != 0) return c;
+  if (uBl != 0 || (fl & 32) != 0) return c;
+  vec3 c0 = c;
   vec3 e = uEye - vP, n = nAt(e);
-  if (pid > 0 && (fl & 15) == 0 && vSm < 0.5) {
+  bool rel = false;
+  int emAll = (1 << uEmN) - 1;
+  bool emG = uEmG != 0 && uPaint == 0 && tex && (fl & 15) == 1 && uEmN > 0 && (int(vEmOff + 0.5) & emAll) != emAll;
+  if (pid > 0 && ((fl & 15) == 0 || emG) && (vSm < 0.5 || uRelOn != 0)) {
     ivec2 tb = ivec2((pid & 255) * 4, pid >> 8);
     vec4 t0 = texelFetch(uLmT, tb, 0);
     if (t0.w > 0.5) {
+      rel = true;
       vec4 t3 = texelFetch(uLmT, tb + ivec2(3, 0), 0);
       vec3 pr = vec3(vP.x, -vP.y, -vP.z) * 1000.0, er = vec3(uEye.x, -uEye.y, -uEye.z) * 1000.0;
-      if (t3.w < 0.0 || dot(t3.xyz, er - pr) > 0.0) {
+      float side = dot(t3.xyz, er - pr);
+      if (uMvd != 0) { side = dot(cross(gDx, gDy), e) * dot(cross(gLx, gLy), vec3(t3.x, -t3.y, -t3.z)); pr = vec3(vLm.x, -vLm.y, -vLm.z) * 1000.0; }
+      if (t3.w < 0.0 || side > 0.0) {
         vec4 t1 = texelFetch(uLmT, tb + ivec2(1, 0), 0), t2 = texelFetch(uLmT, tb + ivec2(2, 0), 0);
         vec3 rel = pr - t0.xyz;
         vec2 st = clamp(vec2(dot(rel, t1.xyz), dot(rel, t2.xyz)), vec2(0.0), vec2(t0.w, abs(t3.w)));
         vec3 E = textureLod(uLm, (vec2(t1.w, t2.w) + st) / vec2(textureSize(uLm, 0)), 0.0).rgb;
-        c = min(alb * clamp(E, vec3(0.0), vec3(255.0 / 128.0)), vec3(1.0));
-      }
-    }
+        if ((fl & 64) != 0 && uRlR >= 0) E *= rlFollow(pr, normalize(t3.xyz));
+        c = uPaint != 0 ? min(c0 + alb * max(clamp(E, vec3(0.0), vec3(255.0 / 128.0)) - clamp(uGAmb, vec3(0.0), vec3(255.0 / 128.0)), vec3(0.0)), vec3(1.0))
+                        : min(alb * clamp(E, vec3(0.0), vec3(255.0 / 128.0)), vec3(1.0));
+      } else c = uPaint != 0 ? c0 : min(alb * clamp(uGAmb, vec3(0.0), vec3(255.0 / 128.0)), vec3(1.0));
+    } else if (uRlR >= 0 && uRelOn != 0 && !emG)
+      c = rlObj(alb, g, c0, vec3(vP.x, -vP.y, -vP.z) * 1000.0, vec3(n.x, -n.y, -n.z));
   }
+  if (rel && tex && uEmN > 0) c = min(c + alb * emAt(), vec3(1.0));
+  if (uGlS != 0 && uRelOn != 0 && tex && !rel && (fl & 17) == 1 && max(g.r, max(g.g, g.b)) >= 0.5 / 255.0) c = max(c, alb);
   if (uMoon != 0) c = min(c + alb * uMCol * clamp((dot(n, uMDir) + 0.2) / 1.2, 0.0, 1.0), vec3(1.0));
   if (!tex || (fl & 1) == 0)
     for (int i = 0; i < 64; i++) {
@@ -184,14 +377,14 @@ vec3 gameAt(vec3 t) {
       c = min(c + alb * gC * (fa * clamp((ndl + 0.25) / 1.25, 0.0, 1.0)), vec3(1.0));
     }
   return c; }
-void main(){ gDx = dFdx(vP); gDy = dFdy(vP);
+void main(){ gDx = dFdx(vP); gDy = dFdy(vP); gLx = dFdx(vLm); gLy = dFdy(vLm);
   vec4 t = uTexOn!=0 ? texture(uTex, vUV) : vec4(0.72,0.72,0.72,1.0);
   if (uOpq != 0 && uTexOn != 0 && t.a < 0.5) t = vec4(0.0, 0.0, 0.0, 0.75);
   if (t.a * uMul.a < 0.5) discard;
   if (uStp != 0 && (uStp == 1) == (uTexOn == 0 || t.a < 0.9)) discard;
   if (uIdOn != 0) { uint i = uint(vId + 0.5) + 1u; o = vec4(float(i & 255u), float((i >> 8) & 255u), float((i >> 16) & 255u), 255.0) / 255.0; return; }
   vec3 c;
-  if (uGame != 0) c = gameAt(t.rgb) * uMul.rgb;
+  if (uGame != 0) c = gameAt(uLmOnly != 0 ? vec3(0.5) : t.rgb) * uMul.rgb;
   else if (uLitOn != 0) {
     vec3 n = nAt(uEye - vP);
     c = t.rgb * uMul.rgb * min(litAt(vP, n), vec3(255.0 / 128.0));
@@ -298,7 +491,9 @@ bool View3D::init() {
     gl::VertexAttribPointer(6, 1, GL_FLOAT, GL_FALSE, sizeof(Vtx), (void*)offsetof(Vtx, zb));   // 12.11.2026 (S45): behind by depth
     gl::VertexAttribPointer(7, 3, GL_FLOAT, GL_FALSE, sizeof(Vtx), (void*)offsetof(Vtx, mv));    // 13.11.2026 (S52): the depth step
     gl::VertexAttribPointer(8, 3, GL_FLOAT, GL_FALSE, sizeof(Vtx), (void*)offsetof(Vtx, cen));
-    for (int i = 0; i < 9; i++) gl::EnableVertexAttribArray(i);
+    gl::VertexAttribPointer(9, 1, GL_FLOAT, GL_FALSE, sizeof(Vtx), (void*)offsetof(Vtx, emoff));   // 14.12.2026 (S137): set_emissive
+    gl::VertexAttribPointer(10, 3, GL_FLOAT, GL_FALSE, sizeof(Vtx), (void*)offsetof(Vtx, lm));   // 25.12.2026 (S193): set_moves
+    for (int i = 0; i < 11; i++) gl::EnableVertexAttribArray(i);
     gl::GenVertexArrays(1, &lvao_);
     gl::GenBuffers(1, &lvbo_);
     gl::BindVertexArray(lvao_);
@@ -471,6 +666,119 @@ void View3D::level_shift(const std::vector<int>& grp, const std::vector<float>& 
     dirty_ = true;
 }
 
+// 25.12.2026 (S193): view3d.h
+void View3D::set_moves(const std::vector<int>& of, const std::vector<float>& mv, const std::vector<int>& lof, const std::vector<float>& ld,
+                       const std::vector<std::pair<int, int>>& more) {
+    const size_t nb = tsrc_.size() * 3;   // set_mesh's; the rest - what a call before this one drew once more
+    if (verts_.size() > nb) {
+        verts_.resize(nb);
+        while (!batches_.empty() && batches_.back().first >= (int)nb) batches_.pop_back();
+        dirty_ = true;
+    }
+    if (verts_.size() < nb) return;
+    if (mbase_gen_ != mesh_gen_) {
+        if (of.empty()) return;
+        mbase_.resize(verts_.size() * 9);
+        for (size_t i = 0; i < verts_.size(); i++) {
+            memcpy(&mbase_[i * 9], verts_[i].p, 3 * sizeof(float));
+            memcpy(&mbase_[i * 9 + 3], verts_[i].n, 3 * sizeof(float));
+            memcpy(&mbase_[i * 9 + 6], verts_[i].cen, 3 * sizeof(float));
+        }
+        mbase_gen_ = mesh_gen_;
+    }
+    const int nm = (int)(mv.size() / 12), nl = (int)(ld.size() / 3);
+    auto put = [&](Vtx& x, const float* b, int m, int l) {
+        memcpy(x.lm, b, sizeof x.lm);   // the place it was baked at
+        if (l >= 0 && l < nl) {
+            x.lm[0] += ld[(size_t)l * 3] * 0.001f;
+            x.lm[1] -= ld[(size_t)l * 3 + 1] * 0.001f;
+            x.lm[2] -= ld[(size_t)l * 3 + 2] * 0.001f;
+        }
+        if (m == -2) {   // not drawn: past the far plane, no area
+            x.p[0] = x.p[1] = x.p[2] = 1e7f;
+            return;
+        }
+        if (m < 0 || m >= nm) {
+            memcpy(x.p, b, sizeof x.p);
+            memcpy(x.n, b + 3, sizeof x.n);
+            memcpy(x.cen, b + 6, sizeof x.cen);
+            return;
+        }
+        const float* R = &mv[(size_t)m * 12];
+        // the view's axes: x, -y, -z, in metres - the turn's terms between x and the others change their sign
+        auto turn = [&](const float* q, float* o) {
+            o[0] = R[0] * q[0] - R[1] * q[1] - R[2] * q[2];
+            o[1] = -R[3] * q[0] + R[4] * q[1] + R[5] * q[2];
+            o[2] = -R[6] * q[0] + R[7] * q[1] + R[8] * q[2];
+        };
+        turn(b, x.p);
+        turn(b + 3, x.n);
+        turn(b + 6, x.cen);
+        const float T[3] = {R[9] * 0.001f, -R[10] * 0.001f, -R[11] * 0.001f};
+        for (int q = 0; q < 3; q++) {
+            x.p[q] += T[q];
+            if (x.mv[0] != 0 || x.mv[1] != 0 || x.mv[2] != 0) x.cen[q] += T[q];
+        }
+    };
+    for (size_t i = 0; i < nb; i++) {
+        Vtx& x = verts_[i];
+        const size_t id = (size_t)(x.id + 0.5f);
+        put(x, &mbase_[i * 9], id < of.size() ? of[id] : -1, id < lof.size() ? lof[id] : -1);
+    }
+    if (!more.empty()) {
+        if (mid_gen_ != mesh_gen_) {
+            mid_gen_ = mesh_gen_;
+            mid_.clear();
+            for (size_t i = 0; i < tsrc_.size(); i++) mid_.push_back({(int)(verts_[i * 3].id + 0.5f), (int)i});
+            std::sort(mid_.begin(), mid_.end());
+        }
+        const size_t nbat = batches_.size();
+        for (const auto& q : more)
+            for (auto it = std::lower_bound(mid_.begin(), mid_.end(), std::make_pair(q.first, -1)); it != mid_.end() && it->first == q.first; ++it) {
+                const int v0 = it->second * 3;
+                size_t b = 0;   // its batch
+                while (b < nbat && !(v0 >= batches_[b].first && v0 < batches_[b].first + batches_[b].count)) b++;
+                if (b >= nbat) continue;
+                for (int k = 0; k < 3; k++) {
+                    Vtx x = verts_[(size_t)(v0 + k)];
+                    put(x, &mbase_[(size_t)(v0 + k) * 9], q.second, (size_t)q.first < lof.size() ? lof[(size_t)q.first] : -1);
+                    verts_.push_back(x);
+                }
+                Batch B = batches_[b];
+                B.first = (int)verts_.size() - 3;
+                B.count = 3;
+                const Batch& L = batches_.back();
+                if (batches_.size() > nbat && L.tex == B.tex && L.semi == B.semi && L.mode == B.mode && L.back == B.back && L.ghost == B.ghost &&
+                    L.mod == B.mod && L.texrule == B.texrule && L.opq == B.opq && L.tpage == B.tpage && L.clut == B.clut && L.first + L.count == B.first)
+                    batches_.back().count += 3;
+                else batches_.push_back(B);
+            }
+    }
+    if (of.empty()) mbase_gen_ = 0;
+    dirty_ = true;
+}
+
+void View3D::set_move_light(const std::vector<int>& poly, const std::vector<float>& live, const std::vector<uint8_t>& stands) {
+    if (!poly.empty() && game_map_) {
+        for (Vtx& x : verts_) {
+            const size_t i = (size_t)(x.id + 0.5f);
+            if (i >= poly.size() || poly[i] < 0 || poly[i] >= 65536) continue;
+            const int f = ((int)(x.gp / 65536.f) & 63) | (i < stands.size() && stands[i] ? 64 : 0);   // (S194)
+            const float g = (float)(f * 65536 + poly[i]);
+            if (g != x.gp) {
+                x.gp = g;
+                dirty_ = true;
+            }
+        }
+    }
+    if (live_row_ >= 0 && lm_tab_ && live.size() == (size_t)1024 * 4) {
+        gl::ActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D, lm_tab_);
+        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, live_row_, 1024, 1, GL_RGBA, GL_FLOAT, live.data());
+        glBindTexture(GL_TEXTURE_2D, 0);
+    }
+}
+
 void View3D::set_mesh(const std::vector<MTri>& tris, const Vram& v, bool keep_view, const std::vector<TriFx>* fx) {
     mesh_gen_++;
     if (keep_view) { verts_.clear(); batches_.clear(); tsrc_.clear(); skin_.clear(); sv_.clear(); sn_.clear(); }   // mods_ stay
@@ -597,6 +905,7 @@ void View3D::set_actor(const Model& m, const Vram& v) {
 // a triangle inside a window of mods takes its picture: UV over the window as over the game's texels (u - u0 + 0.5 of its
 // width); else its page (u + 0.5 of 256). The order of the triangles stays (the skin of a model is by it)
 void View3D::rebatch() {
+    if (verts_.size() > tsrc_.size() * 3) verts_.resize(tsrc_.size() * 3);   // 25.12.2026 (S193): set_moves's second copies
     batches_.clear();
     mod_tris_ = 0;
     for (size_t i = 0; i < tsrc_.size(); i++) {
@@ -624,7 +933,9 @@ void View3D::rebatch() {
         if (batches_.empty() || batches_.back().tex != tex || batches_.back().semi != s.semi || batches_.back().mode != s.mode ||
             batches_.back().back != s.back || batches_.back().ghost != s.ghost || batches_.back().texrule != s.texrule ||
             batches_.back().opq != opq)
-            batches_.push_back(Batch{tex, (int)i * 3, 0, s.semi, s.mode, s.back, s.ghost, m != nullptr, s.texrule, opq});
+            batches_.push_back(Batch{tex, (int)i * 3, 0, s.semi, s.mode, s.back, s.ghost, m != nullptr, s.texrule, opq, s.tpage, s.clut,
+                                     {m ? (float)(m->u1 - m->u0 + 1) : 256.f, m ? (float)(m->v1 - m->v0 + 1) : 256.f,
+                                      m ? (float)m->u0 : 0.f, m ? (float)m->v0 : 0.f}});   // (S129) its texture's page
         batches_.back().count += 3;
     }
     dirty_ = true;
@@ -802,6 +1113,15 @@ void View3D::pose_mods(const std::vector<BoneXf>& b) {
         mverts_[i].n[0] = n[0]; mverts_[i].n[1] = -n[1]; mverts_[i].n[2] = -n[2];
     }
     mdirty_ = true;
+}
+
+void View3D::set_lines2(const std::vector<float>& l) {
+    lines2_.clear();
+    for (size_t i = 0; i + 5 < l.size(); i += 6) {
+        float p[3];
+        to_view(l[i], l[i + 1], l[i + 2], p);
+        lines2_.insert(lines2_.end(), {p[0], p[1], p[2], l[i + 3], l[i + 4], l[i + 5]});
+    }
 }
 
 void View3D::set_lines(const std::vector<float>& l) {
@@ -1214,19 +1534,13 @@ void View3D::set_game_light(const GameLight& g) {
     if (!ok_) return;
     const bool have = g.W > 0 && g.H > 0 && g.TH > 0 && g.E.size() >= (size_t)g.W * g.H * 4 &&
                       g.T.size() >= (size_t)1024 * g.TH * 4;
-    game_relit_ = 0;
-    std::vector<uint8_t> smv(g.poly.size(), 0);   // (S113) a smoothed triangle takes no map (the game's)
-    for (auto& x : verts_) {
-        const size_t i = (size_t)(x.id + 0.5f);
-        if (x.zb > 1.5f && i < smv.size()) smv[i] = 1;
-        int p = have && i < g.poly.size() ? g.poly[i] : 0;
-        if (p < 0 || p >= 65536 || p >= 256 * g.TH) p = 0;
-        const int f = i < g.flag.size() ? (g.flag[i] & 15) : 0;
-        x.gp = (float)(p + 65536 * f);
-    }
-    if (have)
-        for (size_t i = 0; i < g.poly.size(); i++)
-            if (g.poly[i] > 0 && !(i < g.flag.size() && (g.flag[i] & 15)) && !smv[i]) game_relit_++;
+    // 14.12.2026 (S139b): a live map - a smoothed triangle takes it as any other (the game, while the room's relight is live)
+    game_map_ = have;
+    game_th_ = have ? g.TH : 0;
+    set_game_marks(g.poly, g.flag);
+    for (int q = 0; q < 3; q++) gamb_[q] = have ? std::max(0.0f, g.amb[q]) : 0.0f;   // (S125c) the light of a back
+    static const bool live_on = [] { const char* e = SDL_getenv("DCME_VIEW_LIVE"); return !(e && *e == '0'); }();   // (S182)
+    live_row_ = have && live_on && g.live.size() == (size_t)1024 * 4 ? g.TH : -1;
     dirty_ = true;
     auto tex = [](unsigned& t, GLint filter) {
         if (!t) glGenTextures(1, &t);
@@ -1241,10 +1555,54 @@ void View3D::set_game_light(const GameLight& g) {
         tex(lm_tex_, GL_LINEAR);   // the game samples its map linearly (textureLod)
         glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA16F, g.W, g.H, 0, GL_RGBA, GL_HALF_FLOAT, g.E.data());
         tex(lm_tab_, GL_NEAREST);
-        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA32F, 1024, g.TH, 0, GL_RGBA, GL_FLOAT, g.T.data());
+        // (S182) and the room's lamps in a row under it (what the map has no place for is lit by them live)
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA32F, 1024, g.TH + (live_row_ >= 0 ? 1 : 0), 0, GL_RGBA, GL_FLOAT, nullptr);
+        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 1024, g.TH, GL_RGBA, GL_FLOAT, g.T.data());
+        if (live_row_ >= 0) glTexSubImage2D(GL_TEXTURE_2D, 0, 0, g.TH, 1024, 1, GL_RGBA, GL_FLOAT, g.live.data());
     }
     glBindTexture(GL_TEXTURE_2D, 0);
     set_game_sky(g);
+}
+
+// (S195) each triangle's polygon of the map there and its flags
+void View3D::set_game_marks(const std::vector<int>& poly, const std::vector<uint8_t>& flag) {
+    game_relit_ = 0;
+    for (auto& x : verts_) {
+        const size_t i = (size_t)(x.id + 0.5f);
+        int p = game_map_ && i < poly.size() ? poly[i] : 0;
+        if (p < 0 || p >= 65536 || p >= 256 * game_th_) p = 0;
+        const int f = i < flag.size() ? (flag[i] & 63) : 0;   // (S172) and RL_GLOW_ROOM (16), (S190) RL_SKY (32); exact in a float: < 2^22
+        x.gp = (float)(p + 65536 * f);
+    }
+    if (game_map_)
+        for (size_t i = 0; i < poly.size(); i++)
+            if (poly[i] > 0 && !(i < flag.size() && (flag[i] & 15))) game_relit_++;
+    dirty_ = true;
+}
+
+// (S129) the room look's emissive areas: drawn with the room's light, each batch takes those of its texture (nothing to make)
+void View3D::set_emissive(const std::vector<EmArea>& e, const std::vector<uint8_t>* off) {
+    bool same = e.size() == em_.size();
+    for (size_t i = 0; same && i < e.size(); i++) {
+        const EmArea &a = e[i], &b = em_[i];
+        same = a.tpage == b.tpage && a.clut == b.clut && !memcmp(a.r, b.r, sizeof a.r) && a.round == b.round && a.soft == b.soft &&
+               a.power == b.power;
+    }
+    if (!same) em_ = e;
+    // 14.12.2026 (S137): each triangle's areas it does not glow with into its vertices (by its number) - when they or the mesh change
+    static const std::vector<uint8_t> kNone;
+    const std::vector<uint8_t>& O = off ? *off : kNone;
+    if (em_gen_ == mesh_gen_ && O == em_off_) return;
+    em_off_ = O;
+    em_gen_ = mesh_gen_;
+    for (auto& x : verts_) {
+        const size_t i = (size_t)(x.id + 0.5f);
+        const float v = i < em_off_.size() ? (float)em_off_[i] : 0.f;
+        if (x.emoff != v) {
+            x.emoff = v;
+            dirty_ = true;
+        }
+    }
 }
 
 // the moon and the fixtures only (the map stays)
@@ -1390,6 +1748,21 @@ void View3D::render(int w, int h) {
     const GLint gloc = gl::GetUniformLocation(prog_, "uGame"), bloc = gl::GetUniformLocation(prog_, "uBl");
     gl::Uniform1i(gloc, game ? 1 : 0);
     gl::Uniform1i(bloc, 0);
+    gl::Uniform1i(gl::GetUniformLocation(prog_, "uUnlit"), game && game_unlit ? 1 : 0);   // (S123) Unlit
+    gl::Uniform1i(gl::GetUniformLocation(prog_, "uPaint"), game && game_paint ? 1 : 0);   // (S130) My light + original
+    gl::Uniform1i(gl::GetUniformLocation(prog_, "uLmOnly"), game && game_lmonly ? 1 : 0);   // (S160) Light map
+    gl::Uniform1i(gl::GetUniformLocation(prog_, "uRelOn"), game && game_map_ ? 1 : 0);   // 14.12.2026 (S139b): the map is live
+    gl::Uniform1i(gl::GetUniformLocation(prog_, "uMvd"), mbase_gen_ == mesh_gen_ && mbase_gen_ ? 1 : 0);   // 25.12.2026 (S193): set_moves
+    gl::Uniform1i(gl::GetUniformLocation(prog_, "uRlR"), game && game_map_ ? live_row_ : -1);   // (S182) the lamps of what is lit live
+    {   // 19.12.2026 (S171): the game's glowing textures glow by themselves where the map is live
+        // 20.12.2026 (S175, the player took that rule back): off unless DCME_GLOWS_SELF=1; an emissive area on a glowing texture
+        // of the game replaces its paint on the polygons it glows on (uEmG; DCME_EMIS_GLOWS=0 - it does not act on them)
+        static int glows_self = -1, em_glows = -1;
+        if (glows_self < 0) { const char* e = SDL_getenv("DCME_GLOWS_SELF"); glows_self = (e && *e == '1') ? 1 : 0; }
+        if (em_glows < 0) { const char* e = SDL_getenv("DCME_EMIS_GLOWS"); em_glows = (e && *e == '0') ? 0 : 1; }
+        gl::Uniform1i(gl::GetUniformLocation(prog_, "uGlS"), glows_self);
+        gl::Uniform1i(gl::GetUniformLocation(prog_, "uEmG"), em_glows);
+    }
     if (game) {
         gl::Uniform3fv(gl::GetUniformLocation(prog_, "uEye"), 1, eye);
         gl::Uniform1i(gl::GetUniformLocation(prog_, "uLm"), 1);
@@ -1399,6 +1772,7 @@ void View3D::render(int w, int h) {
         gl::Uniform1i(gl::GetUniformLocation(prog_, "uMoon"), gmoon_ ? 1 : 0);
         gl::Uniform3fv(gl::GetUniformLocation(prog_, "uMDir"), 1, gmdir_);
         gl::Uniform3fv(gl::GetUniformLocation(prog_, "uMCol"), 1, gmcol_);
+        gl::Uniform3fv(gl::GetUniformLocation(prog_, "uGAmb"), 1, gamb_);   // (S125c)
         const unsigned tx[3] = {lm_tex_, lm_tab_, glow_tex_};
         for (int k = 0; k < 3; k++) {
             gl::ActiveTexture(GL_TEXTURE0 + 1 + k);
@@ -1500,6 +1874,29 @@ void View3D::render(int w, int h) {
     // the solid texels (STP not set) of the see-through ones, solid as the PS1 draws them (a picture of mods has no STP: all its
     // texels blend in pass 2); pass 2 - their texels with STP, blended by the triangle's mode. The blending leaves the picture's
     // alpha alone: a subtracting shadow (mode 2) made it 0 there and the panel behind the view showed through - a hole
+    // (S129) the emissive areas of each batch's texture (the room's light only: the models of mods and the figure draw no uGame)
+    const GLint enloc = gl::GetUniformLocation(prog_, "uEmN"), erloc = gl::GetUniformLocation(prog_, "uEmR");
+    const GLint eploc = gl::GetUniformLocation(prog_, "uEmP"), emloc = gl::GetUniformLocation(prog_, "uEmM");
+    auto em_put = [&](const Batch& b) {
+        float R[32], P[32];
+        int n = 0;
+        if (game && b.tpage != 0xFFFF)
+            for (const EmArea& a : em_) {
+                if (n >= 8) break;
+                if ((a.tpage & 0x19F) != (b.tpage & 0x19F) || (((b.tpage >> 7) & 3) != 2 && a.clut != b.clut)) continue;
+                memcpy(&R[n * 4], a.r, sizeof a.r);
+                P[n * 4] = a.round;
+                P[n * 4 + 1] = a.soft;
+                P[n * 4 + 2] = a.power;
+                P[n * 4 + 3] = 0;
+                n++;
+            }
+        gl::Uniform1i(enloc, n);
+        if (!n) return;
+        gl::Uniform4fv(erloc, n, R);
+        gl::Uniform4fv(eploc, n, P);
+        gl::Uniform4f(emloc, b.um[0], b.um[1], b.um[2], b.um[3]);
+    };
     for (int pass = 0; pass < 3 && !wf; pass++) {
         if (pass == 1) {
             draw_mods(false);
@@ -1510,6 +1907,7 @@ void View3D::render(int w, int h) {
             if (b.semi != (pass > 0) || (pass == 1 && b.mod)) continue;
             if (b.ghost || back_off(b)) continue;   // 06.11.2026: ghosts are not drawn; a two-sided one's back - while culling
             glBindTexture(GL_TEXTURE_2D, b.tex);
+            em_put(b);   // (S129)
             if (pass == 2) {
                 glEnable(GL_BLEND);
                 glDepthMask(GL_FALSE);
@@ -1532,6 +1930,7 @@ void View3D::render(int w, int h) {
         }
         gl::Uniform1i(qloc, 0);   // (S47) the models of mods and the figure (pass 1) - their own alpha
     }
+    gl::Uniform1i(enloc, 0);   // (S129) none for what is drawn after
     gl::Uniform1i(sloc, 0);
     gl::Uniform1i(bloc, 0);
     glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
@@ -1570,6 +1969,7 @@ void View3D::render(int w, int h) {
     }
     draw_outlines(mvp.m, w, h);   // 02.11.2026 (4.2 rest, F11): under the marks' lines; none - nothing done
     draw_lines(lines_, false);
+    draw_lines(lines2_, false);   // (S193)
     if (skeleton) draw_lines(bone_pts_, false);
     gl::BindVertexArray(0);
     gl::UseProgram(0);

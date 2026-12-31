@@ -158,7 +158,7 @@ void App::fdict_build() {
                 add(4000 + b[2], u);
             }
     }
-    for (int b = 150; b <= 159; b++) {   // the enemy_count cheat's copies (PlacementCtx::ensure keeps them too)
+    for (int b = 149; b <= 159; b++) {   // the enemy_count cheat's copies; 149 - the game's SP_FLAG (S133; PlacementCtx::ensure keeps them too)
         FlagUse u;
         u.how = FU_CHEAT;
         add(4000 + b, u);
@@ -198,7 +198,7 @@ std::string App::flag_use_text(const FlagUse& u, bool name) {
     case FU_CLEAR: return strfmt(T("Cleared in %s", "Снимается: %s"), where().c_str());
     case FU_TEST: return strfmt(T("Checked in %s", "Проверяется: %s"), where().c_str());
     case FU_WAIT: return strfmt(T("Awaited in %s", "Ожидается: %s"), where().c_str());
-    case FU_CHEAT: return T("Copies of the enemy count cheat", "Копии чита числа врагов");
+    case FU_CHEAT: return T("Cheats: enemy copies, skipped spawns", "Читы: копии врагов, пропуск появления");
     default: return std::string();
     }
 }
@@ -411,14 +411,7 @@ bool App::flag_names_save(const std::map<int, std::string>& ch) {
         flag_names_doc_["about"] = "The modder's names of the game's flags (bank/bit) for the Studio; the game and the build do not read it.";
     std::error_code ec;
     fs::create_directories(w, ec);
-    const fs::path tmp = w / "flags.json.tmp";
-    if (!write_text(tmp, flag_names_doc_.dump(1) + "\n")) return false;
-    fs::rename(tmp, f, ec);
-    if (ec) {
-        std::error_code e2;
-        fs::remove(tmp, e2);
-        return false;
-    }
+    if (!write_text(f, flag_names_doc_.dump(1) + "\n", WF_DISK)) return false;
     flag_names_sig_ = file_sig(f);
     flag_names_wait_.clear();
     return true;

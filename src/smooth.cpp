@@ -161,8 +161,9 @@ std::vector<Poly> polys_of(const FileContent& c) {
     return out;
 }
 
-// the object's faceted round pieces (the reference's classify): good - their polygons
-bool classify(const std::vector<Poly>& P, const std::vector<int>& ks, int& good) {
+// the object's round pieces (the reference's classify): good - the polygons of its faceted round pieces; shape - of its round
+// pieces by the shape alone (14.12.2026, S139: the steps not asked)
+void classify(const std::vector<Poly>& P, const std::vector<int>& ks, int& good, int& shape) {
     const int m = (int)ks.size();
     std::vector<int> par((size_t)m);
     for (int x = 0; x < m; x++) par[(size_t)x] = x;
@@ -187,7 +188,7 @@ bool classify(const std::vector<Poly>& P, const std::vector<int>& ks, int& good)
     }
     std::map<int, std::vector<int>> comp;
     for (int x = 0; x < m; x++) comp[find(x)].push_back(ks[(size_t)x]);
-    good = 0;
+    good = shape = 0;
     for (auto& kv : comp) {
         const std::vector<int>& mem = kv.second;
         std::vector<int> L;
@@ -214,12 +215,14 @@ bool classify(const std::vector<Poly>& P, const std::vector<int>& ks, int& good)
                 }
         }
         const long long tot = pairs[0] + pairs[1] + pairs[2];
-        if (tot && (double)pairs[1] >= 0.7 * (double)tot && steps[1] >= 10 && (double)steps[1] >= 0.2 * (double)pairs[1]) good += (int)mem.size();
+        if (!tot || (double)pairs[1] < 0.7 * (double)tot) continue;   // not round
+        shape += (int)mem.size();
+        if (steps[1] >= 10 && (double)steps[1] >= 0.2 * (double)pairs[1]) good += (int)mem.size();
     }
-    return good * 2 >= m && good > 0;
 }
 
-void smooth_object(const std::vector<Poly>& P, const std::vector<int>& ks, std::vector<SmoothRec>& out, int& nchg) {
+// rgb: false (S139) - the records keep the polygons' own colours ("rgb" = "org"), only their normals smoothed
+void smooth_object(const std::vector<Poly>& P, const std::vector<int>& ks, bool rgb, std::vector<SmoothRec>& out, int& nchg) {
     static const double kCos135 = std::cos(135.0 * kDegToRad);
     std::unordered_map<uint64_t, std::vector<std::pair<int, int>>> at;   // point -> (polygon, corner), in the object's order
     for (int k : ks) {
@@ -249,7 +252,7 @@ void smooth_object(const std::vector<Poly>& P, const std::vector<int>& ks, std::
             const uint32_t c0 = p.col[j];
             for (int q = 0; q < 3; q++) {
                 const int own = (int)((c0 >> (8 * q)) & 255);
-                r.rgb[j][q] = (uint8_t)(sw > 0 ? std::min(255, (int)(s[q] / sw + 0.5)) : own);
+                r.rgb[j][q] = (uint8_t)(rgb && sw > 0 ? std::min(255, (int)(s[q] / sw + 0.5)) : own);
                 r.org[j][q] = (uint8_t)own;
             }
             double sn[3] = {0.0, 0.0, 0.0};
@@ -297,18 +300,23 @@ std::vector<SmoothRec> smooth_room(const FileContent& c, std::vector<SmoothObj>*
     std::map<std::tuple<uint32_t, uint16_t, uint16_t>, std::vector<int>> by;
     for (size_t k = 0; k < P.size(); k++) by[{P[k].gp, P[k].tp, P[k].cl}].push_back((int)k);
     for (auto& kv : by) {
-        int good = 0;
-        if (!classify(P, kv.second, good)) continue;
+        int good = 0, shape = 0;
+        classify(P, kv.second, good, shape);
+        const int m = (int)kv.second.size();
+        const bool rgb = good * 2 >= m && good > 0;                // smoothed: its colours and normals (the rule of 09.12)
+        if (!rgb && !(shape * 2 >= m && shape > 0)) continue;     // 14.12.2026 (S139): round by its shape - its normals only
         int nchg = 0;
-        smooth_object(P, kv.second, out, nchg);
+        smooth_object(P, kv.second, rgb, out, nchg);
         if (objs) {
             SmoothObj o;
             o.gp = std::get<0>(kv.first);
             o.tpage = std::get<1>(kv.first);
             o.clut = std::get<2>(kv.first);
-            o.n = (int)kv.second.size();
+            o.n = m;
             o.good = good;
             o.nchg = nchg;
+            o.shape = shape;
+            o.rgb = rgb;
             objs->push_back(o);
         }
     }
@@ -316,16 +324,13 @@ std::vector<SmoothRec> smooth_room(const FileContent& c, std::vector<SmoothObj>*
     return out;
 }
 
+// 13.12.2026 (S124): the game's layers (packs.cpp mods_layers: in a game mode the studio works in, the mode's) - it took the Mod
+// packages' scan with every package's files counted
 fs::path dat_game_reads(const fs::path& mods, const std::string& file_name) {
-    std::vector<fs::path> layers = {mods};
-    PackSet ps;
-    if (ps.scan(mods))
-        for (auto& p : ps.packs)
-            if (p.on) layers.push_back(mods / u8path(p.dir));
     std::error_code ec;
     fs::path won;
-    for (const fs::path& l : layers)
-        if (fs::is_regular_file(l / "rooms" / u8path(file_name), ec)) won = l / "rooms" / u8path(file_name);
+    for (const auto& l : mods_layers(mods))
+        if (fs::is_regular_file(l.first / "rooms" / u8path(file_name), ec)) won = l.first / "rooms" / u8path(file_name);
     return won;
 }
 
@@ -439,8 +444,12 @@ bool smooth_put(json& bake, const std::vector<SmoothRec>& r) {
 }
 
 std::string smooth_line(const std::string& stem, const SmoothObj& o) {
-    return strfmt("%s group %06X tpage %04X clut %04X (%d,%d): %d polygons (%d in faceted round pieces), %d corners recoloured", stem.c_str(),
-                  (unsigned)o.gp, (unsigned)o.tpage, (unsigned)o.clut, (o.clut & 0x3F) * 16, (o.clut >> 6) & 0x1FF, o.n, o.good, o.nchg);
+    if (!o.rgb)   // 14.12.2026 (S139): its normals only
+        return strfmt("%s group %06X tpage %04X clut %04X (%d,%d): %d polygons (%d in round pieces), normals only", stem.c_str(),
+                      (unsigned)o.gp, (unsigned)o.tpage, (unsigned)o.clut, (o.clut & 0x3F) * 16, (o.clut >> 6) & 0x1FF, o.n, o.shape);
+    return strfmt("%s group %06X tpage %04X clut %04X (%d,%d): %d polygons (%d in faceted round pieces), %d corners recoloured; %d in round pieces",
+                  stem.c_str(), (unsigned)o.gp, (unsigned)o.tpage, (unsigned)o.clut, (o.clut & 0x3F) * 16, (o.clut >> 6) & 0x1FF, o.n, o.good,
+                  o.nchg, o.shape);
 }
 
 int smooth_view(const std::map<PolyKey, SmoothRec>& sm, const std::vector<BakeGroup>& g, const std::vector<MTri>& base,

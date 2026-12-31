@@ -38,6 +38,7 @@
 #include "roomcalc.h"
 #include "ui.h"
 #include "ui_names.h"
+#include "ui_pick.h"
 
 #ifdef _WIN32
 // 22.11.2026 (S90): user32's (not all of windows.h for one: its macros)
@@ -280,14 +281,8 @@ void ccx_cham_over() {
     g_cham.on = false;
     g_cham.made.clear();
 }
-// the room's polygons picked with Ctrl (their triangles as the view showed them): Make collision for it
-struct CcRoomTri {
-    float v[9];
-    uint16_t group;
-    uint8_t kind;   // MeshHit's: 0 the room, 1 a piece, 2 an item's model
-};
-std::vector<CcRoomTri> g_rpick;
-const DiscFile* g_rpick_f = nullptr;
+// the room's polygons picked with Ctrl: g_rpick, the one pick of every page (S185, ui_pick.h); Make collision for it
+using CcRoomTri = RoomPickTri;
 bool g_rgrow = false;   // the panel's Object: the view grows the pick to its object (it has the room's triangles)
 bool g_rmake = false;   // the panel's Make collision for it: the view makes it (it has the room's groups)
 float g_rmake_yaw = 0.0f;   // (S89b) the room's turn the last Make collision for it used (the probe says it)
@@ -563,11 +558,7 @@ struct CcLineDrag {
 };
 CcLineDrag g_ld;
 
-// (S90) a Ctrl+click on the room's polygons: the press of the last, where; the pick before it (a double click adds its object to
-// that); a double click as slow as Windows takes one (ImGui's own is 0.3 s)
-double g_rclick_t = -10.0;
-float g_rclick_at[2] = {0, 0};
-std::vector<CcRoomTri> g_rpick_was, g_rpick_then;   // then: as the click left it (Esc, None, Object since: no double click)
+// (S90) a double click as slow as Windows takes one (ImGui's own is 0.3 s)
 float ccx_dbl_time() {
 #ifdef _WIN32
     const float w = (float)GetDoubleClickTime() / 1000.0f;
@@ -915,44 +906,7 @@ std::vector<int> ccx_object_of(const std::vector<CcRoomTri>& T, const std::vecto
     return out;
 }
 
-bool ccx_same_tri(const CcRoomTri& a, const CcRoomTri& b) {
-    for (int k = 0; k < 9; k++)
-        if (std::fabs(a.v[k] - b.v[k]) > 0.01f) return false;
-    return true;
-}
-
-// (S90) the same polygons in the same order
-bool ccx_same_pick(const std::vector<CcRoomTri>& a, const std::vector<CcRoomTri>& b) {
-    if (a.size() != b.size()) return false;
-    for (size_t i = 0; i < a.size(); i++)
-        if (!ccx_same_tri(a[i], b[i])) return false;
-    return true;
-}
-
-// the room's polygons picked: s added (or, all of them in it, taken away)
-void ccx_rpick_toggle(const std::vector<CcRoomTri>& s, bool add_only) {
-    bool all = !add_only;
-    for (const CcRoomTri& t : s) {
-        bool have = false;
-        for (const CcRoomTri& p : g_rpick) have = have || ccx_same_tri(p, t);
-        all = all && have;
-    }
-    if (all) {
-        g_rpick.erase(std::remove_if(g_rpick.begin(), g_rpick.end(),
-                                     [&](const CcRoomTri& p) {
-                                         for (const CcRoomTri& t : s)
-                                             if (ccx_same_tri(p, t)) return true;
-                                         return false;
-                                     }),
-                      g_rpick.end());
-        return;
-    }
-    for (const CcRoomTri& t : s) {
-        bool have = false;
-        for (const CcRoomTri& p : g_rpick) have = have || ccx_same_tri(p, t);
-        if (!have) g_rpick.push_back(t);
-    }
-}
+bool ccx_same_tri(const CcRoomTri& a, const CcRoomTri& b) { return rpick_same(a, b); }
 
 // (S86, S89) the room's floor collision: as the Floor tab has it, else the room's own
 const Collision* ccx_coll(const RoomEdit& E, const FileContent& c, Collision& own) {
@@ -1139,6 +1093,39 @@ std::vector<char> ccx_shell(const std::vector<CcRoomTri>& T, const std::vector<C
 
 }  // namespace
 
+float dbl_click_time() { return ccx_dbl_time(); }
+
+// (S89, S156, S185) the view's object of the room's polygons seeds (the room, pieces, items' models): what a double click with Ctrl
+// takes on Light sources and here; each polygon once (S90: a triangle lying on one already in it - the room's model draws some twice -
+// is not one more)
+std::vector<RoomPickTri> App::room_object(Loaded& L, const std::vector<RoomPickTri>& seeds, int& why) {
+    std::vector<RoomPickTri> out;
+    why = 0;
+    if (pick_f_ != L.c.file) return out;
+    const std::vector<CcRoomTri> T = ccx_view_tris(pick_tris_);
+    std::vector<CaFloor> fl;
+    std::vector<std::array<float, 2>> fy;
+    Collision own;
+    if (const Collision* cc = ccx_coll(L.ed, L.c, own)) ccx_floors(*cc, fl, &fy);
+    const std::vector<char> sh = ccx_shell(T, fl, fy);   // its floor, walls, ceiling: not a thing's
+    std::vector<int> si;
+    for (const RoomPickTri& s : seeds)
+        for (int i = 0; i < (int)T.size(); i++)
+            if (rpick_same(T[(size_t)i], s)) {
+                si.push_back(i);
+                break;
+            }
+    float e[3];
+    v3d_.eye_mm(e);
+    for (int i : ccx_object_of(T, si, &sh, &why)) {
+        const CcRoomTri& t = T[(size_t)i];
+        bool have = false;
+        for (const RoomPickTri& o : out) have = have || rpick_same(o, t);
+        if (!have) out.push_back(rpick_of(t.v, e, t.group, t.kind));
+    }
+    return out;
+}
+
 // ---------------------------------------------------------------- where the game's file is, which name, which layer
 App::CcBase App::ccam_base() {
     CcBase b;
@@ -1211,11 +1198,15 @@ void App::ccam_find(CcFind& f, const std::string& room) {
     f.in_lib = !f.names.empty();
     if (f.names.empty() && f.base.manifest.empty()) f.names = {room + "_C.obj", room + ".obj"};   // no library found: its own names
     const fs::path mr = mods_root();
-    const std::vector<std::pair<std::string, bool>> order = pack_order(mr);
-    for (auto it = order.rbegin(); it != order.rend(); ++it) {
-        if (!it->second) continue;
-        const int pi = packs_.find(it->first);
-        f.layers.push_back({mr / u8path(it->first) / "collision", "mods: " + (pi >= 0 ? packs_.packs[(size_t)pi].name : it->first)});
+    // 13.12.2026 (S124): the game's layers turned over (packs.cpp mods_layers - in a game mode: the mode, the packages it uses, the
+    // game's own under them)
+    const auto ls = mods_layers(mr);
+    for (auto it = ls.rbegin(); it != ls.rend(); ++it) {
+        if (it->first == mr) continue;
+        if (it->first == mode_dir_) { f.layers.push_back({it->first / "collision", work_label()}); continue; }
+        const std::string d = path_u8(it->first.filename());
+        const int pi = packs_.find(d);
+        f.layers.push_back({it->first / "collision", "mods: " + (pi >= 0 ? packs_.packs[(size_t)pi].name : d)});
     }
     f.layers.push_back({mr / "collision", "mods"});
     f.work_dir = work_root() / "collision";
@@ -1275,7 +1266,7 @@ void App::ccam_load(Loaded& L) {
     }
     std::vector<std::string> notes;
     if (!f.in_lib && !f.base.manifest.empty()) notes.push_back("This room is not in the game's room library: the game reads no camera collision for it");
-    if (f.base.label.empty()) notes.push_back("The game's own camera collision was not found (no game beside the mods folder, no RoomBake of a dev)");
+    if (f.base.label.empty()) notes.push_back("The game's own camera collision was not found (no game beside the mods folder, no RoomBake folder)");
     const std::string& nt = E.ccam_mod ? note_w : note_o;
     if (!nt.empty()) notes.push_back(nt);
     std::error_code ec;
@@ -1300,15 +1291,18 @@ bool App::ccam_save(Loaded& L) {
     ccam_find(f, L.c.file->stem);
     std::error_code ec;
     const fs::path p = f.work_dir / u8path(f.name);
-    if (!E.ccam_name.empty() && E.ccam_name != f.name) fs::remove(f.work_dir / u8path(E.ccam_name), ec);   // the name the game reads moved
-    E.ccam_name = f.name;
+    // the name the game reads moved: the file of the old one goes - (S182, the review) once the new one is there
+    const fs::path old = !E.ccam_name.empty() && E.ccam_name != f.name ? f.work_dir / u8path(E.ccam_name) : fs::path();
     if (E.ccam == E.ccam_orig) {   // as the game's: no file of the mod (read again: where the shown one is from, the notes)
-        if (fs::exists(p, ec) && !fs::remove(p, ec)) return false;
+        if (!remove_gone(p) || !remove_gone(old)) return false;
+        E.ccam_name = f.name;
         ccam_load(L);
         return true;
     }
     fs::create_directories(f.work_dir, ec);
-    if (!write_text(p, cc_write(E.ccam, L.c.file->stem))) return false;
+    if (!write_text(p, cc_write(E.ccam, L.c.file->stem), WF_DISK)) return false;
+    if (!old.empty()) fs::remove(old, ec);
+    E.ccam_name = f.name;
     E.ccam_mod = true;
     E.ccam_from = work_label();
     return true;
@@ -1481,14 +1475,7 @@ bool App::ccam_viewport(const FileContent& c, bool hov, float x0, float y0, floa
         g_edges.clear();
         g_edges_f = c.file;
     }
-    if (g_rpick_f != c.file) {
-        g_rpick.clear();
-        g_rpick_f = c.file;
-        g_rgrow = false;
-        g_rpick_was.clear();
-        g_rpick_then.clear();
-        g_rclick_t = -10.0;
-    }
+    if (g_rpick_f != c.file) g_rgrow = false;   // (S185) the pick itself: room_pick_sync
     // (S89b) not over, asleep: Undo past its start and Redo back (or any way back to a mesh it made, the Edge way on) wakes it with
     // that mesh's size; over - another room, Done, Esc, a click on an edge, another Chamfer (ccx_cham_over, ccx_cham_start)
     if (!g_cham.made.empty() && g_cham.f != c.file) ccx_cham_over();
@@ -1920,52 +1907,11 @@ bool App::ccam_viewport(const FileContent& c, bool hov, float x0, float y0, floa
             }
         }
     }
-    // (S89) the room's polygon under the mouse with Ctrl (outlined green): Ctrl+click picks it, Ctrl+Shift+click one more (or
-    // out), Ctrl+double click its whole object (the Display page's rule: disp_object_of)
+    // (S89) the room's polygon under the mouse with Ctrl (outlined green); (S185) the one pick of every page with Edit Mesh's keys
+    // (ui_pick.cpp)
     MeshHit rh;
-    const bool rhov = io.KeyCtrl && hov && hh < 0 && !held && mesh_pick(L, mx, my, rh, false) && rh.kind <= 2 && rh.fntri > 0;
-    auto hit_tris = [&](const MeshHit& h) {
-        std::vector<CcRoomTri> s;
-        for (int t = 0; t < h.fntri && t < 2; t++) {
-            CcRoomTri r;
-            std::copy(h.ftri + t * 9, h.ftri + t * 9 + 9, r.v);
-            r.group = h.group;
-            r.kind = (uint8_t)h.kind;
-            s.push_back(r);
-        }
-        return s;
-    };
-    int obj_why = 0;   // why object_of found none: 1 the room's shell, 2 joined over 4 m
-    auto object_of = [&](const std::vector<CcRoomTri>& seeds) {   // the view's triangles (the room, pieces, items' models)
-        std::vector<CcRoomTri> out;
-        obj_why = 0;
-        if (pick_f_ != c.file) return out;
-        const std::vector<CcRoomTri> T = ccx_view_tris(pick_tris_);
-        std::vector<CaFloor> fl;
-        std::vector<std::array<float, 2>> fy;
-        Collision own;
-        if (const Collision* cc = ccx_coll(E, c, own)) ccx_floors(*cc, fl, &fy);
-        const std::vector<char> sh = ccx_shell(T, fl, fy);   // (S89) its floor, walls, ceiling: not a thing's
-        std::vector<int> si;
-        for (const CcRoomTri& s : seeds)
-            for (int i = 0; i < (int)T.size(); i++)
-                if (ccx_same_tri(T[(size_t)i], s)) {
-                    si.push_back(i);
-                    break;
-                }
-        for (int i : ccx_object_of(T, si, &sh, &obj_why)) {
-            // (S90) each polygon once, as the pick keeps them: a triangle lying on one already in it (the room's model draws some
-            // twice) is not one more - Object and Ctrl+double click count an object the same
-            bool have = false;
-            for (const CcRoomTri& o : out) have = have || ccx_same_tri(o, T[(size_t)i]);
-            if (!have) out.push_back(T[(size_t)i]);
-        }
-        return out;
-    };
-    auto object_none = [&]() {   // (S89) why the pick stays as it is
-        if (obj_why == 1) say_no(E, "The room's floor, wall or ceiling, not a thing: Ctrl+Shift+click adds polygons one by one");
-        else if (obj_why == 2) say_no(E, "Its polygons join much of the room (over 4 m): Ctrl+Shift+click adds them one by one");
-    };
+    bool rhov = false;
+    const bool rtook = room_pick_mouse(L, hov, held || hh >= 0, x0, y0, rh, rhov);
     auto outline = [&](const std::vector<int>& fs, ImU32 col, float th, bool fill) {
         std::vector<ImVec2> pts;
         int drawn = 0;
@@ -2071,6 +2017,7 @@ bool App::ccam_viewport(const FileContent& c, bool hov, float x0, float y0, floa
     bool took = held;
     // a double click on a face is its part's (not the view's fit to the room); (S89) on an edge, on the room's polygon with Ctrl
     if ((under >= 0 || ehov || rhov) && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) took = true;
+    took = took || rtook;   // (S185) a box
     const bool click = hov && !held && ImGui::IsMouseReleased(ImGuiMouseButton_Left) && io.MouseDragMaxDistanceSqr[ImGuiMouseButton_Left] < 9;
     // (S89) the Edge way: a click picks the edge (Shift: one more, or out); on nothing - none
     if (click && edge_mode && !io.KeyCtrl) {
@@ -2083,46 +2030,9 @@ bool App::ccam_viewport(const FileContent& c, bool hov, float x0, float y0, floa
         } else if (!io.KeyShift) g_edges.clear();
         g_edges_f = c.file;
     }
-    // (S89) Ctrl+click: the room's polygon picked (Shift: one more, or out); on nothing - none. (S90, the player: "Ctrl and two clicks
-    // - the object, at once ... added to the polygons picked, not reset") a double click adds its whole object to the pick as it was
-    // before its first click: a Ctrl+click on a polygon at the place of the Ctrl+click before (as ImGui takes one), as soon after it as
-    // Windows takes a double click, the pick as that one left it; a click more at once - the same again
-    if (click && io.KeyCtrl) {
-        const double tp = io.MouseClickedTime[ImGuiMouseButton_Left];
-        const ImVec2 pp = io.MouseClickedPos[ImGuiMouseButton_Left];
-        const bool dbl = rhov && g_rpick_f == c.file && tp - g_rclick_t <= ccx_dbl_time() &&
-                         std::hypot(pp.x - g_rclick_at[0], pp.y - g_rclick_at[1]) <= io.MouseDoubleClickMaxDist && ccx_same_pick(g_rpick, g_rpick_then);
-        if (dbl) {
-            std::vector<CcRoomTri> s = hit_tris(rh);
-            std::vector<CcRoomTri> o = object_of(s);
-            const bool obj = !o.empty();
-            if (obj) s.swap(o);
-            else object_none();
-            g_rpick = g_rpick_was;
-            const size_t n0 = g_rpick.size();
-            ccx_rpick_toggle(s, true);
-            if (obj) E.msg = strfmt("Its object: %d triangles added, %d picked", (int)(g_rpick.size() - n0), (int)g_rpick.size());
-        } else {
-            g_rpick_was = g_rpick_f == c.file ? g_rpick : std::vector<CcRoomTri>();
-            if (rhov) {
-                const std::vector<CcRoomTri> s = hit_tris(rh);
-                if (!io.KeyShift) g_rpick = s;
-                else ccx_rpick_toggle(s, false);
-            } else if (!io.KeyShift) g_rpick.clear();
-        }
-        g_rclick_t = rhov ? tp : -10.0;
-        g_rclick_at[0] = pp.x;
-        g_rclick_at[1] = pp.y;
-        g_rpick_then = g_rpick;
-        g_rpick_f = c.file;
-    }
     if (g_rgrow) {   // (S89) the panel's Object
         g_rgrow = false;
-        std::vector<CcRoomTri> o = g_rpick_f == c.file ? object_of(g_rpick) : std::vector<CcRoomTri>();
-        if (!o.empty()) {
-            E.msg = strfmt("Its object: %d triangles", (int)o.size());
-            g_rpick.swap(o);
-        } else object_none();
+        if (g_rpick_f == c.file && !g_rpick.empty() && room_pick_object(L, g_rpick)) E.msg = strfmt("Its object: %d triangles", (int)g_rpick.size());
     }
     if (g_rmake) {   // (S89) the panel's Make collision for it: one simple shape round the room's polygons picked (ca_fit_object)
         g_rmake = false;
@@ -2300,7 +2210,7 @@ bool App::ccam_viewport(const FileContent& c, bool hov, float x0, float y0, floa
             tip = strfmt("%s: an edge, %s m", cc_title(M, ccx_part_named(M, eh.part)).c_str(), pos_num((int)std::lround(len), 's').c_str());
         } else if (rhov) {
             tip = std::string(rh.kind == 0 ? "A polygon of the room" : rh.kind == 1 ? "A polygon of a piece" : "A polygon of an item") +
-                  "\nCtrl+click: pick it. Ctrl+Shift+click: one more. Ctrl+double click: its whole object, added to the picked";
+                  "\nCtrl+click: pick it. Shift: one more. Double click: its object (Alt: its group). Drag: a box";
         } else if (under >= 0) {
             const int p = M.fp[(size_t)under];
             tip = strfmt("%s: %d face%s", cc_title(M, p).c_str(), (int)g_hov.faces.size(), g_hov.faces.size() == 1 ? "" : "s");
@@ -2728,8 +2638,9 @@ void App::ccam_panel(Loaded& L) {
               "Edges (A click picks: Edge): click an edge, Shift+click one more; drag the diamond along X, Y or Z - the way you drag it; Alt -\n"
               "across; a box's top edge onto the next one makes a wedge (onto a corner on its way; Ctrl - anywhere); Chamfer cuts the picked\n"
               "edges, its size live\n"
-              "The room's polygons: Ctrl+click one, Ctrl+Shift+click one more, Ctrl+double click adds its whole object; Make collision for it -\n"
-              "one simple shape round them: a box turned with them, cut by their slanted faces\n\n"
+              "The room's polygons, with Ctrl held: click - one, Shift - one more or out, double click - its object too (Alt - its group),\n"
+              "drag - a box; the same ones are picked on Edit Mesh and Light sources. Make collision for it - one simple shape round them:\n"
+              "a box turned with them, cut by their slanted faces\n\n"
               "Move: drag the middle - faces (A click picks: Face, or Alt+click) along their normal, the faces round them following (Alt: across);\n"
               "a piece across; Shift in a drag: height\nThe squares on its sides: size; the triangles on top and at its foot: height\n"
               "In a drag: Ctrl - no step; Esc or right click - back\nDelete: delete the picked; Ctrl+D: a copy beside it; Ctrl+A: all\n\n"
@@ -2788,7 +2699,10 @@ void App::ccam_panel(Loaded& L) {
     if (ImGui::IsItemHovered())
         ImGui::SetTooltip("%s", "An edge (Shift+click: one more). The diamond drags the picked edges: a box's top edge onto the next one -\na wedge. Chamfer cuts them");
     // add, copies, delete, automatic
-    if (ImGui::Button("Add box")) {
+    ImGui::AlignTextToFramePadding();   // (S187) the row Add as every page's
+    ImGui::TextUnformatted("Add");
+    ImGui::SameLine();
+    if (ImGui::Button("Box###ccaddbox")) {
         RoomAdd a;
         a.mid = true;
         room_add_mid(L, a);
@@ -2796,7 +2710,7 @@ void App::ccam_panel(Loaded& L) {
     }
     if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", "1 x 1 x 2.5 m at the floor the view looks at (right click in the view: there)");
     ImGui::SameLine();
-    if (ImGui::Button("Add wall")) {
+    if (ImGui::Button("Wall###ccaddwall")) {
         RoomAdd a;
         a.mid = true;
         room_add_mid(L, a);
@@ -2884,21 +2798,23 @@ void App::ccam_panel(Loaded& L) {
     // (S89, the player: "pick a polygon of an object, the whole object, and click Make collision for this object - a simplified
     // one"): the room's polygons picked with Ctrl in the view
     if (g_rpick_f == L.c.file && !g_rpick.empty()) {
-        ImGui::SeparatorText(strfmt("Room polygons: %d triangle%s###ccrpick", (int)g_rpick.size(), g_rpick.size() == 1 ? "" : "s").c_str());
+        ImGui::SeparatorText(strfmt("Picked: %d polygon%s of the room###ccrpick", ppick_rn_, ppick_rn_ == 1 ? "" : "s").c_str());
         if (ImGui::SmallButton("Object###ccrobj")) g_rgrow = true;
-        if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", "All of the object they are of (in the view: Ctrl+double click adds a polygon's object to the picked)");
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", "All of the object they are of (in the view: a double click with Ctrl)");
         ImGui::SameLine();
         if (ImGui::SmallButton("Make collision for it###ccrmake")) g_rmake = true;
         if (ImGui::IsItemHovered())
             ImGui::SetTooltip("%s", "One simple shape round them (a part \"object\"): a box turned with them, cut by their slanted faces and\n"
                                     "45-degree chamfers. Of pieces the script shows at times alone - on while the game shows them");
         ImGui::SameLine();
-        if (ImGui::SmallButton("None###ccrnone")) g_rpick.clear();
+        if (ImGui::SmallButton("None###ccrnone")) rpick_none();
         if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", "Esc");
     }
     if (!picked) {
+        ImGui::PushTextWrapPos(0);   // (S183) it did not fit the panel
         ImGui::TextDisabled("%s", ccam_mode_ == 3 ? "Ctrl+click the room's polygons: a collision for an object"
                                                   : "Click a face in the view to edit it; Ctrl+click the room's polygons: a collision for an object");
+        ImGui::PopTextWrapPos();
         return;
     }
     // the picked: its middle, its size, its part
@@ -3828,7 +3744,7 @@ void App::ccam_probes(Loaded& L) {
         break;
     }
     case 69: {
-        if (ImGui::GetTime() - g_rclick_t <= ccx_dbl_time() + 0.05) break;   // (S90) its double click's first click not one with the
+        if (ImGui::GetTime() - rpick_click_time() <= ccx_dbl_time() + 0.05) break;   // (S90) its double click's first click not one with the
                                                                               // click before (a double click as slow as Windows takes)
         const int n1 = (int)g_rpick.size();
         ok(n1 >= 1 && n1 <= 2, strfmt("Ctrl+click on the thing: %d triangle%s picked (its polygon)", n1, n1 == 1 ? "" : "s"));

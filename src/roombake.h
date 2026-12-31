@@ -4,9 +4,11 @@
 // 0x1FFFFF, 6 hex digits) and sig (FNV-1a 32 over x, y, z of its vertices); a polygon - (gp, t | q, i). The game's export
 // (4.1, RoomBake/export) is read, the bake (4.2, RoomBake/display) written: UTF-8 without BOM, through .tmp and a rename.
 #pragma once
+#include <array>
 #include <map>
 #include <set>
 #include <string>
+#include <tuple>
 #include <vector>
 
 #include "content.h"
@@ -22,6 +24,12 @@ struct BakeGroup {
     uint16_t nt = 0, nq = 0;
 };
 std::vector<BakeGroup> bake_groups(const FileContent& c);   // empty - no room mesh
+// 25.12.2026 (S190): the sky of the room - a group of its mesh whose corners go from one edge of the game's coordinates to the other (x
+// from below -30000 to above 30000, as the block has them: a room places it moved), as the game tells it (pt_renderer.c sky_sync,
+// 24.12.2026; the player there: "separate the sky ... in the light as a whole it must not count ... as in the original, about the same
+// tone, and that is all"). One dome of 72 polygons in 13 rooms; no other group goes so far. The groups in bake_groups' order, all but
+// the sky's emptied (poly_of finds the sky's polygons alone); none - no sky. DCME_BAKE_SKY=1 - none: baked and lit as the walls, as before
+std::vector<BakeGroup> sky_groups(const FileContent& c);
 
 // a polygon: tq 't' (a triangle, 40 B) or 'q' (a quad, 52 B), i - its record in the group's array; tq 0, i -1 - the whole group
 struct PolyKey {
@@ -85,10 +93,10 @@ bool shots_have(const json& shots, int shot);       // an empty list (or none) -
 // (S96: and "one": [...], "two": [...] - the sides in the shot, "shot_sides" below)
 // 06.11.2026 (player: "a real shift of the geometry... and so it is baked"): a mark that moves (pull, push, twin_lose) has in the
 // file "move": [x, y, z] - mm added to each corner of its record in its group's own coordinates (ui_rooms.cpp bake_moves; the
-// player's own in his doc too, the Pull / Push / Move of the view); the twins of his twin_win are marks twin_lose with their
-// "move" and "from": "twin_win" (a scene's in the scene's marks); two_sided - its back drawn. 08.11.2026: "home" - Original
-// position: as the disc has it, no move of the rules (their other decisions of it stay: it is no polygon of the player's), of a
-// Twin winner or his own (Pull / Push take it off); in the file with "move" [0, 0, 0] - the game adds a polygon's moves up
+// player's own in his doc too, the Pull / Push / Move of the view); two_sided - its back drawn. 08.11.2026: "home" - Original
+// position: as the disc has it, no move of the rules (their other decisions of it stay: it is no polygon of the player's) or his
+// own (Pull / Push take it off); in the file with "move" [0, 0, 0] - the game adds a polygon's moves up. 22.12.2026 (S183): no
+// Twin winner (twin_win) any more: a file with it reads as his Push of what it put behind (bake_doc_of_file)
 // 20.11.2026 (S77, the player: "on the Two-sided button... clicked once - two-sided, clicked again - one-sided"): a mark
 // "one_sided" - only its front drawn, whatever makes it two-sided (two_sided_tex, the game's own rule: see-through, transparent
 // texels, the marking, the player's list), in both modes; of the kind of two_sided (a polygon has one of them)
@@ -167,7 +175,8 @@ json bake_file(const json& doc, const std::string& st, const std::vector<BakeGro
                const std::map<std::string, std::string>& game_rules, const json& orig_cut, const std::string& made,
                const std::vector<ExpDecision>* dec = nullptr);
 bool bake_read(const fs::path& f, json& file, std::string& err);
-bool bake_write(const fs::path& f, const json& file, std::string& err);   // .tmp, then a rename
+// .tmp, then a rename; 22.12.2026 (S182): one there that does not read goes aside first (kept: its name then, else "")
+bool bake_write(const fs::path& f, const json& file, std::string& err, std::string* kept = nullptr);
 // Not baked, Baked (07.11.2026: the dev game takes it - its why says when made with no export or from the rules only), Out of
 // date, Not taken (base not "room") - why
 // calc_fnv, calc_n (09.11.2026, S28): the FNV and the number of the decisions the calculation makes now on the room's saves
@@ -253,17 +262,47 @@ struct RoomDyn {
     // of a group points at that group until the build): a - what the slot shows at entry differs between the start states (a
     // CREATE in a branch of a flag test); b, c, e, H, S, P - as the groups', of the slot
     std::map<int, std::string> slot_why;
+    // 26.12.2026 (S200, the player: "nothing dynamic is to be baked, by the same rules"; ST10D's fans, ST105's shutter, ST200's hatch
+    // were baked as standing: the story file came from runs of the script that did not come to every routine): slot -> the groups the
+    // script moves or turns there while she is in the room -> the routines that do; letter m. MOVE_BY 31, ROTATE_BY 33, PLACE 36,
+    // TURN 37, SET 2A / CALC 2B / POP 39 / 51 of the place or the turn (properties 3..8) on SELECT 3 slot, in a routine the game comes to
+    // (the start, the cameras', a run zone's, a follower's and what these start: the later acts keep routines nobody starts). Not a move:
+    // what the start itself puts in its place (but what it adds to round after round is one), what a camera's routine places for its own
+    // view, the whole scene put elsewhere in a tick together with her (ST405, ST509), a tremble of less than a patch of the light map
+    // (ST408's engine, 5 mm). The group: the one the routine, or the one that starts it, made in that slot before; else every group put
+    // there but the room's own walls a camera's routine puts at the room's zero (ST50A). With them what hangs on a piece that moves
+    // (ATTACH 54) and what is made with an animation (a type but 0). Not here: the walls the lift of the stages 4, 6 and 9 runs round
+    // (58 of type 16h: slots 0..2, 0..4) - there is one at each place all the time, the light of what stands counts on them (ST40C's
+    // platform got a third darker without them); the story file's word stays
+    std::map<int, std::map<uint32_t, std::set<int>>> moved;
+    // 26.12.2026 (S203, the player of the big lift, ST60F: "there are corpses baked into its floor that are not there at the moment ... it is
+    // to be baked without the corpses"): what the start of the room leaves in its slots, way by way (dyn_start). start - the pieces (at: the
+    // place and the turn of the CREATE); start_ways - each different end of the start, a mark a piece: 1 it stands in its slot, 2 only a
+    // routine the start sets off (FORK) may put it up, 0 neither. Empty: no way ends, or too many
+    struct StartPiece {
+        int slot = 0;
+        uint32_t gp = 0;
+        std::array<int16_t, 6> at{};
+        bool operator<(const StartPiece& o) const { return std::tie(slot, gp, at) < std::tie(o.slot, o.gp, o.at); }
+    };
+    std::vector<StartPiece> start;
+    std::vector<std::vector<uint8_t>> start_ways;
 };
 // sec - the script section (the directory of routines first, offsets from the section's start); cam_subs - the routine of
 // each camera record (its byte +2; 0 - none)
-RoomDyn room_dyn(const Bytes& sec, const std::vector<int>& cam_subs);
+RoomDyn room_dyn(const Bytes& sec, const std::vector<int>& cam_subs, int stage);   // stage: RoomInfo::stage (the lift of its own)
+// 26.12.2026 (S203): the pieces of the start that come and go with the story, slot -> groups: on a way of the start without the piece nothing
+// takes its place - no piece of another version of the room (one that never stands together with it) over half of its floor. A thing: ST60F's
+// corpses, ST308's puddle, what lies on ST607's shelf. A wall or a floor the story picks one of (ST106, ST406, ST509) is not one: there is one
+// at that place always, the version she meets is baked. By the boxes of the groups at their places
+std::map<int, std::set<uint32_t>> room_start_goes(const FileContent& c, const RoomDyn& d);
 // the section and the cameras' routines of a room block as it is (c.room: parse_room)
 bool room_dyn_inputs(const Bytes& blk, const RoomInfo& r, Bytes& sec, std::vector<int>& cam_subs);
 std::string room_dyn_narrow(const RoomDyn& d);         // "10001C:H 101034:S ..." - the narrow marks (dynscan's NARROW line)
 // the letters in words, one line each (for a tooltip); "" - none
 std::string room_dyn_words(const RoomDyn& d, uint32_t gp);
 bool room_dyn_never(const RoomDyn& d, uint32_t gp);          // never seen in any of its slots
-std::string room_dyn_label(const RoomDyn& d, uint32_t gp);   // short: "hides", "shows", "prop", "swap", "flags", "story", "never"; "" - static
+std::string room_dyn_label(const RoomDyn& d, uint32_t gp);   // short: "hides", "shows", "prop", "swap", "moves", "flags", "story", "never"; "" - static
 std::string room_dyn_slot_label(const RoomDyn& d, int slot);   // the same of a slot (a piece of the Pieces list)
 std::string room_dyn_slot_words(const RoomDyn& d, int slot);   // its letters in words, one line each; "" - none
 

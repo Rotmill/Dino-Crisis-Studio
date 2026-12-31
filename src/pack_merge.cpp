@@ -668,6 +668,7 @@ void drop_room(const fs::path& mods, const std::string& stem) {
     const fs::path rd = pack_dir(mods) / "rooms";
     fs::remove(rd / u8path(stem + ".DAT"), ec);
     fs::remove(rd / ".dcme" / u8path(stem + ".DAT.json"), ec);
+    fs::remove(rd / ".dcme" / u8path(stem + ".DAT.edits.json"), ec);   // (S158)
     fs::remove_all(rd / u8path(stem), ec);
 }
 
@@ -793,7 +794,7 @@ bool merge_build(Disc& d, const fs::path& mods, MergePlan& plan, ConvertReport& 
         bool wrote = true;
         for (auto& kv : w.files) wrote &= write_text(pd / u8path(kv.first), kv.second);
         ConvertReport r;
-        const bool ok = wrote && convert_room(d, *w.f, pd, out, r, jobs.empty() ? nullptr : &jobs, &pctx);
+        const bool ok = wrote && convert_room(d, *w.f, pd, out, r, jobs.empty() ? nullptr : &jobs, &pctx, true);   // (S158) with its edit
         std::string names;
         for (auto& l : w.ls) names += (names.empty() ? "" : " + ") + l.name;
         if (!ok || r.errors || !fs::exists(out, ec)) {

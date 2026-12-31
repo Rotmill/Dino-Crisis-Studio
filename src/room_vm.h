@@ -16,6 +16,7 @@
 
 #include <map>
 #include <memory>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -74,6 +75,9 @@ struct VmCamera {
     int orbit_left = 0;                // 0x4B: ticks of the orbit still to run (0 - none or done)
 };
 
+struct RoomTimeline;
+bool vm_cam_cut(const RoomTimeline& t, int tick);   // 25.12.2026 (S193): the picture was cut in this tick: another camera, or the same one put elsewhere
+
 struct VmActor {
     bool live = false, shown = false;
     int kind = -1;                     // the spawn's kind (0x20 / 0x59 / 0x5B), -1 unknown
@@ -89,6 +93,21 @@ struct VmActor {
     uint32_t model = 0, mlist = 0;
     int play = 0, mtick = 0, mflags = 0;
     bool moving = false;               // 11.11.2026 (S38g): a scripted move (0x3A / 0x5A) takes it to a point (the Timeline's Transform bars)
+    // 23.12.2026 (S188, the player in ST404: "Regina stands not there at all, climbs not so"): its pose after the tick as the game
+    // makes it (VmOptions::figs; room_vm.cpp pose_*): the model's root part off its place (in its own axes, mm) and the turns of
+    // its parts (3 a part, 4096 = 360); posed false - no figures given or none known: the view poses it by play as before. body -
+    // where that root part (the pelvis) stands in the room, mm (its place when not posed): a motion may carry it half a metre off
+    bool posed = false;
+    int root[3] = {0, 0, 0};
+    std::vector<uint16_t> ang;
+    float body[3] = {0, 0, 0};
+};
+
+// 25.12.2026 (S193, the player: "I want the lamps to ride with this scenery... and respawn"): a lamp of the game's table by its number,
+// after the tick - the scripts (0x5F, a field of category 7, MOVE_BY) and the lifts' code move and recolour them; moved - one did
+struct VmLamp {
+    int pos[3] = {0, 0, 0}, col[3] = {128, 128, 128};
+    bool on = true, moved = false;
 };
 
 struct VmTaskView {                    // for the lanes: what a task is doing
@@ -111,6 +130,7 @@ struct VmState {
     bool handsoff = false;             // flag 1/2
     bool estimated = false;            // a wait the game's code releases was let go by ext_wait before this tick
     bool model = false;                // 03.12.2026 (S102): VmSection::taken and ::built follow the game's room model (VmOptions::model)
+    std::vector<VmLamp> lamps;         // 25.12.2026 (S193): the game's lamps
 };
 
 struct VmEvent {
@@ -128,6 +148,26 @@ struct VmEvent {
     bool estimated = false;            // after a wait the game's code releases (default length)
     std::string text;                  // one English line for the list: "k16 CREATE 112074 at 1200 0 -3400 (was 111A84)"
 };
+
+// 23.12.2026 (S188, the player in ST404: "this cutscene plays quite wrongly... Regina stands not there, climbs not so"): what the
+// actors of a run are made of and play - the models (their parts), the motion records and the motion lists of the room's file and
+// of CORE - for the game's own law of motions (func_80061094, func_80060B0C, func_800607FC). Made once a room (vm_figs), read only
+struct VmClip {                        // a motion record: its keys (the last closes it), its frames by their numbers
+    int nb = 0;
+    std::vector<MotionKey> keys;
+    std::vector<FramePose> fr;
+};
+struct VmFigs {
+    std::map<uint32_t, std::vector<Bone>> models;     // a model's address (& 0x1FFFFF) -> its parts
+    std::map<std::pair<uint32_t, int>, int> at;       // a motion record's address (& 0x1FFFFF) and its parts -> clips
+    std::vector<VmClip> clips;
+    std::vector<Bone> regina;                         // her model of CORE (15 parts); none - she has no pose
+    int reg[8] = {-1, -1, -1, -1, -1, -1, -1, -1};    // her motion list (actor +540) by its entries: 1 stand, 2 walk, 4 back, 5 run
+    std::vector<std::pair<uint32_t, Bytes>> ram;      // the blocks the motion lists are in (address & 0x1FFFFF)
+    int clip(uint32_t addr, int nb) const;            // the clip of a motion record at that address, of nb parts; -1 none
+    bool word(uint32_t addr, uint32_t& v) const;      // a word at a RAM address of the blocks
+};
+std::shared_ptr<const VmFigs> vm_figs(const FileContent& room, const FileContent* core);
 
 struct VmOptions {
     int start_sub = 0;                 // the subroutine to page through: 0 - the room start (task 0)
@@ -176,8 +216,63 @@ struct VmOptions {
     // there"; "the functionality must be there so I can fix exactly these cameras that happen when the dinosaurs appear, and the
     // scenes"): the id of a FOLLOWER line (0x5B: "S0EDC", a new one "N3") whose door scene the run plays when the line runs - as
     // if the camera had cut to the line's shot and a roster dinosaur had followed Regina in (room_vm.cpp door_step); "" - none:
-    // the line puts its dinosaur in as before
+    // the line as followers says (S143)
     std::string door_scene;
+    // 15.12.2026 (S143, the player: "in the cutscenes the characters sometimes stand not at all where they should, and the cameras
+    // behave not as in the game"; "apply these fixes to all the rooms, globally"): the room Regina came in from - the game's
+    // property 0/7 (0x800C132C, 0xSRR: the door code puts the room she leaves there), the scripts compare it (ST102's room start
+    // plays its raptor with sub 8, the camera from her side, when she came from ST103, else with sub 7); with it regina /
+    // regina_yaw are where that door puts her and start_rec the camera that holds her there (vm_enter), a sub a run zone starts
+    // has her walk into the zone (the room's camera that holds her there), and a moving room camera is where the game puts it for
+    // her (vm_cam_eval: a flight of the script starts there). 0 - none (as before S143)
+    int from_room = 0;
+    // (S143) a FOLLOWER line (0x5B) puts its dinosaur in only when one followed Regina in from the next room (the game: a live
+    // roster dinosaur of that room close behind her, func_80059D80) - the studio has none: false - nobody follows (door_scene plays
+    // one line's door scene); true - every line puts its own in (as before S143)
+    bool followers = false;
+    // (S143) the stage's dinosaurs at its start (the roster in its overlay STn.BIN, placement.cpp roster_offsets: 10 records of 24
+    // bytes; a stage of two versions - the first) and the room block as the game loads it (at 0x80100000: the place lists of
+    // ROSTER_DINO's lines). With the roster ROSTER_DINO (0x59) puts in the dinosaur the game takes - the live one of its room
+    // nearest to where Regina came in, at its place - and nothing when there is none; null - as before S143 (one, its place the
+    // game's, ~)
+    std::shared_ptr<const Bytes> roster, block;
+    // 23.12.2026 (S188, the player in ST404: "there is one main cutscene there... all of it is split into several separate pieces"):
+    // start_sub is a routine other routines go on as (RESTART) or start (FORK) in the middle of what they do - its run is theirs:
+    // the studio starts routine `by` (0: the room start alone) as it would start_sub, never start_sub itself; RoomTimeline::sub_tick
+    // is the tick that run comes to it (-1: it does not). -1 - start_sub by itself, as before
+    int by = -1;
+    bool until_sub = false;            // (S188) with `by`: the run ends once it came to start_sub (room_sub_part's tries)
+    // (S188) the count of button presses (0x47; 14 rooms: she hangs over an edge, a raptor holds her): true - the player presses as
+    // fast as the game counts (a press every 2 ticks), so she makes it; false - no press at all: the other end of the scene
+    bool mash = true;
+    // (S188) the figures of the room (vm_figs): actors in the game's own poses, the standing foot holding its place
+    std::shared_ptr<const VmFigs> figs;
+    // 25.12.2026 (S193, the player: "I must have a choice where to go, to the first floor, to the second"): the answer to a question of
+    // the run - its TEXT (its old place in the script; a new one: -1 - its number) -> the answer, from 0; not named - as `answers` says
+    std::map<int64_t, int> pick;
+    std::vector<char> big;             // (S193) the groups (their index in the room mesh) whose moves the run notes (RoomTimeline::goes); empty - none
+};
+
+// 25.12.2026 (S193): a big piece of the room moved in a tick: its section, its group, by how much (mm), turned or not, by which command
+struct VmGo {
+    int tick = 0, slot = -1, gi = -1, by = -1;
+    int d[3] = {0, 0, 0};
+    bool turned = false;
+    bool seen = false;          // the script shows it (hidden by a camera's own routine: shown still)
+};
+
+// 25.12.2026 (S193): a big piece put into the room (its CREATE ran: gi, at, its place) or taken out of it (gi -1) in a tick
+struct VmBig {
+    int tick = 0, slot = -1, gi = -1;
+    int64_t at = -1;
+    int p[3] = {0, 0, 0};
+};
+
+// 25.12.2026 (S193): a question the run asked: its TEXT (as VmOptions::pick names it), the tick, its answers' words, the one given
+struct VmAsk {
+    int64_t at = -1;
+    int tick = 0, sub = -1, answer = -1;
+    std::vector<std::string> words;
 };
 
 struct VmScene {                       // STUDIO_NOTES_1106 8, P18
@@ -187,6 +282,13 @@ struct VmScene {                       // STUDIO_NOTES_1106 8, P18
     int64_t at = -1;
     int from = 0, to = 0;              // ticks of the timeline (to: camera, letterbox and Regina given back, or the end)
     std::string why;                   // "camera" / "letterbox" / "regina"
+    // 23.12.2026 (S188): every command that takes the camera, the letterbox or Regina while it runs, each once (the first opens it),
+    // its tick: the game finds the bake's entry of a scene by any of them, the first met (pt_renderer.c g4_match_id)
+    struct Take {
+        int64_t at = -1;
+        int nid = -1, tick = 0;
+    };
+    std::vector<Take> takes;
 };
 
 // 09.11.2026 (S31, player: "most of them are one cutscene, the same... no repeats"): what Display's view shows at a tick, hashed -
@@ -197,6 +299,11 @@ struct VmLook {
     bool operator==(const VmLook& o) const { return sec == o.sec && cam == o.cam && bars == o.bars; }
     bool operator!=(const VmLook& o) const { return !(*this == o); }
 };
+
+// 23.12.2026 (S188): a routine the run ran, its first time: the task, the tick, how it began (0x01 a FORK, 0x05 a RESTART, 0x0F a
+// CALL, 0 - the room start, a camera's own or the studio's start), the routine whose command that was (-1 none) and the scene open
+// then (index into RoomTimeline::scenes; -1 none)
+struct VmRan { int task = -1, tick = -1, how = 0, by = -1, scene = -1; };
 
 struct RoomTimeline {
     VmOptions opt;
@@ -227,6 +334,11 @@ struct RoomTimeline {
     // (S102) the model's groups (VmOptions::model_groups): how many of the room's it may hold, and the ones it may not for the
     // mesh or the script - "hung on a section: 12DB88; under 3 polygons: 10A0F4" (roomvm model=1 prints it); empty - no model
     std::string model_note;
+    std::map<int, VmRan> ran;          // 23.12.2026 (S188): the routines the run ran
+    bool mash = false;                 // (S188) the run counts button presses (0x47): VmOptions::mash gives its end
+    std::vector<VmAsk> questions;      // 25.12.2026 (S193): the questions it asked, in order
+    std::vector<VmGo> goes;            // (S193) the moves of the big pieces (VmOptions::big), tick by tick
+    std::vector<VmBig> bigs;           // (S193) and when each of them came into the room and went (before that tick's moves)
     // the state at a tick (0..end): the nearest keyframe run forward (at most keyframe_every ticks)
     VmState at(int tick) const;
     struct Impl;                       // keyframes and its own copy of what it runs (the timeline outlives the atoms)
@@ -234,6 +346,36 @@ struct RoomTimeline {
 };
 
 RoomTimeline room_timeline(const RoomInfo& r, const ScriptImage& orig, const std::vector<ScriptAtom>& atoms, const VmOptions& o);
+
+// 15.12.2026 (S143): a door of another room that leads into this one - the room it is in (0xSRR: what the game's property 0/7
+// holds after it), its name, where it puts Regina here (game mm), her facing (4096 = 360), its lock (a locked one is not the
+// studio's pick while an open one is there)
+struct VmDoorIn { int from = 0; std::string stem; int x = 0, y = 0, z = 0, rot = 0; bool locked = false; };
+// (S143) the door Regina comes in through when nobody picked one, for a run of routine `sub` (0: the room start) or of a FOLLOWER
+// line's door scene (door: its id, VmOptions::door_scene): the room the line's dinosaur follows her from (its +20); else the first
+// room the run compares "the room she came from" with (0x29 / 0x15 of property 7 after a SELECT of category 0 - the routine's own
+// code first, then the routines it starts: FORK, CALL, RESTART; the room start's after); else the first open door. -1: no door
+// leads in. stage: this room's (1..9)
+int vm_entry_pick(const std::vector<ScriptAtom>& atoms, int sub, const std::string& door, int stage, const std::vector<VmDoorIn>& doors);
+// (S143) the camera record the game switches to with Regina at x, z on floor `level` (425 mm a level) in camera phase `phase`
+// (func_80026B14: the records in order - on her floor, the phase's bit set, not a phase selector, she in its zone; the first
+// wins; as ui_cams.cpp zone_pick); -1 - none
+int vm_rec_at(const std::vector<CameraRec>& cams, int x, int z, int level, int phase);
+// (S143) Regina comes in through door d: from_room, regina, regina_yaw - and start_rec the record that holds her there (it stays
+// when none does)
+void vm_enter(VmOptions& o, const VmDoorIn& d, const std::vector<CameraRec>& cams, int phase);
+// (S143) a room's number as the game keeps it (0xSRR) from its name ("ST10D" -> 0x10D); 0 - not a room's name
+int vm_room_code(const std::string& stem);
+// (S143) the game's camera handlers (the table at 0x80099228 by the record's type, run each frame with the record and Regina's
+// feet R): where a camera record puts the eye and the target; false - a record that holds a view, one not decoded, an eye on its
+// target. Moved here from ui_cams.cpp (its cam_eval is this now): the run of a room's script places a moving room camera with it.
+// 29.12.2026 (S205): 26 and 36 too (ST201, ST202, ST613). end: the end of its line a 36 looks from - 0 none yet: taken here by where
+// she is; the game keeps it until the camera changes (nullptr: by where she is each time)
+bool vm_cam_eval(const uint8_t* rec, const float R[3], float eye[3], float tgt[3], int* end = nullptr);
+// 29.12.2026 (S205): a game tick of a camera's point going to its place (func_800269C4, func_80026698): its speed (mm a tick) grows by
+// acc, held in 10..10000, and it steps so far straight at the place; true - there. A flight of the script goes so, and a camera of the
+// room that does not cut: a record with the bit 0x40 (its speeds: the eye's +37, the target's +36; what they gain a tick: +39, +38)
+bool vm_cam_glide(double cur[3], const double dst[3], int& spd, int acc);
 
 // 11.11.2026 (S38g, the player: "split an object's action - its move, its transform, and the motions it plays ... a click on the
 // arrow or on the actor's name in the timeline opens it into three"): what each actor plays and where the script moves it, tick
@@ -263,6 +405,12 @@ std::vector<MTri> room_tris_vm(const FileContent& c, const RoomTimeline& t, cons
                                std::vector<MTri>* hid = nullptr, std::vector<int>* hid_src = nullptr, bool body = true,
                                const std::map<int64_t, const std::vector<MTri>*>* own = nullptr);
 
+// 25.12.2026 (S193): where section k stands at the state - its turn (row-major) and place in the room, through its parents, as
+// room_tris_vm puts it; rest - as its CREATE put it (an animated one: at rest): where Display draws its piece. drawn - the state
+// draws it (shown, its sort mode, its parent shown)
+void vm_section_pose(const FileContent& c, const VmState& s, int k, float M[9], float T[3], bool rest = false);
+bool vm_section_drawn(const VmState& s, int k);
+
 // subroutines that hold a scene command (take the camera, raise the letterbox, take Regina), found without running
 std::vector<int> room_scene_subs(const ScriptImage& orig, const std::vector<ScriptAtom>& atoms);
 
@@ -280,6 +428,31 @@ std::vector<int> room_scene_subs(const ScriptImage& orig, const std::vector<Scri
 bool room_sub_moment(const RoomInfo& r, const ScriptImage& orig, const std::vector<ScriptAtom>& atoms, const VmOptions& o,
                      std::map<int, bool>& out, std::string* why = nullptr, const RoomTimeline* base = nullptr, int tries = 48,
                      int* runs = nullptr, bool* stopped = nullptr);
+
+// 23.12.2026 (S188, the player in ST404: "one main cutscene... split into several separate pieces"): how the script comes to each
+// routine: outer - the room start, the cameras' own, a run zone's, a FORK of the room start's (the cameras') own code (not of a
+// routine it goes on as); the rest only other routines come to: a RESTART (restart), a FORK (fork), a CALL (call) of theirs
+struct VmWays {
+    std::set<int> outer;
+    std::map<int, std::set<int>> restart, fork, call;   // routine -> the routines whose code does it
+    // only a RESTART comes to it: a piece of what goes on as it (ST404's 5, 6, 7) - never by itself in the game
+    bool goes_on(int s) const { return !outer.count(s) && restart.count(s) && !fork.count(s) && !call.count(s); }
+    // only routines that run start it or go on as it: a piece when they do in the middle of their scene
+    bool inner(int s) const { return !outer.count(s) && !call.count(s) && (restart.count(s) || fork.count(s)); }
+};
+VmWays room_ways(const RoomInfo& r, const ScriptImage& orig, const std::vector<ScriptAtom>& atoms);
+// (S188) the run that comes to routine o.start_sub as the game does (VmOptions::by): up the RESTARTs, FORKs and CALLs to the nearest
+// routine the game starts by itself, with the flags the runs tested set (as room_sub_moment: up to 3 at once, `tries` runs at most)
+// and, in a run that counts button presses, with none too. false: no tried run comes to it
+struct VmPart {
+    int by = -1;
+    std::map<int, bool> flags;         // over o.flags
+    bool mash = true;
+    std::string story;                 // the flags' words: "0/188 set"
+    int tick = -1, task = -1;
+};
+bool room_sub_part(const RoomInfo& r, const ScriptImage& orig, const std::vector<ScriptAtom>& atoms, const VmOptions& o, VmPart& out,
+                   int tries = 48, int* runs = nullptr);
 
 // added 06.11: the golden checks of docs/script_vm/room_vm.md for a room ("ST612") and a sub (the CLI's roomvm): one line per
 // check, "PASS ..." or "FAIL ..." with the numbers met; none for a room and sub without checks. Each check builds its own

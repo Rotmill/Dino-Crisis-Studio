@@ -6,6 +6,7 @@
 #include <algorithm>
 
 #include "i18n.h"
+#include "placement.h"
 #include "ui.h"
 
 namespace dc {
@@ -86,18 +87,76 @@ bool App::texts_ready() {
     return true;
 }
 
+void App::texts_broken_line(const std::vector<std::string>& broken) {
+    if (broken.empty()) return;
+    tx_msg_ = std::string(T("Does not read as JSON (Save of its texts keeps it as .bak): ", "Не читается как JSON (Save её текстов оставит файл как .bak): ")) +
+              broken[0] + (broken.size() > 1 ? strfmt(" +%d", (int)broken.size() - 1) : std::string());
+}
+
+const std::vector<fs::path>* App::texts_under() const { return mode_on() ? &mode_under_rooms_ : nullptr; }
+
+void App::texts_fresh() {
+    if (!tx_loaded_) return;
+    if (texts_dirty()) texts_rebase();
+    else texts_reload();
+}
+
+// 22.12.2026 (S182, the audit): one Save after a text changed on All texts and a message changed in a room's Script lost the
+// message, and a change of a text carried into another package took that package's own texts away: the page wrote every row as
+// it had read it long before. The folder worked in is read again under the changes made here: a row changed here and not saved
+// keeps its text, a room that owns its texts keeps its rows (texts_live_sync), every other row is what the folder holds. In
+// another package the changes brought along are one step (Undo - that package's own texts)
+void App::texts_rebase() {
+    if (!tx_loaded_) return;
+    if (tx_saved_.size() != tx_rows_.size() || tx_hist_now_.size() != tx_rows_.size()) return texts_reload();
+    const fs::path work = set_.mods.empty() ? fs::path() : work_root();
+    const bool other = work != tx_work_;
+    std::vector<TextRow> now = tx_rows_;
+    std::vector<std::string> broken;
+    texts_read_mods(work, now, &broken, texts_under());
+    TextStep s;
+    for (size_t k = 0; k < tx_rows_.size(); k++) {
+        TextRow& r = tx_rows_[k];
+        const bool live = k < tx_live_on_.size() && tx_live_on_[k];
+        const bool mine = r.text != tx_saved_[k];
+        tx_saved_[k] = now[k].text;
+        r.game = now[k].game;
+        if (live) continue;
+        if (!mine) r.text = tx_hist_now_[k] = now[k].text;
+        else if (other) {
+            if (r.text != now[k].text) {
+                s.rows.push_back((int)k);
+                s.before.push_back(now[k].text);
+                s.after.push_back(r.text);
+            }
+            tx_hist_now_[k] = r.text;
+        }
+    }
+    tx_work_ = work;
+    if (other) {   // the steps were made over the other package's texts
+        tx_undo_.clear();
+        tx_redo_.clear();
+        if (!s.rows.empty()) {
+            s.what = T("Unsaved texts kept from the other package", "Несохранённые тексты из другого пакета");
+            s.serial = ++hist_serial_;
+            tx_undo_.push_back(std::move(s));
+            hist_drop_redo();
+        }
+        tx_hist_t_ = -1;
+    }
+    texts_broken_line(broken);
+}
+
 void App::texts_reload() {
     const fs::path work = set_.mods.empty() ? fs::path() : work_root();
     tx_live_on_.clear();   // (S71) the rows are read again: a room that owns its texts gives them at the next look
     tx_live_n_ = 0;
     std::vector<std::string> broken;
-    texts_read_mods(work, tx_rows_, &broken);
+    texts_read_mods(work, tx_rows_, &broken, texts_under());
     tx_saved_.clear();
     for (auto& r : tx_rows_) tx_saved_.push_back(r.text);
     tx_work_ = work;
-    if (!broken.empty())
-        tx_msg_ = std::string(T("Does not read as JSON (left as it is): ", "Не читается как JSON (оставлен как есть): ")) + broken[0] +
-                  (broken.size() > 1 ? strfmt(" +%d", (int)broken.size() - 1) : std::string());
+    texts_broken_line(broken);
     // 01.11.2026: the history of the page starts over when the texts read are not the ones it holds
     bool same = tx_hist_now_.size() == tx_rows_.size();
     for (size_t k = 0; same && k < tx_rows_.size(); k++) same = tx_rows_[k].text == tx_hist_now_[k];
@@ -339,6 +398,7 @@ bool App::texts_dirty() const {
 bool App::texts_save(bool build) {
     if (set_.mods.empty() && !choose_mods()) return false;   // the game's mods folder
     texts_live_sync();   // (S71) the rows of the rooms that own their texts: as the rooms have them now (no older text is written)
+    texts_rebase();      // (S182) and every row not changed here - as the folder has it now (a room saved since; another package)
     for (size_t k = 0; k < tx_rows_.size(); k++) {
         const TextRow& r = tx_rows_[k];
         if (r.text == r.game || (k < tx_saved_.size() && r.text == tx_saved_[k])) continue;
@@ -354,13 +414,13 @@ bool App::texts_save(bool build) {
     const fs::path work = work_root();
     std::vector<std::string> lines;
     std::string err;
-    if (!texts_write_mods(work, tx_rows_, lines, err)) {
+    if (!texts_write_mods(work, tx_rows_, lines, err, texts_under())) {
         tx_msg_ = std::string(T("Not saved: ", "Не сохранено: ")) + err;
         return false;
     }
-    // what the folder holds now (a file that does not read keeps its rows unsaved)
+    // what the folder holds now
     std::vector<TextRow> now = tx_rows_;
-    texts_read_mods(work, now);
+    texts_read_mods(work, now, nullptr, texts_under());
     for (size_t k = 0; k < now.size() && k < tx_saved_.size(); k++) tx_saved_[k] = now[k].text;
     tx_work_ = work;
     // the room editors in memory: their texts from the files again (texts changed there and not saved stay)
@@ -375,7 +435,7 @@ bool App::texts_save(bool build) {
     tx_msg_ = build ? strfmt(T("Saved: %d file(s), building...", "Сохранено файлов: %d, сборка..."), (int)lines.size())
                     : strfmt(T("Saved: %d file(s)", "Сохранено файлов: %d"), (int)lines.size());
     for (auto& l : lines)
-        if (l.find("does not read") != std::string::npos) tx_msg_ += "  " + l;
+        if (l.find("did not read") != std::string::npos) tx_msg_ += "  " + l;
     if (build) start_convert();
     return true;
 }
@@ -407,7 +467,7 @@ void App::texts_import(const std::string& path) {
 // Changed only stay as the modder set them; the row is in view under them until one changes (tx_focus_)
 void App::texts_jump(const std::string& id) {
     pick_folder(kPageTexts);
-    if (tx_loaded_ && !texts_dirty()) texts_reload();   // a room editor may have saved texts since
+    texts_fresh();   // a room editor may have saved texts since
     tx_pick_req_ = id;
     if (!tx_room_.empty()) {   // 08.11.2026 (S22e): one room shown - the row's room (a text of the program: every text)
         const size_t s = id.find('/');
@@ -419,7 +479,7 @@ void App::texts_jump(const std::string& id) {
 // 08.11.2026 (audit): All texts with a filter set - the Codes sheet's Note (the texts that tell a code); Changed only off
 void App::texts_find(const std::string& s) {
     pick_folder(kPageTexts);
-    if (tx_loaded_ && !texts_dirty()) texts_reload();   // a room editor may have saved texts since
+    texts_fresh();   // a room editor may have saved texts since
     snprintf(tx_flt_, sizeof tx_flt_, "%s", s.c_str());
     tx_changed_only_ = false;
     tx_focus_ = -1;
@@ -431,7 +491,7 @@ void App::texts_find(const std::string& s) {
 void App::texts_room(const DiscFile* f) {
     if (!f) return;
     pick_folder(kPageTexts);
-    if (tx_loaded_ && !texts_dirty()) texts_reload();   // a room editor may have saved texts since
+    texts_fresh();   // a room editor may have saved texts since
     tx_room_ = f->stem;
     tx_flt_[0] = 0;
     tx_changed_only_ = false;
@@ -453,13 +513,56 @@ int App::texts_with(const std::string& s) {
     return n;
 }
 
+// 15.12.2026 (S148, the player: "in All texts a filter by type too - not the field to type in: as the gallery's, to just click and
+// pick, and it filters at once by type: a note or not, with a choice, without, inscriptions in the rooms, something of the system
+// and so on - spread them over filters"): each text is of one kind, read from the game's text and its place - voiced (the game's
+// codes and spaces only: the voice speaks, the box shows nothing), a question (Yes / No, {0800}), a line of choices ({0802}), a
+// room's message (the rooms' other texts), an item's name, an item's text (its short text, its description: the program's item
+// table), the program's other texts, the system's pool. The game's notes (the long files) are not among these texts
+enum { TXK_QUESTION, TXK_CHOICE, TXK_MESSAGE, TXK_VOICED, TXK_ITEM_NAME, TXK_ITEM_TEXT, TXK_PROGRAM, TXK_SYSTEM, TXK_N };
+static const char* const kTxkNames[TXK_N][2] = {{"Questions", "Вопросы"},      {"Choices", "Выбор"},
+                                                {"Room messages", "Сообщения комнат"}, {"Voiced", "Озвучка"},
+                                                {"Item names", "Названия предметов"}, {"Item texts", "Описания предметов"},
+                                                {"Program", "Программа"},       {"System", "Система"}};
+static const char* const kTxkTips[TXK_N][2] = {
+    {"The game asks Yes or No at its end: a switch, a door, a file to read, a ladder... ({0800})",
+     "Игра в конце спрашивает Да или Нет: рычаг, дверь, файл, лестница... ({0800})"},
+    {"The player picks one of the words of its last line ({0802})", "Игрок выбирает одно из слов последней строки ({0802})"},
+    {"The rooms' other texts: what the game says when Regina examines something, her remarks, signs",
+     "Остальные тексты комнат: что игра говорит, когда Регина что-то осматривает, её реплики, таблички"},
+    {"Voiced lines and pauses: the game's codes and spaces only - the voice speaks, the box shows nothing",
+     "Озвученные реплики и паузы: только коды игры и пробелы - говорит голос, окно пустое"},
+    {"The items' names (the program's item table): the weapons, the ammo, the healing, the keys...",
+     "Названия предметов (таблица предметов программы): оружие, патроны, лечение, ключи..."},
+    {"The items' short texts and descriptions (the program's item table)", "Короткие тексты и описания предметов (таблица предметов программы)"},
+    {"The program's other texts: the menus' lines and hints, the game's own messages",
+     "Остальные тексты программы: строки и подсказки меню, сообщения самой игры"},
+    {"The system's texts: pieces of messages the game puts an item's name into (used, needed to open this door...), signs",
+     "Тексты системы: куски сообщений, куда игра вставляет имя предмета (использован, нужен для двери...), знаки"}};
+
+static int tx_kind_of(const TextRow& r, const std::vector<uint8_t>& roles) {
+    if (text_codes_only(r.game)) return TXK_VOICED;
+    if (r.game.find("{0800}") != std::string::npos) return TXK_QUESTION;
+    if (r.game.find("{0802}") != std::string::npos) return TXK_CHOICE;
+    if (!r.room.empty()) return TXK_MESSAGE;
+    if (r.pool == "system") return TXK_SYSTEM;
+    const uint8_t ro = r.index >= 0 && r.index < (int)roles.size() ? roles[(size_t)r.index] : 0;
+    return ro == 1 ? TXK_ITEM_NAME : ro == 2 ? TXK_ITEM_TEXT : TXK_PROGRAM;
+}
+
 void App::view_all_texts() {
     if (!texts_ready()) {
         center_text(strfmt(T("Reading the texts of the rooms... %d / %d", "Читаю тексты комнат... %d / %d"), tx_done_.load(), tx_total_.load()).c_str());
         return;
     }
     const fs::path work = set_.mods.empty() ? fs::path() : work_root();
-    if (work != tx_work_ && !texts_dirty()) texts_reload();   // another mods folder or package
+    if (work != tx_work_) texts_fresh();   // another mods folder or package
+    if (tx_kind_.size() != tx_rows_.size()) {   // (S148) each row's kind, once the rows are there (the same rows keep theirs)
+        std::vector<uint8_t> roles;
+        item_text_roles(roles);
+        tx_kind_.resize(tx_rows_.size());
+        for (size_t k = 0; k < tx_rows_.size(); k++) tx_kind_[k] = (uint8_t)tx_kind_of(tx_rows_[k], roles);
+    }
     texts_live_sync();   // 16.11.2026 (S71): the rows of the rooms that own their texts (not saved there) - the rooms' own
     if (!tx_import_req_.empty()) {   // --texts-import (checks)
         texts_import(tx_import_req_);
@@ -510,7 +613,7 @@ void App::view_all_texts() {
         ImGui::SameLine();
         if (checkbox(strfmt("Code-only rows (%d)###txcodes", ncodes).c_str(), &tx_codes_)) tx_focus_ = -1;
         if (ImGui::IsItemHovered())
-            ImGui::SetTooltip("%s", "Texts of the game's codes and spaces only (voiced lines, pauses): shown with this tick, under a filter or when changed");
+            ImGui::SetTooltip("%s", "Texts of the game's codes and spaces only (voiced lines, pauses): shown with this tick, with the kind Voiced, under a filter or when changed");
     }
     const char* bx = T("Export CSV...", "Выгрузить CSV...");
     const char* bi = T("Import CSV...", "Загрузить CSV...");
@@ -550,6 +653,28 @@ void App::view_all_texts() {
                                   "change here; Save writes them.",
                                   "Колонка text таблицы на тексты, по id. Пустая ячейка оставляет текст как есть. Тексты меняются "
                                   "здесь; Save записывает их."));
+    {   // (S148) the kinds - as the gallery's filters: a click shows that kind (All - every one); the counts under the room's filter
+        int cnt[TXK_N] = {}, all = 0;
+        for (size_t k = 0; k < tx_rows_.size() && k < tx_kind_.size(); k++) {
+            if (!tx_room_.empty() && tx_rows_[k].room != tx_room_) continue;
+            cnt[tx_kind_[k]]++;
+            all++;
+        }
+        auto chip = [&](int g, const std::string& label, const char* tip) {
+            const bool on = tx_kind_sel_ == g;
+            const float w = ImGui::CalcTextSize(label.c_str()).x + st.FramePadding.x * 2 + 6;
+            if (ImGui::Selectable((label + strfmt("###txk%d", g + 1)).c_str(), on, 0, ImVec2(w, 0)) && !on) {
+                tx_kind_sel_ = g;
+                tx_focus_ = -1;
+            }
+            if (tip && ImGui::IsItemHovered()) ImGui::SetTooltip("%s", tip);
+            ImGui::SameLine();
+        };
+        chip(-1, strfmt("%s %d", T("All", "Все"), all), nullptr);
+        for (int g = 0; g < TXK_N; g++)
+            if (cnt[g] || tx_kind_sel_ == g) chip(g, strfmt("%s %d", T(kTxkNames[g][0], kTxkNames[g][1]), cnt[g]), T(kTxkTips[g][0], kTxkTips[g][1]));
+        ImGui::NewLine();
+    }
     if (!tx_msg_.empty()) ImGui::TextDisabled("%s", tx_msg_.c_str());
     if (!tx_import_.notes.empty()) {
         if (ImGui::TreeNode("##notes", "%s", strfmt(T("Rows not taken: %d", "Не взятые строки: %d"), tx_import_.bad + tx_import_.unknown).c_str())) {
@@ -578,7 +703,8 @@ void App::view_all_texts() {
         }
         if (!tx_room_.empty() && r.room != tx_room_) continue;   // 08.11.2026 (S22e): one room's texts
         if (tx_changed_only_ && r.text == r.game && (k >= tx_saved_.size() || r.text == tx_saved_[k])) continue;
-        if (!tx_codes_ && flt.empty() && r.text == r.game && text_codes_only(r.game)) continue;   // 08.11.2026 (S18, D11)
+        if (tx_kind_sel_ >= 0 && (k >= tx_kind_.size() || tx_kind_[k] != tx_kind_sel_)) continue;   // (S148) the kind picked
+        if (tx_kind_sel_ != TXK_VOICED && !tx_codes_ && flt.empty() && r.text == r.game && text_codes_only(r.game)) continue;   // 08.11.2026 (S18, D11)
         if (!flt.empty() && lower_ascii(r.id).find(flt) == std::string::npos && lower_ascii(r.game).find(flt) == std::string::npos &&
             lower_ascii(r.text).find(flt) == std::string::npos)
             continue;

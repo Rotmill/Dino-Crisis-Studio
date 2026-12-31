@@ -1,4 +1,5 @@
 #include "export.h"
+#include "faces.h"
 
 #include <algorithm>
 #include <cmath>
@@ -759,6 +760,8 @@ bool Exporter::export_actor(const Library& lib, int i, const std::vector<int>* o
     write_actor(dir, name, c, a, la.at.f->stem);
     anim_names_ = nullptr;
     write_place_info(dir / u8path(name + ".json"), "actor", {la.key}, la.at, la.also, export_fps(dir, name, o_.model_format));
+    // 25.12.2026 (S191): the contours of an animated face with it (faces.h); motions one by one - once for the folder
+    if (o_.textures && (suffix.empty() || suffix == "_mesh" || !has_face_files(dir))) export_faces(d_, lib, i, dir);
     return true;
 }
 
@@ -839,7 +842,14 @@ bool Exporter::export_texture(const fs::path& rel_dir, const TexCrop& c) {
     std::error_code ec;
     const fs::path dir = src_ / rel_dir;
     fs::create_directories(dir, ec);
-    return write_png(dir / u8path(c.file_name()), c.w(), c.h(), c.rgba.data());
+    // 15.12.2026 (S140, the audit 15.12 Sh3): a PNG already there is kept, as the models' textures (texture_file): your edit left in
+    // the export folder is not written over by the next Export (delete it to export the game's again)
+    const fs::path p = dir / u8path(c.file_name());
+    if (fs::exists(p, ec)) {
+        kept_textures++;
+        return true;
+    }
+    return write_png(p, c.w(), c.h(), c.rgba.data());
 }
 
 void Exporter::export_library(const Library& lib) {

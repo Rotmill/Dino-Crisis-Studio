@@ -22,8 +22,8 @@ EmKind em_kind(const std::string& k) {
                                       "from_export", "export_fnv", "format", "base_made", "removed"};
     for (const char* t : top)
         if (k == t) return EM_TOP;
-    if (k == "groups" || k == "layers") return EM_OBJ;
-    static const char* const list[] = {"pieces", "marks", "smooth", "poly_layers", "two_sided_tex", "one_sided_tex", "orig_cut", "scenes"};
+    if (k == "groups" || k == "layers" || k == "shot_cut") return EM_OBJ;   // (S182) shot_cut, cut, shot_sides - the studio's document only (the file has orig_cut)
+    static const char* const list[] = {"pieces", "marks", "smooth", "poly_layers", "two_sided_tex", "one_sided_tex", "orig_cut", "scenes", "cut", "shot_sides"};
     for (const char* t : list)
         if (k == t) return EM_LIST;
     return EM_WHOLE;
@@ -63,6 +63,8 @@ std::string em_key(const std::string& s, const json& r) {
     if (!r.is_object()) return "#" + r.dump();
     if (em_poly_sec(s)) return em_hex(r, "gp") + (em_poly(r) ? "|" + r["t"].get<std::string>() + "|" + std::to_string(r["i"].get<long long>()) : std::string());
     if (s == "pieces") return em_hex(r, "gp");
+    if (s == "cut" || s == "shot_sides")
+        return (r.contains("shot") ? r["shot"].dump() : std::string()) + "|" + em_hex(r, "gp") + (em_poly(r) ? "|" + r["t"].get<std::string>() + "|" + std::to_string(r["i"].get<long long>()) : std::string());
     if (s == "two_sided_tex" || s == "one_sided_tex") return em_hex(r, "tpage") + "|" + em_hex(r, "clut");
     if (s == "orig_cut") return em_hex(r, "off") + "|" + (r.contains("shot") ? r["shot"].dump() : std::string());
     if (s == "scenes") return r.contains("id") ? r["id"].dump() : std::string();
@@ -83,7 +85,14 @@ json em_key_rec(const std::string& s, const json& r) {
             take("i");
         }
     } else if (s == "pieces") take("gp");
-    else if (s == "two_sided_tex" || s == "one_sided_tex") {
+    else if (s == "cut" || s == "shot_sides") {
+        take("shot");
+        take("gp");
+        if (em_poly(r)) {
+            take("t");
+            take("i");
+        }
+    } else if (s == "two_sided_tex" || s == "one_sided_tex") {
         take("tpage");
         take("clut");
     } else if (s == "orig_cut") {
@@ -472,17 +481,8 @@ bool em_read(const fs::path& f, json& mod, std::string* err) {
 }
 
 bool em_write(const fs::path& f, const json& mod, std::string& err) {
-    std::error_code ec;
-    fs::create_directories(f.parent_path(), ec);
-    const fs::path tmp = fs::path(f).concat(".tmp");
-    if (!write_text(tmp, mod.dump(1) + "\n")) {
-        err = "cannot write " + path_u8(tmp);
-        return false;
-    }
-    fs::rename(tmp, f, ec);
-    if (ec) {
-        err = "cannot rename " + path_u8(tmp) + ": " + ec.message();
-        fs::remove(tmp, ec);
+    if (!write_text(f, mod.dump(1) + "\n", WF_DISK | WF_WHOLE)) {   // (S182) the game reads it: whole or none
+        err = "cannot write " + path_u8(f);
         return false;
     }
     return true;

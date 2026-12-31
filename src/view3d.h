@@ -44,6 +44,20 @@ public:
     // 09.11.2026 (S35): the level's triangles moved where they are (their order and pictures stay): grp - the group (a room) of
     // each triangle of set_level's list by its place there, d - 3 floats a group: its shift from where set_level put it (game mm)
     void level_shift(const std::vector<int>& grp, const std::vector<float>& d);
+    // 25.12.2026 (S193, the player of the lifts: "I must have a choice where to go ... and the segments put in or taken away"): a ride -
+    // set_mesh's triangles moved where their pieces of the room are now, nothing made again (their pictures, their polygons of the light
+    // map and their marks stay). of - each triangle's move by its place in set_mesh's list: its number in mv, -1 - it stands where
+    // set_mesh put it, -2 - not drawn; mv - 12 floats a move: a turn (row-major), then a shift (game mm): p' = R p + T. Empty of - all
+    // of them back. A new set_mesh starts with none. lof, ld - the light of the map goes along: each triangle's number in ld (3 floats:
+    // from where set_mesh put it to the place whose polygon of the map it takes, game mm; -1, none - its own place). more - a triangle
+    // drawn once more by another move (triangle, move): several things made at one place that went apart (ST60C's foam)
+    void set_moves(const std::vector<int>& of, const std::vector<float>& mv, const std::vector<int>& lof = {}, const std::vector<float>& ld = {},
+                   const std::vector<std::pair<int, int>>& more = {});
+    // the light on the way: poly - each triangle's polygon of the map now (a ring put back to its other end takes the light of its
+    // brightest place, as the game), empty - as set_game_light gave them (the caller sets it again after each); live - the lamps' row
+    // where the lamps are now (set_game_light's GameLight::live), empty - it stays. (S194) stands - 1: a triangle that stands while
+    // walls with lamps ride past, the light of its polygon goes after the lamps (the shader's rlFollow; the row's texel 15 + 8 b)
+    void set_move_light(const std::vector<int>& poly, const std::vector<float>& live, const std::vector<uint8_t>& stands = {});
     // 06.11.2026 (player: box select): the triangles (their places in set_mesh's list) the last frame shows in a box of its
     // pixels (from the top left) - drawn again with their numbers: the solid ones and ghosts by depth, see-through ones in
     // front of them; the view's culling and transparent texels as in the picture
@@ -74,6 +88,7 @@ public:
     unsigned gen() const { return gen_; }
     void pose_actor(const std::vector<BoneXf>& bones);     // скелет в текущей позе (родные координаты)
     void set_lines(const std::vector<float>& xyz_rgb);      // накладка: пары точек (x,y,z, r,g,b) в координатах игры
+    void set_lines2(const std::vector<float>& xyz_rgb);     // 25.12.2026 (S193): one more such list over it (a scene's lamps), its own
     // 02.11.2026 (4.2 rest, F11): silhouette outlines over the picture - triangles in game coordinates (mm, Y down, 9 floats a
     // triangle), the line's colour (0-1, alpha its strength) and width (px); where only hidden parts are near, the line is at a
     // third of the strength; a dark rim outside it. Empty - nothing drawn, nothing made; clear() and a new size let them be
@@ -131,10 +146,32 @@ public:
         int nglow = 0;                      // the fixtures (at most 64)
         float gpos[64][4] = {};             // a fixture's place (game mm, Y down), its reach (mm)
         float gcol[64][3] = {};             // its light (x the texel)
+        float amb[3] = {0, 0, 0};           // (S125c) the bake's ambient (x the texel): the light of a back of the map's polygon
+        std::vector<float> live;            // (S182) the room's lamps (relight_live_row: 1024 * 4 floats): the light of a polygon with
+                                            // no patch in the map (what moves, comes or goes), as the game lights it; none - its paint
     };
     void set_game_light(const GameLight& g);
+    // 25.12.2026 (S195): a new set_mesh under the map there already: its triangles' polygons and flags alone (a scene's mesh is made at every tick)
+    void set_game_marks(const std::vector<int>& poly, const std::vector<uint8_t>& flag);
     void set_game_sky(const GameLight& g);   // its moon and fixtures only (the map and the triangles' marks stay)
+    // 14.12.2026 (S129): the textures' emissive areas of the room's look (lights.json "emissive", lights.h TexGlow) - with uGame, a
+    // polygon of the relight map whose texture has them glows there: its texel times their power added to its light (as the game)
+    struct EmArea { uint16_t tpage = 0, clut = 0; float r[4] = {0, 0, 0, 0}; float round = 0, soft = 0, power = 1; };
+    // 14.12.2026 (S137, the player: "only certain lamps should glow"): off - each triangle's (its place in set_mesh's list) areas of
+    // its texture it does not glow with, bit n the n-th of them as the batch takes them (none: every triangle glows with all)
+    void set_emissive(const std::vector<EmArea>& e, const std::vector<uint8_t>* off = nullptr);
+    int emissive_n() const { return (int)em_.size(); }
     bool game_on = false;
+    // 13.12.2026 (S123, the player: "lit, unlit"): game_on and this - each polygon's own colour (its texel as the page has it; no
+    // texture - its vertex colour), no light and no shade
+    bool game_unlit = false;
+    // 14.12.2026 (S130, the player: "my light and the original light shown at once" - his pick: the painted light and my lamps over
+    // it): game_on and this - a polygon of the relight map its painted light (as Original) and over it what the map's light has over
+    // the bake's ambient (the lamps' light, their shadows, the bounces); its back (the side not baked) the painted light alone
+    bool game_paint = false;
+    // 16.12.2026 (S160, the player: "to look only at the maps, the lightmaps only"): game_on and this - every polygon of the room grey
+    // (its texture's see-through texels kept): the relight map's light alone, the painted light where there is none
+    bool game_lmonly = false;
     int game_relit() const { return game_relit_; }   // set_mesh's triangles that take the map
     unsigned mesh_gen() const { return mesh_gen_; }   // counts set_mesh (whose list set_game_light's poly and flag follow)
     // 10.11.2026 (S37k): --pick-at - what the view puts on set_mesh's triangle id: its page, palette, UV, the batch, the mean
@@ -149,6 +186,26 @@ public:
     // 09.11.2026 (S33): the view's turn about its target (yaw 0: from -z of the game, +z up the picture) and its tilt (1.5: from above)
     void set_angles(float yaw, float pitch) { yaw_ = yaw; pitch_ = pitch > 1.5f ? 1.5f : pitch < -1.5f ? -1.5f : pitch; }
     void angles(float& yaw, float& pitch) const { yaw = yaw_; pitch = pitch_; }   // 09.11.2026 (S35: the probe)
+    // 15.12.2026 (S144, the player: "the view I set in the viewport stays, whatever I switch to"): the point it turns about, how
+    // far its eye is, its turn, and the box of what it showed (fit's middle and size) - its owner takes them and puts them back
+    // (ui.cpp build_selection) on what it shows now: the same turn; a thing of about the same size (0.8 .. 1.25 of it: a costume)
+    // - the same point (moved with the box's middle) and distance; another size - its point and distance scaled to it, so a
+    // shotgun after Regina shows as she did
+    struct Cam { float target[3] = {0, 0, 0}, dist = 5, yaw = 0.6f, pitch = 0.35f, center[3] = {0, 0, 0}, radius = 1; };
+    Cam cam() const {
+        Cam c;
+        for (int k = 0; k < 3; k++) { c.target[k] = target_[k]; c.center[k] = center_[k]; }
+        c.dist = dist_; c.yaw = yaw_; c.pitch = pitch_; c.radius = radius_;
+        return c;
+    }
+    void set_cam(const Cam& c) {
+        float s = c.radius > 1e-4f ? radius_ / c.radius : 1.0f;
+        if (s > 0.8f && s < 1.25f) s = 1.0f;
+        for (int k = 0; k < 3; k++) target_[k] = center_[k] + (c.target[k] - c.center[k]) * s;
+        dist_ = c.dist * s < 0.05f ? 0.05f : c.dist * s;
+        yaw_ = c.yaw;
+        pitch_ = c.pitch;
+    }
     void pan(float dx, float dy);
     void zoom(float steps) { dist_ *= powf(0.88f, steps); if (dist_ < 0.05f) dist_ = 0.05f; }
     // лицевая сторона полигонов игры в нашем виде (x, -y, -z) — по часовой (проверено: изнутри комнаты видно стены)
@@ -204,11 +261,15 @@ private:
     // (10.11.2026, S37j: gp - GameLight's polygon number + 65536 x its RL_* flags)
     // (12.11.2026, S45: zb - TriFx::zback, 1 - behind by depth; 09.12.2026, S113: + 2 - TriFx::sn, its corners' normals in n)
     // (13.11.2026, S52: mv, cen - TriFx::mv and its triangle's middle in the view's m: the depth step, dstep)
-    struct Vtx { float p[3]; float uv[2]; uint8_t c[4]; float n[3]; float id = 0; float gp = 0; float zb = 0; float mv[3] = {0, 0, 0}, cen[3] = {0, 0, 0}; };
+    // (14.12.2026, S137: emoff - set_emissive's areas of its texture it does not glow with, bit n the n-th)
+    // (25.12.2026, S193: lm - set_moves: where it was baked, the view's m: its texel of the light map; only while something is moved)
+    struct Vtx { float p[3]; float uv[2]; uint8_t c[4]; float n[3]; float id = 0; float gp = 0; float zb = 0; float mv[3] = {0, 0, 0}, cen[3] = {0, 0, 0}; float emoff = 0; float lm[3] = {0, 0, 0}; };
     // (06.11.2026: back - the reversed copy of a two-sided one, drawn while the view culls; ghost - not drawn, ids_in_box only)
     // (S36: texrule - a back of TriFx::tex_two only, gone under gamecam_cull)
     // (S47: opq - Opaque, MTri::opq: the page's texels 0000 drawn black, uOpq; a picture of mods keeps its own alpha)
-    struct Batch { unsigned tex; int first, count; bool semi; int mode; bool back, ghost, mod = false, texrule = false, opq = false; };   // mod - a picture of mods (no STP)
+    struct Batch { unsigned tex; int first, count; bool semi; int mode; bool back, ghost, mod = false, texrule = false, opq = false;
+                   uint16_t tpage = 0xFFFF, clut = 0; float um[4] = {256, 256, 0, 0}; };   // mod - a picture of mods (no STP); (S129)
+                   // its texture's page and the UV to its texels (a page: x 256; a picture of mods: x its size, + its corner)
     // where a triangle's picture comes from (one per 3 verts_): its page and palette, the game's UV, the decoded page
     struct TriSrc { uint16_t tpage, clut; uint8_t u[3], v[3]; unsigned page; bool semi; int mode; bool back = false, ghost = false, texrule = false, opq = false; };
     bool back_off(const Batch& b) const { return b.back && (!cull || !backs_on() || (b.texrule && gamecam_cull)); }
@@ -223,21 +284,32 @@ private:
     // view's m, then the light); the moon in the view's space
     unsigned lm_tex_ = 0, lm_tab_ = 0, glow_tex_ = 0;
     int game_relit_ = 0, gn_ = 0;
+    int live_row_ = -1;       // 22.12.2026 (S182): the lamps' row under the table of polygons (-1 - none)
+    int game_th_ = 0;         // (S195) the table's rows
+    bool game_map_ = false;   // 14.12.2026 (S139b): set_game_light got a map - the room's relight is live (uRelOn)
     unsigned mesh_gen_ = 0;
     bool gmoon_ = false;
     float gmdir_[3] = {0, 0, 0}, gmcol_[3] = {0, 0, 0};
+    float gamb_[3] = {0, 0, 0};   // (S125c) set_game_light's ambient: the back of a polygon of the map (uGAmb)
+    std::vector<EmArea> em_;      // (S129) set_emissive's areas
+    std::vector<uint8_t> em_off_;   // (S137) and its triangles' areas they do not glow with
+    unsigned em_gen_ = ~0u;          // (S137) the mesh (mesh_gen_) those went into verts_ for
     bool ok_ = false;
     unsigned prog_ = 0, lprog_ = 0, vao_ = 0, vbo_ = 0, lvao_ = 0, lvbo_ = 0;
     unsigned fbo_ = 0, color_ = 0, depth_ = 0;
     int fw_ = 0, fh_ = 0;
     std::vector<Vtx> verts_;
     std::vector<float> lbase_;   // 09.11.2026 (S35): set_level's places of verts_ (the view's metres), for level_shift
+    std::vector<float> mbase_;   // 25.12.2026 (S193): set_mesh's places, normals and middles of verts_ (9 a vertex), for set_moves
+    unsigned mbase_gen_ = 0;     // the mesh (mesh_gen_) they are of; 0 - nothing moved
+    std::vector<std::pair<int, int>> mid_;   // (a triangle's number, its place in tsrc_), in order, for set_moves's more
+    unsigned mid_gen_ = 0;
     std::vector<Batch> batches_;
     std::vector<TriSrc> tsrc_;
     std::vector<ModTex> mods_;
     int mod_tris_ = 0;
     std::map<uint64_t, unsigned> pages_;   // (09.11.2026, S33: a level's pictures - their own keys over 32 bits)
-    std::vector<float> lines_, grid_;
+    std::vector<float> lines_, lines2_, grid_;
     int ntris_ = 0;
     // скелетная модель: исходные данные вершин
     struct SkinV { int vi; int bone; };

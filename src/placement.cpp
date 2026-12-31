@@ -338,8 +338,9 @@ void PlacementCtx::ensure(Disc& d) {
     }
     used45.insert(0);                                   // 0 - "no flag" for the ACTOR op
     // 02.11.2026: the game's enemy_count cheat gives its copies death flags 150 + slot (slots 9..0, banks 4 and 5) and clears
-    // them before each copy: a new enemy with one of them would come back to life
-    for (int b = 150; b <= 159; b++) used45.insert(b);
+    // them before each copy: a new enemy with one of them would come back to life. 14.12.2026 (S133): and 149 - the game's
+    // SP_FLAG, the death flag a command it holds back gets while it runs (the spawn chance, the creature queue)
+    for (int b = 149; b <= 159; b++) used45.insert(b);
     for (auto& f : d.files) {
         if (f.cat != "rooms" || f.stream) continue;
         FileContent c;
@@ -474,6 +475,31 @@ static void item_turn(std::vector<ScriptAtom>& atoms, size_t ia, int sec, const 
     atoms.insert(atoms.begin() + (long)at, add.begin(), add.end());
 }
 
+// 14.12.2026 (S133): what the game's creature queue takes (placement.h kQueueMax)
+bool actor_queueable(const Bytes& b) {
+    return b.size() >= 24 && b[0] == 0x20 && b[2] >= 2 && !(b[5] & 0x80) && le32(&b[16]) != 0 && le32(&b[20]) != 0;
+}
+bool enemy_rec_queueable(const json& e) {
+    if (!e.is_object()) return false;
+    auto num = [&](const char* k) { return e.count(k) && e[k].is_number_integer() ? e[k].get<int64_t>() : (int64_t)0; };
+    auto hex = [&](const char* k) -> uint32_t {
+        if (!e.count(k)) return 0;
+        if (e[k].is_string()) return (uint32_t)strtoul(e[k].get<std::string>().c_str(), nullptr, 16);
+        return e[k].is_number_integer() ? (uint32_t)e[k].get<int64_t>() : 0u;
+    };
+    const bool op20 = !e.count("op") || !e["op"].is_string() || e["op"].get<std::string>() == "20";
+    return num("kind") >= 2 && !((op20 ? num("ai") : 0) & 0x80) && hex("model") != 0 && hex("motions") != 0;
+}
+int enemy_clip_queueable(const json& c) {
+    if (!c.is_object()) return 0;
+    if (c.count("group") && c["group"].is_array()) {
+        int n = 0;
+        for (auto& g : c["group"]) n += g.is_object() && g.count("rec") && enemy_rec_queueable(g["rec"]);
+        return n;
+    }
+    return c.count("rec") && enemy_rec_queueable(c["rec"]) ? 1 : 0;
+}
+
 bool room_placement_structure(const json& j, const char* what, std::vector<ScriptAtom>& atoms, PlacementCtx& ctx,
                               std::vector<std::string>& notes, std::string& err) {
     const std::string w = what;
@@ -526,13 +552,13 @@ bool room_placement_structure(const json& j, const char* what, std::vector<Scrip
         };
         std::map<uint32_t, int> added_after;   // образец → сколько копий уже встало за ним
         int added_entry = 0;                   // 06.10.2026: сколько уже встало в начало кода входа
-        int ei = -1;                           // 01.11.2026: the index of e in the array (ctx.new_slots)
-        for (auto& e : arr) {
-            ei++;
-            if (!e.count("copy_of") || e.count("offset")) continue;
+        int queued = 0;                        // 14.12.2026 (S133): the new enemies in the creature queue (slot 10 and up)
+        // 14.12.2026 (S133): a new record's bytes - its model's (or a new one's from nothing) with its fields (scratch: from nothing;
+        // src: the model's offset); made once to see what the creature queue takes, then again to be put
+        auto make = [&](const json& e, ScriptAtom& a, bool& scratch, uint32_t& src) {
             // 01.11.2026 (player: "add anything there is in the game"): copy_of -1 - a new ACTOR record from nothing (a room without
             // an enemy record to copy); its fields give all its bytes, as they give those of a copy turned into op 20 below
-            const bool scratch = e["copy_of"].is_number_integer() && e["copy_of"].get<int64_t>() < 0;
+            scratch = e["copy_of"].is_number_integer() && e["copy_of"].get<int64_t>() < 0;
             // 01.11.2026 (STUDIO_REVIEW_1101 4.1): a new item from nothing - the bytes of the disc's common box item (its model is
             // in every room's memory), the fields give the rest; another model would point into the memory of its own room
             if (scratch && w != "enemies") {
@@ -545,11 +571,11 @@ bool room_placement_structure(const json& j, const char* what, std::vector<Scrip
                 if ((grp & 0x1FFFFFu) != 0x180000u)
                     throw std::runtime_error("a new item (copy_of -1) has the model of the common box: \"model_group\" 80180000");
             }
-            const uint32_t src = scratch ? 0 : e["copy_of"].get<uint32_t>();
+            src = scratch ? 0 : e["copy_of"].get<uint32_t>();
             auto mi = models.find(src);
             if (!scratch && (mi == models.end() || (w == "enemies" ? !is_enemy(mi->second) : !is_item(mi->second))))
                 throw std::runtime_error(strfmt("copy_of %u: no such %s in the script", src, w == "enemies" ? "enemy" : "item"));
-            ScriptAtom a;
+            a = ScriptAtom();
             a.kind = ScriptAtom::OP;
             if (scratch && w == "items") {
                 a.b = ctx.core_item;
@@ -573,12 +599,63 @@ bool room_placement_structure(const json& j, const char* what, std::vector<Scrip
                 if (p[0] == 0x20) fields_in(e, p, kOp20, NF(kOp20));
                 else if (p[0] == 0x59) fields_in(e, p, kOp59, NF(kOp59));
                 else { fields_in(e, p, kOp5B, NF(kOp5B)); put16(p + 0x22, 0); put16(p + 0x2A, 0); }
+            }
+        };
+        // 14.12.2026 (S133, the player: "yes, do the queue"): a room has 10 actor slots; dinosaurs added over them wait in the
+        // game's creature queue (placement.h kQueueMax). The new records without a slot of their own take the room's free slots
+        // while they all fit (their bytes as before); when they do not, every new one the queue takes (actor_queueable) goes into
+        // it in their order (slots 10..) and the rest take the free slots: a new dinosaur placed in a slot would hold it on every
+        // entry (the script places it), the queue would never get that slot once it is killed
+        std::set<int> taken = slots;   // the slots the room's records hold, and those the new records give
+        std::vector<char> qable(arr.size(), 0);
+        bool over = false;
+        if (w == "enemies") {
+            ctx.q_free = ctx.q_dino = ctx.q_ppl = 0;
+            int k = -1;
+            for (auto& e : arr) {
+                k++;
+                if (!e.count("copy_of") || e.count("offset")) continue;
+                ScriptAtom a;
+                bool scratch = false;
+                uint32_t src = 0;
+                make(e, a, scratch, src);
+                qable[k] = actor_queueable(a.b);
+                if (e.count("slot")) taken.insert(a.b[1]);
+                else (qable[k] ? ctx.q_dino : ctx.q_ppl)++;
+            }
+            for (int s = 0; s < 10; s++) ctx.q_free += !taken.count(s);
+            over = ctx.q_dino + ctx.q_ppl > ctx.q_free;
+        }
+        int ei = -1;                           // 01.11.2026: the index of e in the array (ctx.new_slots)
+        for (auto& e : arr) {
+            ei++;
+            if (!e.count("copy_of") || e.count("offset")) continue;
+            ScriptAtom a;
+            bool scratch = false;
+            uint32_t src = 0;
+            make(e, a, scratch, src);
+            auto mi = models.find(src);
+            uint8_t* p = a.b.data();
+            if (w == "enemies") {
                 if (!e.count("slot")) {
-                    const int s = first_free(slots, 0, 9);
-                    if (s < 0) throw std::runtime_error("no free actor slot: a room has 10 (0..9)");
+                    int s;
+                    if (over && qable[ei]) {
+                        s = first_free(taken, 10, 10 + kQueueMax - 1);
+                        if (s < 0) throw std::runtime_error(strfmt("the creature queue is full: a room takes %d dinosaurs over its 10 actor slots", kQueueMax));
+                    } else {
+                        s = first_free(taken, 0, 9);
+                        if (s < 0)
+                            throw std::runtime_error(over ? "no free actor slot: a room has 10 (0..9); the dinosaurs added over them wait in the "
+                                                            "creature queue, a person or a scene's actor needs a slot"
+                                                          : "no free actor slot: a room has 10 (0..9)");
+                    }
                     p[1] = (uint8_t)s;
-                }
+                } else if (p[1] >= 10 && !qable[ei])
+                    throw std::runtime_error(strfmt("slot %d: only a dinosaur (not a person or a scene's actor; a model and motions) waits in "
+                                                    "the creature queue over the 10 actor slots", p[1]));
+                taken.insert(p[1]);
                 slots.insert(p[1]);
+                queued += p[1] >= 10;
                 if (ctx.new_slots) ctx.new_slots->push_back({ei, p[1]});
                 // 06.10.2026: one-time like the game's own enemies - a free death flag (banks 4/5) unless one is given
                 if (p[0] == 0x20 && p[4] == 0) {
@@ -589,8 +666,9 @@ bool room_placement_structure(const json& j, const char* what, std::vector<Scrip
                     p[4] = (uint8_t)bit;
                 }
                 if (p[0] == 0x20) ctx.used45.insert(p[4]);
-                if (scratch) notes.push_back(strfmt("enemy added: a new record, kind %d, slot %d, death flag %d", p[2], p[1], p[4]));
-                else notes.push_back(strfmt("enemy added: copy of the record at %u, slot %d, death flag %d", src, p[1], p[0] == 0x20 ? p[4] : 0));
+                const std::string at = p[1] >= 10 ? strfmt("in the queue (%d)", p[1]) : strfmt("slot %d", p[1]);
+                if (scratch) notes.push_back(strfmt("enemy added: a new record, kind %d, %s, death flag %d", p[2], at.c_str(), p[4]));
+                else notes.push_back(strfmt("enemy added: copy of the record at %u, %s, death flag %d", src, at.c_str(), p[0] == 0x20 ? p[4] : 0));
             } else {
                 uint8_t* rec = p + 4;
                 if (e.count("zone")) quad_in(e["zone"], rec);
@@ -645,6 +723,14 @@ bool room_placement_structure(const json& j, const char* what, std::vector<Scrip
             }
         }
         if (added_entry) notes.push_back(strfmt("%d new record(s) at the start of the room's entry code", added_entry));
+        if (queued)
+            notes.push_back(strfmt("%d added dinosaur(s) wait in the creature queue over the room's 10 actor slots: only a game with the "
+                                   "creature queue lets them in (not Dino Crisis ME 1.08 or older)", queued));
+        if (w == "enemies") {   // 14.12.2026 (S133): the game's queue takes 64 a visit, the rest would never come
+            int nq = 0;
+            for (auto& a : atoms) nq += a.kind == ScriptAtom::OP && a.b.size() >= 24 && a.b[0] == 0x20 && a.b[1] >= 10;
+            if (nq > kQueueMax) throw std::runtime_error(strfmt("%d creatures in the queue: the game takes %d a visit", nq, kQueueMax));
+        }
     } catch (const std::exception& ex) {
         err = ex.what();
         return false;
@@ -772,6 +858,23 @@ int key_item_of_bit(int bit) {
         if (le16(r) == 1 && r[2] == bit && !item_name(i).empty()) return i;
     }
     return -1;
+}
+
+void item_text_roles(std::vector<uint8_t>& role) {
+    role.clear();
+    const ExeImage& x = exe();
+    if (!x.ok()) return;
+    for (int i = 0; i < 0x70; i++) {
+        const uint8_t* r = x.ptr(0x800A576Cu + 12u * i);
+        if (!r) break;
+        for (int k = 0; k < 3; k++) {   // name_text, short_text, description_text
+            const int t = (int)le16(r + 4 + 2 * k);
+            if (t >= 4096) continue;
+            if (t >= (int)role.size()) role.resize((size_t)t + 1, 0);
+            const uint8_t v = k == 0 ? 1 : 2;
+            if (!role[(size_t)t] || v < role[(size_t)t]) role[(size_t)t] = v;
+        }
+    }
 }
 
 int item_group(int id) {

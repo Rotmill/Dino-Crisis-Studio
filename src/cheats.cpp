@@ -113,6 +113,23 @@ static void take_text(CheatsFile& c, const Bytes& b, bool exists) {
         const int i = key_index(k);
         if (i >= 0 && !c.dirty[i]) c.v[i] = cheats_clamp(i, (float)atof(val.c_str()), false);
     }
+    if (c.mode) c.v[CHEAT_ON] = 1.0f;   // 13.12.2026 (S124): a mode's settings are on whatever the player's cheat.on is
+}
+
+// 13.12.2026 (S124, MODES_SPEC 4): a game mode's mode.cfg - read as the game's file is, the game's caps (cheats_open) kept
+void cheats_open_mode(CheatsFile& c, const fs::path& file) {
+    for (int i = 0; i < CHEAT_COUNT; i++) {
+        c.v[i] = g_cheat_defs[i].def;
+        c.dirty[i] = false;
+    }
+    c.mode = true;
+    c.path = file;
+    c.exists = false;
+    c.version = 0;
+    c.lines.clear();
+    c.disk.clear();
+    cheats_load(c);
+    c.v[CHEAT_ON] = 1.0f;
 }
 
 bool cheats_load(CheatsFile& c) {
@@ -153,6 +170,10 @@ std::string cheats_text(const CheatsFile& c) {
         const std::string k = line_key(l);
         if (k == "version") continue;
         const int i = key_index(k);
+        if (c.mode && i >= 0 && (i == CHEAT_ON || c.v[i] == g_cheat_defs[i].def)) {   // (S124) mode.cfg: only what the mode changes
+            done[i] = true;
+            continue;
+        }
         if (i < 0 || !c.dirty[i]) {
             out += l + "\r\n";   // not the studio's, or not changed here: as it was
             if (i >= 0) done[i] = true;
@@ -163,7 +184,7 @@ std::string cheats_text(const CheatsFile& c) {
         out += k + "=" + num4(c.v[i]) + "\r\n";
     }
     for (int i = 0; i < CHEAT_COUNT; i++)
-        if (!done[i]) out += std::string(g_cheat_defs[i].key) + "=" + num4(c.v[i]) + "\r\n";
+        if (!done[i] && !(c.mode && (i == CHEAT_ON || c.v[i] == g_cheat_defs[i].def))) out += std::string(g_cheat_defs[i].key) + "=" + num4(c.v[i]) + "\r\n";
     return out;
 }
 
@@ -218,8 +239,8 @@ bool cheats_save(CheatsFile& c, std::string& err) {
 }
 
 bool cheats_poll(CheatsFile& c) {
-    if (c.game.empty()) return false;
-    if (cfg_dir(c.game) != c.path.parent_path()) {   // the data folder came or went: the file is elsewhere now
+    if (c.game.empty() && !c.mode) return false;
+    if (!c.mode && cfg_dir(c.game) != c.path.parent_path()) {   // the data folder came or went: the file is elsewhere now
         cheats_open(c, c.game);
         return true;
     }
@@ -249,17 +270,100 @@ float cheats_clamp(int i, float v, bool snap) {
 
 bool cheats_changed(const CheatsFile& c, int i) { return std::fabs(c.v[i] - g_cheat_defs[i].def) > 1e-4f; }
 
+// 14.12.2026 (S131, the game's CHEATS tab since 02.11 night - main.cpp opt_chz_*: the getters show the end while its key is on, the
+// setters past the cut set the key alone, before it the row's value and the key off): see cheats.h CheatEdge
+static const CheatEdge kEdges[] = {
+    {CHEAT_DMG_TAKEN, CHEAT_HEALTH, 2, false, 0, 5, "No damage", "Без урона"},
+    {CHEAT_REGEN, CHEAT_HEALTH, 1, true, 10.5f, 10.25f, "Always full", "Всегда полное"},
+    {CHEAT_PICKUP, CHEAT_INF_AMMO, 1, false, 0, 12.5f, "Infinite", "Бесконечно"},
+    {CHEAT_ENEMY_HP, CHEAT_ONE_HIT, 1, false, 0, 5, "One hit", "С одного попадания"},
+    {CHEAT_ENEMY_SPEED, CHEAT_FREEZE, 1, false, 0, 5, "Frozen", "Неподвижны"},
+};
+
+const CheatEdge* cheats_edge(int row) {
+    for (const CheatEdge& e : kEdges)
+        if (e.row == row) return &e;
+    return nullptr;
+}
+
+// a finer row (CHEAT_MORE) from 0: at 0 the lower end of the row it multiplies, for its kind (Damage from raptors 0 - No damage,
+// Handgun bullets 0 - Infinite, Raptor health 0 - One hit: the game's rows)
+static const CheatEdge* own_end(int row) {
+    const CheatDef& d = g_cheat_defs[row];
+    if (!(d.flags & CHEAT_MORE) || d.type != CHEAT_SLIDER || d.lo > 0) return nullptr;
+    int n = 0;
+    while (n < CHEAT_COUNT && g_cheat_order[n] != row) n++;
+    if (n == CHEAT_COUNT) return nullptr;
+    while (--n >= 0 && (g_cheat_defs[g_cheat_order[n]].flags & CHEAT_MORE)) {
+    }
+    const CheatEdge* e = n >= 0 ? cheats_edge(g_cheat_order[n]) : nullptr;
+    return e && !e->hi ? e : nullptr;
+}
+
+static bool at_key(const CheatsFile& c, const CheatEdge& e) { return std::lround(c.v[e.key]) == std::lround(e.on); }
+
+bool cheats_at_end(const CheatsFile& c, int row) {
+    if (const CheatEdge* e = cheats_edge(row)) return at_key(c, *e);
+    return own_end(row) && c.v[row] <= g_cheat_defs[row].lo + 1e-4f;
+}
+
+int cheats_row_key(const CheatsFile& c, int row) {
+    const CheatEdge* e = cheats_edge(row);
+    return e && at_key(c, *e) ? e->key : row;
+}
+
+float cheats_row_value(const CheatsFile& c, int row) {
+    const CheatEdge* e = cheats_edge(row);
+    return e && at_key(c, *e) ? e->at : c.v[row];
+}
+
+std::string cheats_row_text(const CheatsFile& c, int row, bool ru) {
+    const CheatEdge* e = cheats_edge(row);
+    if (e && at_key(c, *e)) return ru ? e->ru : e->en;
+    return cheats_value_text(row, c.v[row], ru);
+}
+
+bool cheats_row_changed(const CheatsFile& c, int row) {
+    const CheatEdge* e = cheats_edge(row);
+    return cheats_changed(c, row) || (e && at_key(c, *e));
+}
+
+int cheats_row_overrider(const CheatsFile& c, int row) {
+    const int o = cheats_overrider(c, row);
+    const CheatEdge* e = cheats_edge(row);
+    return e && o == e->key && at_key(c, *e) ? -1 : o;   // at its own end: that end is the row's value, nothing overrides it
+}
+
+int cheats_end_row(const CheatsFile& c, int key) {
+    for (const CheatEdge& e : kEdges)
+        if (e.key == key && at_key(c, e)) return e.row;
+    return -1;
+}
+
+std::vector<std::pair<int, float>> cheats_row_writes(const CheatsFile& c, int row, float v) {
+    const CheatEdge* e = cheats_edge(row);
+    if (!e) return {{row, v}};
+    if (e->hi ? v > e->cut : v < e->cut) return {{e->key, e->on}};   // the end: the key alone, the row's own value kept
+    std::vector<std::pair<int, float>> w;
+    if (at_key(c, *e)) w.push_back({e->key, 0.0f});
+    w.push_back({row, v});
+    return w;
+}
+
+// (S131) the window's rows: an end of a row counts as that row, the key of an end has no count of its own
 int cheats_on_count(const CheatsFile& c) {
     int n = 0;
     for (int i = 0; i < CHEAT_COUNT; i++)
-        if (i != CHEAT_ON && !(g_cheat_defs[i].flags & CHEAT_HIDDEN) && cheats_changed(c, i)) n++;
+        if (i != CHEAT_ON && !(g_cheat_defs[i].flags & (CHEAT_HIDDEN | CHEAT_EDGE)) && cheats_row_changed(c, i)) n++;
     return n;
 }
 
 int cheats_live_count(const CheatsFile& c) {
     int n = 0;
     for (int i = 0; i < CHEAT_COUNT; i++)
-        if (i != CHEAT_ON && !(g_cheat_defs[i].flags & CHEAT_HIDDEN) && cheats_changed(c, i) && c.have_caps && c.caps[i]) n++;
+        if (i != CHEAT_ON && !(g_cheat_defs[i].flags & (CHEAT_HIDDEN | CHEAT_EDGE)) && cheats_row_changed(c, i) && c.have_caps &&
+            c.caps[cheats_row_key(c, i)])
+            n++;
     return n;
 }
 
@@ -306,11 +410,13 @@ std::string cheats_num(float v) {
 static const int kFireOldOn = 5;   // the factor of 1: the game's DC_CHEAT_RAPID_FIRE_X by default
 int cheats_choice(int i, float v) {
     const int n = (int)std::lround(v);
+    if (i == CHEAT_ALL_WEAPONS) return n == 1 ? 2 : n == 2 ? 1 : n;   // 14.12.2026 (S131): the game's order Off, Best only, All - 1 All, 2 Best only
     if (i != CHEAT_RAPID_FIRE) return n;
     return n <= 0 ? 0 : (n == 1 ? kFireOldOn : n) - 1;
 }
 
 float cheats_choice_value(int i, int k) {
+    if (i == CHEAT_ALL_WEAPONS) return (float)(k == 1 ? 2 : k == 2 ? 1 : k);   // (S131) the game's numbers in its order of choices
     if (i != CHEAT_RAPID_FIRE) return (float)k;
     return k <= 0 ? 0.0f : (float)(k + 1);
 }
@@ -322,6 +428,16 @@ std::string cheats_value_text(int i, float v, bool ru) {
         const char** ch = ru ? d.choices_ru : d.choices_en;
         const int k = cheats_choice(i, v);
         return k >= 0 && k < choice_count(ch) ? std::string(ch[k]) : cheats_num(v);
+    }
+    const CheatEdge* oe = own_end(i);   // 14.12.2026 (S131): a finer row at 0 - its kind's end (No damage, Infinite, One hit)
+    if (oe && v <= d.lo + 1e-4f) return ru ? oe->ru : oe->en;
+    if (d.pct < 0) {   // (S131) a multiplier, as the game's -0.01: 150 - x1.5 (3 decimals: a typed 137.5 - x1.375)
+        char b[48];
+        snprintf(b, sizeof b, "%.3f", (double)v * -(double)d.pct);
+        std::string s = b;
+        while (s.size() > 1 && s.back() == '0') s.pop_back();
+        if (s.back() == '.') s.pop_back();
+        return "x" + s;
     }
     if (d.pct > 0) return cheats_num(v * d.pct) + (ru ? " %" : "%");
     const char* u = ru ? d.unit_ru : d.unit_en;
@@ -362,6 +478,19 @@ bool cheats_parse(int i, const std::string& s0, float& v) {
                 v = cheats_choice_value(i, k);   // 06.12.2026 (S107): Fire speed's x7 is 7
                 return true;
             }
+    const CheatEdge* oe = own_end(i);   // 14.12.2026 (S131): a finer row's end by its name ("No damage" - 0)
+    if (oe && (n == norm(oe->en) || n == norm(oe->ru))) {
+        v = d.lo;
+        return true;
+    }
+    if (d.pct < 0 && !s.empty() && (s[0] == 'x' || s[0] == 'X')) {   // (S131) a multiplier as shown: "x1.5" - 150
+        const std::string m = trim(s.substr(1));
+        char* end = nullptr;
+        const double x = strtod(m.c_str(), &end);
+        if (m.empty() || end == m.c_str() || *end || !std::isfinite(x)) return false;
+        v = (float)(x / -(double)d.pct);
+        return true;
+    }
     if (!s.empty() && s.back() == '%') s = trim(s.substr(0, s.size() - 1));   // a percent slider: "35%"
     if (s.empty()) return false;
     char* end = nullptr;
@@ -425,6 +554,14 @@ int preset_part(const std::string& key) {
     return PRESET_SETTINGS;
 }
 
+// (S126, MODES_SPEC 4) the keys of dc_user.cfg the game and all its modes share: never in a mode's file (cheats.h)
+bool preset_common_key(const std::string& key) {
+    static const char* const kCommon[] = {"ui.lang", "scr.mode", "scr.res", "ra.notify", "gfx.autolow", "cheats.preset"};
+    for (const char* k : kCommon)
+        if (key == k) return true;
+    return false;
+}
+
 std::vector<std::string> presets_list(const fs::path& dir) {
     std::vector<std::string> out;
     std::error_code ec;
@@ -476,12 +613,19 @@ bool preset_take(const CheatsFile& c, int parts, CheatPreset& p, std::string& er
     }
     if (parts & (PRESET_SETTINGS | PRESET_CONTROLS)) {
         Bytes b;
-        const int r = read_cfg(cheats_user_cfg(c), b);
+        const fs::path src = c.mode ? c.path : cheats_user_cfg(c);   // (S126) a mode: the settings lines of its own file
+        const int r = read_cfg(src, b);
         if (r < 0) {
-            err = "dc_user.cfg is busy (another program has it open)";
+            err = path_u8(src.filename()) + " is busy (another program has it open)";
             return false;
         }
-        if (r > 0) cfg_take(split_lines(b), parts & (PRESET_SETTINGS | PRESET_CONTROLS), p);   // none: the game not started yet
+        // none: the game not started yet (a mode: no settings of its own yet); a mode has no controls
+        if (r > 0) cfg_take(split_lines(b), parts & (c.mode ? PRESET_SETTINGS : PRESET_SETTINGS | PRESET_CONTROLS), p);
+        if (c.mode) {   // (S126) the settings all modes share are the player's: never a mode's
+            p.settings.erase(std::remove_if(p.settings.begin(), p.settings.end(), [](const auto& kv) { return preset_common_key(kv.first); }),
+                             p.settings.end());
+            if (p.settings.empty()) p.parts &= ~PRESET_SETTINGS;
+        }
     }
     return true;
 }
@@ -624,6 +768,26 @@ bool preset_apply_cfg(const fs::path& cfg, const CheatPreset& p, int parts, int&
         if (i + 1 < ls.size() || end_nl) t += crlf ? "\r\n" : "\n";
     }
     return put_file(cfg, t, err);
+}
+
+// (S126) see cheats.h
+bool preset_apply_mode(const fs::path& cfg, const CheatPreset& p, int& changed, int& skipped, std::string& err) {
+    changed = skipped = 0;
+    CheatPreset q;
+    for (const auto& kv : p.settings) {
+        if (preset_common_key(kv.first)) skipped++;
+        else if (preset_part(kv.first) == PRESET_SETTINGS) q.settings.push_back(kv);
+    }
+    if (q.settings.empty()) return true;
+    q.parts = PRESET_SETTINGS;
+    Bytes b;
+    const int r = read_cfg(cfg, b);
+    if (r < 0) {
+        err = path_u8(cfg.filename()) + " is busy (another program has it open)";
+        return false;
+    }
+    if ((r == 0 || b.empty()) && !put_file(cfg, "version=1\r\n", err)) return false;   // the format of dc_cheats.cfg: its version line first
+    return preset_apply_cfg(cfg, q, PRESET_SETTINGS, changed, err);
 }
 
 bool game_running_in(const fs::path& dir) {

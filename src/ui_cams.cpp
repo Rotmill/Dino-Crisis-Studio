@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 
 #include "i18n.h"
@@ -354,59 +355,15 @@ int cam_kind(const uint8_t* p) {
     case 3: return CAMK_FOLLOW;                                         // the eye at +44, looking at her
     case 4: case 31: return CAMK_TURN;                                  // turning about the point at +44 to look at her
     case 8: case 9: case 17: case 18: return CAMK_RAIL;                 // eye and target sliding after her
-    case 7: case 26: case 36: return CAMK_UNKNOWN;                      // not decoded (ST201, ST202, ST613)
+    case 26: case 36: return CAMK_RAIL;                                 // (S205) its eye along a line (ST201, ST202); the chase's, ahead of her (ST613)
+    case 7: return CAMK_UNKNOWN;                                        // behind her back: no record of the disc is one
     default: return p[0] <= 36 ? CAMK_HOLD : CAMK_UNKNOWN;              // the view she came in with (10, 11, 19-21, 32, 33: moved
     }                                                                   // as she moves; the empty handlers: as it is)
 }
 
-bool cam_eval(const uint8_t* p, const float R[3], float e[3], float t[3]) {
-    auto r = [&](int o) { return (float)s16(p + o); };
-    // (4, 31) the target the point at +44, the eye k away on her far side, `pitch` up (the game: RotMatrix(pitch, ratan2 + 2048)
-    // times (0, 0, k), added to the point)
-    auto turn = [&](float k, float pitch) {
-        get3(p, 44, t);
-        const float yaw = atan2f(R[0] - t[0], R[2] - t[2]) + 3.14159265f;
-        e[0] = t[0] + k * sinf(yaw) * cosf(pitch);
-        e[1] = t[1] - k * sinf(pitch);
-        e[2] = t[2] + k * cosf(yaw) * cosf(pitch);
-    };
-    switch (p[0]) {
-    case 1: case 34: case 35:   // 0x80027C00, 0x800289A0, 0x800289D4
-        get3(p, 44, t);
-        get3(p, 52, e);
-        break;
-    case 3:   // 0x80027C24: the eye fixed, the target her, r(52) over her feet
-        get3(p, 44, e);
-        t[0] = R[0], t[1] = R[1] - r(52), t[2] = R[2];
-        break;
-    case 4:   // 0x80027C78: up by ratan2(-r(54), r(52) read unsigned), the eye -r(52) away (a halfword)
-        turn((float)(int16_t)(uint16_t)(-(int)s16(p + 52)), atan2f(-r(54), (float)(uint16_t)s16(p + 52)));
-        break;
-    case 31: {   // 0x800287AC: up by ratan2(r(54), her distance from the point), the eye r(52) away
-        const float dx = R[0] - r(44), dy = R[1] - r(46), dz = R[2] - r(48);
-        turn(r(52), atan2f(r(54), sqrtf(dx * dx + dy * dy + dz * dz)));
-        break;
-    }
-    case 8: case 9: {   // 0x80027E60 (x fixed at r(44)), 0x80027F4C (z fixed): the target her, r(50) up; the eye r(46) away at
-        // the angle r(48), r(52) over the target
-        t[0] = p[0] == 8 ? r(44) : R[0], t[1] = R[1] - r(50), t[2] = p[0] == 8 ? R[2] : r(44);
-        const float a = s16(p + 48) * 6.2831853f / 4096.0f;
-        e[0] = t[0] + r(46) * sinf(a), e[1] = t[1] - r(52), e[2] = t[2] - r(46) * cosf(a);
-        break;
-    }
-    case 17: case 18: {   // 0x800281A0 (the eye's x fixed at r(44)), 0x80028294 (its z): r(46) to one side of her, as r(48)
-        t[0] = R[0], t[1] = R[1] - r(50), t[2] = R[2];
-        const int a = s16(p + 48) & 0xFFF;
-        e[1] = t[1] - r(52);
-        if (p[0] == 17) e[0] = r(44), e[2] = R[2] + (a >= 1025 && a <= 3071 ? r(46) : -r(46));
-        else e[0] = R[0] + ((a & 0x800) ? r(46) : -r(46)), e[2] = r(44);
-        break;
-    }
-    default: return false;
-    }
-    const float dx = e[0] - t[0], dy = e[1] - t[1], dz = e[2] - t[2];
-    return dx * dx + dy * dy + dz * dz >= 1;   // an eye on its target looks nowhere
-}
+// 15.12.2026 (S143): the run of a room's script places a moving room camera with them too (after Regina where the run has her) -
+// moved into room_vm.cpp as they were (vm_cam_eval)
+bool cam_eval(const uint8_t* p, const float R[3], float e[3], float t[3], int* end) { return vm_cam_eval(p, R, e, t, end); }
 
 // a holding camera (0x80028038 and on): the view kept, the target and the eye moved by her step on these axes
 void cam_hold_move(const uint8_t* p, const float d[3], float e[3], float t[3]) {
@@ -416,8 +373,8 @@ void cam_hold_move(const uint8_t* p, const float d[3], float e[3], float t[3]) {
     case 11: mt = me = 3; break;
     case 19: mt = 7, me = 6; break;
     case 20: mt = 7, me = 3; break;
-    case 32: mt = 6; break;
-    case 33: mt = 3; break;
+    case 32: case 34: mt = 6; break;   // (S205) 34 and 35 come on at their record's place, then hold as 32 and 33 (0x800289A0, 0x800289D4)
+    case 33: case 35: mt = 3; break;
     default: break;   // 21 and the empty handlers: as it is
     }
     for (int k = 0; k < 3; k++) {
@@ -556,7 +513,7 @@ void App::game_cam_look(const GameCam& g) {
 // it with Regina at R - a fixed one as it is, the following, turning and sliding ones after her, a holding one with the view of the
 // camera she comes in from (its view's source in game_cams, where she comes in from that zone), moved by her step from there.
 // R null: where its view of game_cams shows her (the middle of its zones on the floor; at - that spot)
-bool App::room_cam_at(const FileContent& c, int r, const float* R, float e[3], float t[3], float* at) {
+bool App::room_cam_at(const FileContent& c, int r, const float* R, float e[3], float t[3], float* at, int* end) {
     const std::vector<CameraRec> cams = cams_now(c);
     if (r < 0 || r >= (int)cams.size()) return false;
     const uint8_t* p = cams[r].raw;
@@ -574,7 +531,7 @@ bool App::room_cam_at(const FileContent& c, int r, const float* R, float e[3], f
         return true;
     }
     if (at) memcpy(at, R, 3 * sizeof(float));
-    if (cam_eval(p, R, e, t)) return true;
+    if (cam_eval(p, R, e, t, end)) return true;
     if (cam_kind(p) != CAMK_HOLD || !v || v->src_rec < 0 || v->src_rec >= (int)cams.size()) return false;
     const float in[3] = {std::clamp((v->src_b[0] + v->src_b[2]) / 2, v->b[0], v->b[2]), R[1],
                          std::clamp((v->src_b[1] + v->src_b[3]) / 2, v->b[1], v->b[3])};
@@ -624,6 +581,7 @@ void App::cam_play_set(Loaded& L, int r, bool on) {
     cam_play_f_ = L.c.file;
     cam_play_s_ = -1;   // from where she is
     cam_play_dir_ = 1;
+    cams_reg_end_ = 0;
 }
 
 bool App::cam_play_step(Loaded& L, const FileContent& c) {
@@ -664,7 +622,7 @@ bool App::cam_play_step(Loaded& L, const FileContent& c) {
     float o[3] = {R[0], R[1] - 600, R[2]}, d[3] = {0, 1, 0}, h[3];
     if (floor_hit(c.room, o, d, h)) R[1] = h[1];
     float E[3], T[3];
-    if (!room_cam_at(c, r, R, E, T)) {
+    if (!room_cam_at(c, r, R, E, T, nullptr, &cams_reg_end_)) {
         cam_play_ = false;
         return false;
     }
@@ -674,9 +632,8 @@ bool App::cam_play_step(Loaded& L, const FileContent& c) {
     cams_reg_f_ = c.file;
     cams_reg_rec_ = cams_reg_cam_rec_ = r;
     cams_reg_sub_ = p[2];
-    memcpy(cams_reg_cam_, E, sizeof E);
-    memcpy(cams_reg_cam_ + 3, T, sizeof T);
-    cams_reg_cam_ok_ = true;
+    memset(cams_reg_off_, 0, sizeof cams_reg_off_);
+    cams_reg_put(E, T);
     cams_regina_look();
     cams_walk_go_ = 1;   // her model walks
     cams_walk_run_ = false;
@@ -689,27 +646,34 @@ void App::cams_load(Loaded& L) {
     const auto& rc = L.c.room.cameras;
     E.cams_orig.resize(rc.size() * kRec);
     for (size_t i = 0; i < rc.size(); i++) memcpy(&E.cams_orig[i * kRec], rc[i].raw, kRec);
+    // a cameras.json (saved here or written by hand): its records as the build makes them
+    auto lay = [&](const fs::path& p, Bytes& out) {
+        std::error_code ec;
+        if (p.empty() || !fs::is_regular_file(p, ec)) return true;
+        json j;
+        if (!read_json(p, j) || !j.is_object() || !j.count("cameras") || !j["cameras"].is_array()) return false;
+        try {
+            Bytes b;
+            for (auto& x : j["cameras"]) {
+                const Bytes r = camera_rec_from_json(x);
+                b.insert(b.end(), r.begin(), r.end());
+            }
+            out = std::move(b);
+        } catch (...) { return false; }   // not readable: the game's (Convert all says what is wrong with it)
+        return true;
+    };
+    lay(room_under_file(*L.c.file, "cameras.json"), E.cams_orig);   // 13.12.2026 (S124): a game mode - the game's under it
     E.cams = E.cams_orig;
-    // a cameras.json of the work folder (saved here or written by hand): its records as the build makes them
-    json j;
-    if (!read_json(room_mods_dir(*L.c.file) / "cameras.json", j) || !j.count("cameras") || !j["cameras"].is_array()) return;
-    try {
-        Bytes b;
-        for (auto& x : j["cameras"]) {
-            const Bytes r = camera_rec_from_json(x);
-            b.insert(b.end(), r.begin(), r.end());
-        }
-        E.cams = std::move(b);
-    } catch (...) {}   // not readable: the game's (Convert all says what is wrong with it)
+    E.bad[4].clear();
+    if (!lay(room_mods_dir(*L.c.file) / "cameras.json", E.cams)) part_bad(E, 4, "cameras.json", std::string());   // the work folder's; (S182) told
 }
 
 bool App::cams_save(Loaded& L, const fs::path& dir) {
     RoomEdit& E = L.ed;
-    std::error_code ec;
-    if (E.cams == E.cams_orig) { fs::remove(dir / "cameras.json", ec); return true; }   // as in the game: the file leaves mods
+    if (E.cams == E.cams_orig) return remove_gone(dir / "cameras.json");   // as in the game: the file leaves mods
     std::vector<CameraRec> recs(E.cams.size() / kRec);
     for (size_t i = 0; i < recs.size(); i++) memcpy(recs[i].raw, &E.cams[i * kRec], kRec);
-    return write_text(dir / "cameras.json", room_cameras_json(L.c.file->stem, recs).dump(1));
+    return write_text(dir / "cameras.json", room_cameras_json(L.c.file->stem, recs).dump(1), WF_DISK);
 }
 
 std::vector<CameraRec> App::cams_now(const FileContent& c) {
@@ -906,7 +870,179 @@ void App::cams_look(Loaded& L, int r) {
     view_walk_ = false;   // (S37u) as a camera picked from the list
 }
 
-void App::cams_regina_step(Loaded& L, bool apply) {
+// 29.12.2026 (S205): her camera there at once
+void App::cams_reg_put(const float e[3], const float t[3]) {
+    memcpy(cams_reg_cam_, e, 3 * sizeof(float));
+    memcpy(cams_reg_cam_ + 3, t, 3 * sizeof(float));
+    memcpy(cams_reg_to_, cams_reg_cam_, sizeof cams_reg_to_);
+    cams_reg_cam_ok_ = true;
+    cams_glide_.on = false;
+}
+
+// 29.12.2026 (S205): a camera comes on (func_80026B14) - its record p with the bit 0x40 (nullptr: she did not walk there): from where the camera
+// is now, on its way over too, at that record's speeds; else it cuts. DCME_CAM_GLIDE=0: they all cut (checks)
+void App::cams_glide_start(const uint8_t* p) {
+    static const char* const off = std::getenv("DCME_CAM_GLIDE");
+    CamGlide& g = cams_glide_;
+    g.on = p && (p[1] & 0x40) && !(off && *off == '0');
+    if (!g.on) return;
+    for (int k = 0; k < 2; k++) {   // 0 its eye, 1 its target
+        g.go[k] = true;
+        g.spd[k] = p[37 - k];
+        g.acc[k] = p[39 - k];
+    }
+    for (int k = 0; k < 6; k++) g.at[k] = cams_reg_cam_[k];
+    g.part = g.gone = 0;
+}
+
+// (S205) each frame after her walk, whether she goes on or stands: the ticks of a camera on its way; between two of them as far as the
+// next one's step has come. Its place may go on with her (a camera that follows her): the point that is there goes with it. Another
+// camera picked, the ME camera, another room or page: none
+void App::cams_glide_run(const FileContent& c) {
+    CamGlide& g = cams_glide_;
+    if (!g.on) return;
+    const bool hers = cams_reg_f_ == c.file && !view_regina_ && view_cam_ == cams_reg_cam_rec_ && (sel_.k == K_CAMS ? cams_regina_ && !cams_reg_drag_ : view_walk_);
+    if (!hers) {
+        g.on = false;
+        return;
+    }
+    double to[6];
+    for (int k = 0; k < 6; k++) to[k] = cams_reg_to_[k];
+    const float ticks = std::clamp(ImGui::GetIO().DeltaTime, 0.0f, 0.1f) * 30.0f;
+    g.part += ticks;
+    g.gone += ticks;
+    for (; g.part >= 1; g.part -= 1)
+        for (int k = 0; k < 2; k++)
+            if (g.go[k] && vm_cam_glide(g.at + k * 3, to + k * 3, g.spd[k], g.acc[k])) g.go[k] = false;
+    for (int k = 0; k < 2; k++) {
+        double n[3] = {to[k * 3], to[k * 3 + 1], to[k * 3 + 2]};
+        if (g.go[k]) {
+            const double* a = g.at + k * 3;
+            int s = g.spd[k];
+            memcpy(n, a, sizeof n);
+            vm_cam_glide(n, to + k * 3, s, g.acc[k]);
+            for (int i = 0; i < 3; i++) n[i] = a[i] + (n[i] - a[i]) * g.part;
+        }
+        for (int i = 0; i < 3; i++) cams_reg_cam_[k * 3 + i] = (float)n[i];
+    }
+    g.on = g.go[0] || g.go[1];
+    cams_regina_look();
+}
+
+// checks (S205): DCME_PROBE_CAM_GLIDE with --shot, a room's Edit Mesh - for each record of the room a place in its zone and the nearest one
+// in the zone of a record of another camera with no wall between: she stands there, W takes her over; from the change on each frame the
+// ticks gone, the left view's eye and target, their place by the record and her feet - <shot>.glide.txt (the game's own arithmetic over it:
+// outside). The records that go over first, at most 24; the first of them stands as the camera changes, the next walks on, by turns
+void App::cams_glide_probe(Loaded& L) {
+    struct Way { int from = -1, to = -1; float a[3] = {0, 0, 0}, b[3] = {0, 0, 0}, d = 1e9f; };
+    static std::vector<Way> ways;
+    static std::string log;
+    static size_t w = 0;
+    static int at = 0, t = 0, was = -1;
+    int& step = cams_glide_step_;
+    if (step >= 100) return;
+    if (step < 0) step = 0;
+    ImGuiIO& io = ImGui::GetIO();
+    auto say = [&](const std::string& s) { log += s + "\n"; };
+    auto end = [&]() {
+        say("END");
+        write_text(u8path(shot_path + ".glide.txt"), log);
+        io.AddKeyEvent(ImGuiKey_W, false);
+        step = 100;
+    };
+    if (step == 0) {
+        if (frame_no < 60 || sel_.k != K_DISPLAY || !cam_pane_ || !L.ed.loaded) {
+            if (ImGui::GetTime() > 120) say("the room did not come"), end();
+            return;
+        }
+        const Bytes& b = L.ed.cams;
+        const int ph = cams_phase(L);
+        Collision own;
+        const Collision* cc = L.ed.coll.size() >= 272 && parse_collision(L.ed.coll, 0, 0, (uint32_t)L.ed.coll.size(), own) ? &own : nullptr;
+        std::vector<std::array<float, 3>> spots;   // the floor in steps of 250 mm where a camera's zone is, and the record there
+        std::vector<int> of;
+        for (int r = 0; r < nrec(b); r++) {
+            const uint8_t* p = rec(b, r);
+            if (zone_flat(p) || p[0] == 0) continue;
+            int lo[2] = {1 << 20, 1 << 20}, hi[2] = {-(1 << 20), -(1 << 20)};
+            for (int k = 0; k < 4; k++)
+                for (int q = 0; q < 2; q++) lo[q] = std::min(lo[q], (int)s16(p + 4 + k * 4 + q * 2)), hi[q] = std::max(hi[q], (int)s16(p + 4 + k * 4 + q * 2));
+            for (int x = lo[0] + 125; x < hi[0]; x += 250)
+                for (int z = lo[1] + 125; z < hi[1]; z += 250) {
+                    float y = -425.0f * p[3];
+                    if (cc && !walk_floor(*cc, (float)x, (float)z, y, y)) continue;
+                    if (level_of(y) != p[3] || zone_pick(b, x, z, p[3], ph, -1) != r) continue;
+                    spots.push_back({(float)x, y, (float)z});
+                    of.push_back(r);
+                }
+        }
+        for (int r = 0; r < nrec(b); r++) {
+            Way v;
+            for (size_t i = 0; i < spots.size(); i++) {
+                const int num = rec(b, of[i])[2];
+                if (num == rec(b, r)[2]) continue;
+                for (size_t k = 0; k < spots.size(); k++) {
+                    const float d = hypotf(spots[i][0] - spots[k][0], spots[i][2] - spots[k][2]);
+                    if (d < 400 || d >= v.d || fabsf(spots[i][1] - spots[k][1]) > 60) continue;
+                    if (zone_pick(b, (int)spots[k][0], (int)spots[k][2], level_of(spots[k][1]), ph, num) != r) continue;
+                    if (cc && wall_stops(*cc, level_of(spots[i][1]), spots[i][0], spots[i][2], spots[k][0], spots[k][2], 200.0f)) continue;
+                    v.from = of[i], v.to = r, v.d = d;
+                    memcpy(v.a, spots[i].data(), sizeof v.a);
+                    memcpy(v.b, spots[k].data(), sizeof v.b);
+                }
+            }
+            if (v.to >= 0) ways.push_back(v);
+            else say(strfmt("none %d type %d camera %d", r, rec(b, r)[0], rec(b, r)[2]));
+        }
+        std::stable_sort(ways.begin(), ways.end(), [&](const Way& x, const Way& y) { return (rec(b, x.to)[1] & 0x40) > (rec(b, y.to)[1] & 0x40); });
+        if (ways.size() > 24) ways.resize(24);
+        say(strfmt("room %s phase %d ways %d", L.c.file->stem.c_str(), ph, (int)ways.size()));
+        w = 0;
+        step = 1;
+    }
+    if (w >= ways.size()) {
+        end();
+        return;
+    }
+    const Way& v = ways[w];
+    const uint8_t* p = rec(L.ed.cams, v.to);
+    const float yaw = atan2f(v.b[0] - v.a[0], v.b[2] - v.a[2]);
+    if (step == 1) {   // she stands in the zone she comes from
+        const float put[4] = {v.a[0], v.a[1], v.a[2], yaw};
+        door_walk_put(L, put, false);
+        at = frame_no;
+        step = 2;
+    } else if (step == 2 && frame_no - at >= 3) {
+        was = cams_reg_sub_;
+        say(strfmt("way %d from %d (type %d camera %d) to %d (type %d camera %d flags %02X speeds %d %d %d %d) %s", (int)w, cams_reg_rec_,
+                   rec(L.ed.cams, std::max(0, cams_reg_rec_))[0], was, v.to, p[0], p[2], p[1], p[36], p[37], p[38], p[39], w % 2 ? "walks on" : "stands"));
+        say("before " + strfmt("%.3f %.3f %.3f %.3f %.3f %.3f", pane_cam_[0], pane_cam_[1], pane_cam_[2], pane_cam_[3], pane_cam_[4], pane_cam_[5]));
+        io.AddKeyEvent(ImGuiKey_W, true);
+        at = frame_no;
+        t = 0;
+        step = 3;
+    } else if (step == 3 || step == 4) {
+        cams_reg_yaw_ = atan2f(v.b[0] - cams_reg_[0], v.b[2] - cams_reg_[2]);
+        if (step == 3 && cams_reg_sub_ != was) step = 4, at = frame_no;   // the camera changed in this frame
+        if (step == 4) {
+            t++;
+            if (t == 1 && w % 2 == 0) io.AddKeyEvent(ImGuiKey_W, false);
+            if (t == 1) say("from " + strfmt("%.3f %.3f %.3f %.3f %.3f %.3f", cams_glide_.at[0], cams_glide_.at[1], cams_glide_.at[2], cams_glide_.at[3], cams_glide_.at[4], cams_glide_.at[5]));
+            say(strfmt("f %d rec %d on %d ticks %.4f at %.3f %.3f %.3f %.3f %.3f %.3f to %.3f %.3f %.3f %.3f %.3f %.3f her %.1f %.1f %.1f", t, cams_reg_cam_rec_, (int)cams_glide_.on,
+                       cams_glide_.gone, pane_cam_[0], pane_cam_[1], pane_cam_[2], pane_cam_[3], pane_cam_[4], pane_cam_[5], cams_reg_to_[0], cams_reg_to_[1],
+                       cams_reg_to_[2], cams_reg_to_[3], cams_reg_to_[4], cams_reg_to_[5], cams_reg_[0], cams_reg_[1], cams_reg_[2]));
+            if ((p[1] & 0x40) && w < 4 && (t == 6 || t == 16 || t == 26)) snap_path = shot_path + strfmt(".w%d_%d.png", (int)w, t);
+        }
+        if ((step == 4 && !cams_glide_.on && t >= 12) || frame_no - at > 400) {
+            if (step == 3) say("no change");
+            io.AddKeyEvent(ImGuiKey_W, false);
+            w++;
+            step = 1;
+        }
+    }
+}
+
+void App::cams_regina_step(Loaded& L, bool apply, bool walk) {
     const Bytes& b = L.ed.cams;
     const int r = zone_pick(b, (int)lroundf(cams_reg_[0]), (int)lroundf(cams_reg_[2]), level_of(cams_reg_[1]), cams_phase(L), cams_reg_sub_);
     float d[3];   // her step since the last one
@@ -914,22 +1050,30 @@ void App::cams_regina_step(Loaded& L, bool apply) {
     if (r >= 0) {   // (else: in no zone of another camera - the camera stays)
         cams_reg_rec_ = r;
         cams_reg_sub_ = rec(b, r)[2];
+        cams_reg_end_ = 0;
+        memset(cams_reg_off_, 0, sizeof cams_reg_off_);
     }
     if (cams_reg_rec_ < 0 || cams_reg_rec_ >= nrec(b)) return;
     // 10.11.2026 (S37k): the camera on as the game runs it at each step of hers - a fixed one as it is, the following, turning
     // and sliding ones after her, a holding one keeps the view she came in with (some move it with her); not decoded: as it is.
     // 11.11.2026 (S37o): kept apart from the view (cams_reg_cam_) - a drag runs it at each step under a still view, the view
     // goes through it when let go
+    // 29.12.2026 (S205): that is where it goes to (cams_reg_to_); as it comes on it is there at once, or goes over (cams_glide_start)
     const uint8_t* p = rec(b, cams_reg_rec_);
     float e[3], t[3];
-    if (cam_eval(p, cams_reg_, e, t)) {
-        memcpy(cams_reg_cam_, e, sizeof e);
-        memcpy(cams_reg_cam_ + 3, t, sizeof t);
+    const bool had = cams_reg_cam_ok_, at = cam_eval(p, cams_reg_, e, t, &cams_reg_end_);
+    if (at) {
+        if (r < 0 && (p[0] == 34 || p[0] == 35)) {   // on already: its target goes with her
+            float none[3] = {0, 0, 0};
+            cam_hold_move(p, d, none, cams_reg_off_);
+        }
+        for (int k = 0; k < 3; k++) cams_reg_to_[k] = e[k], cams_reg_to_[3 + k] = t[k] + cams_reg_off_[k];
+    } else if (cam_kind(p) == CAMK_HOLD && had) cam_hold_move(p, d, cams_reg_to_, cams_reg_to_ + 3);
+    if (at || (cam_kind(p) == CAMK_HOLD && had)) {
         cams_reg_cam_ok_ = true;
         cams_reg_cam_rec_ = cams_reg_rec_;
-    } else if (cam_kind(p) == CAMK_HOLD && cams_reg_cam_ok_) {
-        cam_hold_move(p, d, cams_reg_cam_, cams_reg_cam_ + 3);
-        cams_reg_cam_rec_ = cams_reg_rec_;
+        if (r >= 0) cams_glide_start(walk && had ? p : nullptr);
+        if (!cams_glide_.on) memcpy(cams_reg_cam_, cams_reg_to_, sizeof cams_reg_cam_);
     }
     if (apply) cams_regina_look();
 }
@@ -1210,10 +1354,10 @@ void App::disp_cams(Loaded& L, const std::vector<GameCam>& gviews) {
             else if (!g.ok) t = game_cam_tip(g);
             else if (g.kind != CAMK_FIXED)
                 t = game_cam_tip(g) + "\nClick: look through it on the left, the studio's view on the right stays;\n"
-                                      "the cut in front of it, In camera N of the Marks and Hide here are its.\n" + walk;
+                                      "the cut in front of it is its, and Where: Camera N of the Marks.\n" + walk;
             else
                 t = strfmt("Click: look through it on the left, the studio's view on the right stays;\n"
-                           "the cut in front of it, In camera N of the Marks and Hide here are its. Zones: %d.\n%s\n",
+                           "the cut in front of it is its, and Where: Camera N of the Marks. Zones: %d.\n%s\n",
                            (int)g.recs.size(), walk) +
                     (edit ? "Picked: move its eye (the dot) or target (the ring) in the studio's view (Shift: height),\n"
                             "From view or its numbers here"
@@ -1600,6 +1744,7 @@ bool App::cams_viewport(const FileContent& c, bool hov, float x0, float y0, floa
             // 11.11.2026 (S37o, the player: "the drag works badly: it drifts from the mouse; at the switches between cameras it may
             // fly off to one side"): the view stays still while she is dragged, her mark where the mouse took it; the game's
             // camera rule follows her on the way, the view goes through the camera of her zone when let go
+            if (cams_glide_.on) cams_reg_put(cams_reg_to_, cams_reg_to_ + 3);   // (S205) taken on a camera's way over: it is there
             memcpy(cams_reg_back_, cams_reg_, sizeof cams_reg_);
             memcpy(cams_reg_back_ + 3, cams_reg_cam_, sizeof cams_reg_cam_);
             cams_reg_back_i_[0] = cams_reg_rec_, cams_reg_back_i_[1] = cams_reg_sub_, cams_reg_back_i_[2] = cams_reg_cam_rec_;
@@ -1642,7 +1787,7 @@ bool App::cams_viewport(const FileContent& c, bool hov, float x0, float y0, floa
         else if (rmb || (!io.WantTextInput && ImGui::IsKeyPressed(ImGuiKey_Escape, false))) {   // (S37o) back where she was
             memcpy(cams_reg_, cams_reg_back_, sizeof cams_reg_);
             memcpy(cams_reg_last_, cams_reg_back_, sizeof cams_reg_last_);
-            memcpy(cams_reg_cam_, cams_reg_back_ + 3, sizeof cams_reg_cam_);
+            cams_reg_put(cams_reg_back_ + 3, cams_reg_back_ + 6);
             cams_reg_rec_ = cams_reg_back_i_[0], cams_reg_sub_ = cams_reg_back_i_[1], cams_reg_cam_rec_ = cams_reg_back_i_[2];
             cams_reg_cam_ok_ = cams_reg_back_i_[3] != 0;
             cams_reg_drag_ = false;
@@ -1681,9 +1826,10 @@ bool App::cams_viewport(const FileContent& c, bool hov, float x0, float y0, floa
     cams_walk_go_ = cams_walk_turn_ = 0;   // (S37p) none this frame unless the arrows walk her
     cams_walk_run_ = false;
     if (cams_regina_ && !cams_reg_drag_ && !io.WantTextInput && !ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopup)) cams_regina_walk(*L, c);
+    cams_glide_run(c);   // (S205) a camera on its way over
     // F5: the Esc that cancelled a drag does nothing else
     const bool esc_free = mo.phase != MP_CANCEL && !manip_.holds() && !esc_took && !cams_reg_drag_;
-    if (cams_regina_ && esc_free && !io.WantTextInput && !ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopup) && ImGui::IsKeyPressed(ImGuiKey_Escape, false))
+    if (cams_regina_ && esc_free && !io.WantTextInput && !popup_was_ && !ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopup) && ImGui::IsKeyPressed(ImGuiKey_Escape, false))
         cams_regina_set(*L, false);
     // 01.11.2026 (batch1, review: Esc and the Edit menu's Pick none did nothing here): no camera picked; F - the picked camera's
     // eye and target in the view (not the whole room)
@@ -1735,7 +1881,7 @@ bool App::cams_viewport(const FileContent& c, bool hov, float x0, float y0, floa
 // WASD keys on her too") W, S, A, D as Up, Down, Left, Right - not with Ctrl or Alt held (the Studio's keys) nor the right
 // button (W A S D fly the view then)
 bool App::cams_regina_walk(Loaded& L, const FileContent& c) {
-    return regina_walk(L, c, nullptr, [&] { cams_regina_step(L, true); });
+    return regina_walk(L, c, nullptr, [&] { cams_regina_step(L, true, true); });
 }
 
 // 11.11.2026 (S37u): the walk above of her place cams_reg_ and way cams_reg_yaw_, for the Cameras page and the camera views of
@@ -1824,15 +1970,18 @@ void App::view_walk(Loaded& L, const FileContent& c) {
         memcpy(cams_reg_last_, cams_reg_, sizeof cams_reg_last_);
         cams_reg_rec_ = view_cam_;
         cams_reg_sub_ = p[2];
-        game_view_eye(cams_reg_cam_, cams_reg_cam_ + 3);   // the view as it is: a holding camera goes on from it (S98: the left one)
-        cams_reg_cam_ok_ = true;
+        float e[3], t[3];
+        game_view_eye(e, t);   // the view as it is: a holding camera goes on from it (S98: the left one)
+        cams_reg_put(e, t);
+        memset(cams_reg_off_, 0, sizeof cams_reg_off_);
+        cams_reg_end_ = 0;
         cams_reg_cam_rec_ = cams_reg_look_ = view_cam_;
         cams_reg_f_ = L.c.file;
         memcpy(prev, cams_reg_, sizeof prev);   // (S100) she starts here
     };
     if (!regina_walk(L, c, start, [&] {
             if (through) return;
-            if (!me) cams_regina_step(L, true);   // the camera of her zone, the view through it
+            if (!me) cams_regina_step(L, true, true);   // the camera of her zone, the view through it
             if (door_walk_step(L, prev, me)) {   // (S100) Edit Mesh: a door's zone stepped into
                 through = true;
                 memcpy(hit, cams_reg_, sizeof hit);
@@ -1954,6 +2103,8 @@ void App::door_walk_put(Loaded& L, const float at[4], bool me) {
     const Bytes& b = L.ed.cams;
     cams_reg_rec_ = cams_reg_sub_ = cams_reg_cam_rec_ = -1;
     cams_reg_cam_ok_ = false;
+    cams_reg_end_ = 0;
+    memset(cams_reg_off_, 0, sizeof cams_reg_off_);
     cams_regina_step(L, false);
     if (cams_reg_rec_ < 0) {
         const int lv = level_of(cams_reg_[1]);
@@ -1974,12 +2125,10 @@ void App::door_walk_put(Loaded& L, const float at[4], bool me) {
         }
     }
     if (cams_reg_rec_ >= 0 && !cams_reg_cam_ok_) {   // one that keeps the view she comes in with: its record's
-        const uint8_t* p = rec(b, cams_reg_rec_);
-        for (int k = 0; k < 3; k++) {
-            cams_reg_cam_[k] = (float)s16(p + 52 + k * 2);
-            cams_reg_cam_[3 + k] = (float)s16(p + 44 + k * 2);
-        }
-        cams_reg_cam_ok_ = true;
+        float e[3], t[3];
+        get3(rec(b, cams_reg_rec_), 52, e);
+        get3(rec(b, cams_reg_rec_), 44, t);
+        cams_reg_put(e, t);
         cams_reg_cam_rec_ = cams_reg_rec_;
     }
     cams_regina_look();
@@ -2781,7 +2930,9 @@ bool App::regina_stand_fig(Loaded& L, const float at[3], float yaw) {
 // from the tick it began, by its bits (1 loop, else once and its last frame held; 2 backwards; 4 double, 8 half speed; 0x20 the
 // pose of its start frame); else its kind's own, looped: Regina's 26 standing, 27 walking, 28 running, 29 back (CORE's set), a
 // person's list 0 standing, 1 walking, 2 running (people's table 0x8009D004 of the game: +4 0, +8 1, +20 2), a raptor's 5
-// walking, 23 running (g4_31_3C.md), another kind's 0; no motion found - its rest pose
+// walking, 23 running (g4_31_3C.md), another kind's 0; no motion found - its rest pose. 23.12.2026 (S188, the player in ST404:
+// "Regina stands not there at all, climbs not so"): the run has its pose as the game makes it (VmActor::posed: from pose to pose by
+// the motion's own steps, the root part carried where the motion carries it) - that one
 bool App::vm_actor_fig(Loaded& L, int k, const VmActor& a, int tick, float* top, std::string* why) {
     const FileContent* core = side_content("CORE.DAT");
     const Model* md = nullptr;
@@ -2810,6 +2961,22 @@ bool App::vm_actor_fig(Loaded& L, int k, const VmActor& a, int tick, float* top,
         }
     }
     const int nb = (int)md->bones.size();
+    if (a.posed && (int)a.ang.size() == nb * 3) {   // (S188)
+        FramePose f{};
+        f.tx = (int16_t)a.root[0];
+        f.ty = (int16_t)a.root[1];
+        f.tz = (int16_t)a.root[2];
+        f.ang = a.ang;
+        std::vector<BoneXf> bx;
+        pose_bones(*md, f, bx, true);
+        float low = 0, hi = 0;
+        fig_add(L, *md, bx, a.pos, a.yaw * 6.2831853f / 4096.0f, &low, &hi);
+        if (top) *top = hi;
+        if (why)
+            *why = strfmt("model %s (%d bones, %d polygons), the run's pose; pelvis %.0f %.0f %.0f, feet %.0f, top %.0f", who.c_str(), nb,
+                          (int)md->prims.size(), a.body[0], a.body[1], a.body[2], low - a.pos[1], hi - a.pos[1]);
+        return true;
+    }
     const FileContent* mf = nullptr;
     const MotionSet* ms = nullptr;
     const Motion* mo = nullptr;

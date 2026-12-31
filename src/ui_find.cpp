@@ -335,6 +335,7 @@ bool App::find_go_line(int line) {
 void App::find_field(float limit) {
     ImGui::SameLine();
     const float w = std::min(240.0f, limit - ImGui::GetCursorPosX());
+    find_bar_ = w >= 110;
     const char* tip = "Find in game (Ctrl+F): rooms, items, enemies, flags, texts, keypad codes and script lines; a row opens its place";
     if (w >= 110) {
         if (find_focus_) {
@@ -347,6 +348,8 @@ void App::find_field(float limit) {
             if (find_q_[0]) show_find_ = true;
         }
         if (ImGui::IsItemActivated() && find_q_[0]) show_find_ = true;
+        find_bar_at_[0] = ImGui::GetItemRectMin().x;
+        find_bar_at_[1] = ImGui::GetItemRectMax().y;
         if (ImGui::IsItemHovered() && !ImGui::IsItemActive()) ImGui::SetTooltip("%s", tip);
         return;
     }
@@ -364,17 +367,19 @@ void App::find_field(float limit) {
 void App::win_find() {
     if (!show_find_) return;
     ImGui::SetNextWindowSize(ImVec2(640, 560), ImGuiCond_FirstUseEver);
-    if (!ImGui::Begin("Find in game###gfind", &show_find_)) {
+    if (find_bar_) ImGui::SetNextWindowPos(ImVec2(find_bar_at_[0], find_bar_at_[1] + 4), ImGuiCond_FirstUseEver);   // (S187) under the field
+    if (!ImGui::Begin("Find in game###gfind", &show_find_, ImGuiWindowFlags_NoFocusOnAppearing)) {
         ImGui::End();
         return;
     }
-    if (find_focus_win_) {
-        ImGui::SetKeyboardFocusHere();
-        find_focus_win_ = false;
+    win_esc(show_find_);
+    if (!find_bar_) {   // 22.12.2026 (S187, the audit: "two fields with one text"): its own only while the bar has no room for one
+        if (find_focus_win_) ImGui::SetKeyboardFocusHere();
+        ImGui::SetNextItemWidth(-1);
+        if (ImGui::InputTextWithHint("##gfq", "Words: an item, a flag, a text, a code, a room (ST10D)...", find_q_, sizeof find_q_))
+            find_q_t_ = ImGui::GetTime();
     }
-    ImGui::SetNextItemWidth(-1);
-    if (ImGui::InputTextWithHint("##gfq", "Words: an item, a flag, a text, a code, a room (ST10D)...", find_q_, sizeof find_q_))
-        find_q_t_ = ImGui::GetTime();
+    find_focus_win_ = false;
     if (find_running_.load()) {
         ImGui::TextDisabled("Reading the game: %d / %d rooms", find_n_.load(), find_total_.load());
     } else if (!find_ix_) {

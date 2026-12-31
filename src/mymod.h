@@ -38,6 +38,9 @@ enum MmKind {
     MMK_EXE_TEXTS,    // the program's texts (other\SLUS_009\texts.json)
     MMK_FILE,         // a file of the game replaced as it is
     MMK_BASE,         // your own file of the game the build goes over (<cat>\.dcme\<NAME>.base)
+    MMK_UI,           // 15.12.2026 (S140): a picture of the studio's Interface (textures\ui\map\<id>.png): id - its element
+    MMK_UI_COLORS,    // 22.12.2026 (S187d): the colors of the map screen (textures\ui\map\colors.txt)
+    MMK_FACE,         // 25.12.2026 (S191): the contours of an animated face (characters\<id>\face_<id>.json, faces.h): f, a - the model, id - the face, b - a costume
 };
 
 struct MmRow {

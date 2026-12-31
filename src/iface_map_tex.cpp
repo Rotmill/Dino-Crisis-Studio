@@ -3,6 +3,7 @@
 // without the screen's render
 #include "iface_map.h"
 
+#include <atomic>
 #include <cstring>
 #include <iterator>
 
@@ -17,7 +18,7 @@ namespace {
 
 // pictures: the windows the screen's sprites take (func_8006AD34's parts, CORE.DAT's block 0x80180000)
 const UiTex kTexA[] = {   // 07.12.2026 (S109): a table, nothing on the heap
-    // the inventory's frame (func_80067F60: every page of the inventory; layer 3)
+    // the inventory's frame (func_80067F60: while a tab is chosen, and the pages ITEM and EQUIP; layer 3)
     {"frame_background", "Background", "Picture behind the map", "Two copies side by side; the page draws it (layer 4) and the inventory's frame "
      "too, behind every page (sprite 0x8019EAD0 at 146, 192)", 0x2D, 0x7D70, 0, 0, 160, 128, "CORE.DAT"},
     {"frame_tab_item", "Frame", "Tab ITEM", "The first of the five tabs (sprite 0x8019E210 at 252, 28)", 0x3D, 0x7D79, 192, 24, 40, 16, "CORE.DAT"},
@@ -50,22 +51,66 @@ const UiTex kTexA[] = {   // 07.12.2026 (S109): a table, nothing on the heap
     // marks on the map (func_8006D848)
     {"mark_save", "Marks", "Save point", "On the map (a room with a save point, once visited: command 9) and in the legend; tinted (color Save point tint; sprite 0x8019F1D0)",
      0x2D, 0x7D78, 232, 0, 8, 8, "CORE.DAT"},
-    {"mark_destination", "Marks", "Destination mark", "A dot where to go, as the story asks (sprite 0x8019F1D8: one of four places)", 0x2D, 0x7D78, 232, 8, 8, 8, "CORE.DAT"},
+    {"mark_destination", "Marks", "Destination dot", "Dr. Kirk's place, in one of four rooms: drawn only when the item Pulse Receiver opens the map (sprite 0x8019F1D8)", 0x2D, 0x7D78, 232, 8, 8, 8, "CORE.DAT"},
     // the letters (func_80067D2C)
     {"letters", "Letters", "Letters (font)", "The game's letters, a 16 x 16 cell each: every text of the game - here the floor's name. Its words: All texts (messages 0x110..0x116)",
      0x2C, 0x7E30, 0, 0, 256, 256, "CORE.DAT"},
 };
 
+// 16.12.2026 (S150): the items' icons, in the order of their numbers (descriptors 0x8019EB00.. of the table 0x8001948C)
+const UiTex kIconA[] = {
+    {"icon_shotgun", "Icons", "Shotgun", "The shotguns' icon in the inventory's lists; the ME weapon switch draws it too", 0x2D, 0x7D72, 176, 16, 16, 16, "CORE.DAT"},   // 0
+    {"icon_handgun", "Icons", "Handgun", "The handguns' icon in the inventory's lists; the ME weapon switch draws it too", 0x2D, 0x7D72, 192, 16, 16, 16, "CORE.DAT"},   // 1
+    {"icon_grenade_gun", "Icons", "Grenade gun", "The grenade guns' icon in the inventory's lists; the ME weapon switch draws it too", 0x2D, 0x7D72, 208, 16, 16, 16, "CORE.DAT"},   // 2
+    {"icon_parts", "Icons", "Weapon parts", "The weapons' parts (stocks, sights, slides, the grenade gun's parts) in the inventory's lists", 0x2D, 0x7D72, 224, 32, 16, 16, "CORE.DAT"},   // 3
+    {"icon_grenades", "Icons", "Grenades", "The grenades' icon in the inventory's lists; the ME ammo plate draws it too", 0x2D, 0x7D72, 224, 16, 16, 16, "CORE.DAT"},   // 4
+    {"icon_bullets", "Icons", "Bullets", "The handgun bullets' icon in the inventory's lists; the ME ammo plate draws it too", 0x2D, 0x7D72, 240, 16, 16, 16, "CORE.DAT"},   // 5
+    {"icon_shells", "Icons", "Shells", "The shotgun shells' icon in the inventory's lists; the ME ammo plate draws it too", 0x2D, 0x7D72, 176, 32, 16, 16, "CORE.DAT"},   // 6
+    {"icon_med", "Icons", "Med kit", "Hemostat, the Med. Paks, Resuscitation: their icon in the inventory's lists", 0x2D, 0x7D72, 192, 32, 16, 16, "CORE.DAT"},   // 7
+    {"icon_aid", "Icons", "Aid", "The mixing aids (An. Aid, Recovery Aid, Intensifier, Multiplier) in the inventory's lists", 0x2D, 0x7D72, 208, 32, 16, 16, "CORE.DAT"},   // 8
+    {"icon_key", "Icons", "Key", "The game draws it in a list of the inventory (func_8006CAA4) next to the keys", 0x2D, 0x7D72, 240, 32, 16, 16, "CORE.DAT"},   // 9
+    {"icon_ex", "Icons", "EX", "The game draws it in the same list (func_8006CAA4) next to the other items", 0x2D, 0x7D72, 200, 48, 16, 16, "CORE.DAT"},   // 10
+    {"icon_darts", "Icons", "Darts", "The darts' icon in the inventory's lists; the ME ammo plate draws it too", 0x2D, 0x7D72, 216, 48, 16, 16, "CORE.DAT"},   // 11
+};
+
 }  // namespace
+
+// 25.12.2026 (S191): the pictures as the image open draws them (iface_map.cpp, ui_map_open); none - USA v1.1's, kTexA. A list once set
+// stays in memory: a pointer into it is good after another image is open
+static std::atomic<const std::vector<UiTex>*> g_disc_pics{nullptr};
 
 // the studio's list of them (made at its first use: the texture pack import never asks for it)
 const std::vector<UiTex>& ui_map_textures() {
     static const std::vector<UiTex> v(std::begin(kTexA), std::end(kTexA));
-    return v;
+    const std::vector<UiTex>* p = g_disc_pics.load();
+    return p ? *p : v;
+}
+void ui_map_textures_set(std::vector<UiTex> list) {
+    g_disc_pics.store(list.empty() ? nullptr : new std::vector<UiTex>(std::move(list)));
+}
+std::string ui_pic_of(const std::string& id) {
+    const size_t n = id.size();
+    return n > 2 && id[n - 2] == '_' && id[n - 1] >= '2' && id[n - 1] <= '9' ? id.substr(0, n - 2) : id;
 }
 const UiTex* ui_map_texture(const std::string& id) {
     for (auto& t : ui_map_textures()) if (id == t.id) return &t;
     return nullptr;
+}
+const std::vector<UiTex>& ui_icon_textures() {
+    static const std::vector<UiTex> v(std::begin(kIconA), std::end(kIconA));
+    return v;
+}
+const UiTex* ui_icon_texture(const std::string& id) {
+    for (auto& t : ui_icon_textures()) if (id == t.id) return &t;
+    return nullptr;
+}
+const UiTex* ui_any_texture(const std::string& id) {
+    const UiTex* t = ui_map_texture(id);
+    return t ? t : ui_icon_texture(id);
+}
+int ui_icon_number(const std::string& id) {
+    for (size_t i = 0; i < std::size(kIconA); i++) if (id == kIconA[i].id) return (int)i;
+    return -1;
 }
 
 void ui_tex_pixels(const Vram& v, const UiTex& t, std::vector<uint32_t>& rgba_out) {
@@ -99,34 +144,47 @@ bool ui_map_vram(Disc& d, Vram& v, RamBlock& core, std::string* why) {
 }
 
 fs::path ui_map_dir(const fs::path& mods) { return mods / "textures" / "ui" / "map"; }
+fs::path ui_icons_dir(const fs::path& mods) { return mods / "textures" / "ui" / "icons"; }
+fs::path ui_tex_dir(const fs::path& mods, const std::string& id) { return ui_icon_texture(id) ? ui_icons_dir(mods) : ui_map_dir(mods); }
 
 int ui_map_index_lines(Disc& d, const fs::path& mods, std::string& lines, std::vector<std::string>& notes) {
-    const fs::path dir = ui_map_dir(mods);
+    // 16.12.2026 (S150): the items' icons too - textures\ui\icons, lines "ui/icons/<id>.png" (the map's as before)
+    struct Set { fs::path dir; const UiTex* t; size_t n; const char* sub; };
+    const std::vector<UiTex>* own = g_disc_pics.load();   // (S191) the disc's windows
+    const Set sets[] = {{ui_map_dir(mods), own ? own->data() : kTexA, own ? own->size() : std::size(kTexA), "map"},
+                        {ui_icons_dir(mods), kIconA, std::size(kIconA), "icons"}};
     std::error_code ec;
-    if (!fs::is_directory(dir, ec)) return 0;
+    bool any = false;
+    for (const Set& s : sets) any = any || fs::is_directory(s.dir, ec);
+    if (!any) return 0;
     Vram v;
     RamBlock core;
     std::string why;
     if (!ui_map_vram(d, v, core, &why) && !d.find("CORE.DAT")) {   // the keys need only the video memory
-        notes.push_back("textures\\ui\\map: " + why);
+        notes.push_back("textures\\ui: " + why);
         return 0;
     }
     int n = 0;
-    for (auto& t : kTexA) {
-        const fs::path p = dir / (std::string(t.id) + ".png");
-        if (!fs::is_regular_file(p, ec)) continue;
-        std::vector<uint32_t> px;
-        ui_tex_pixels(v, t, px);
-        if (png_same_pixels(p, t.w, t.h, px)) continue;   // as the game's: nothing to replace
-        int w = 0, h = 0, c = 0;
-        if (!stbi_info(path_u8(p).c_str(), &w, &h, &c)) {
-            notes.push_back(std::string("textures\\ui\\map\\") + t.id + ".png: not a readable PNG, skipped");
-            continue;
+    for (const Set& s : sets) {
+        if (!fs::is_directory(s.dir, ec)) continue;
+        for (size_t i = 0; i < s.n; i++) {
+            const UiTex& t = s.t[i];
+            const fs::path p = s.dir / (std::string(t.id) + ".png");
+            if (!fs::is_regular_file(p, ec)) continue;
+            std::vector<uint32_t> px;
+            ui_tex_pixels(v, t, px);
+            if (png_same_pixels(p, t.w, t.h, px)) continue;   // as the game's: nothing to replace
+            int w = 0, h = 0, c = 0;
+            if (!stbi_info(path_u8(p).c_str(), &w, &h, &c)) {
+                notes.push_back(std::string("textures\\ui\\") + s.sub + "\\" + t.id + ".png: not a readable PNG, skipped");
+                continue;
+            }
+            const int cx = clut_x(t.clut), cy = clut_y(t.clut), u1 = t.u + t.w - 1, v1 = t.v + t.h - 1;
+            const uint64_t key = texture_window_key(v, t.tpage, cx, cy, t.u, t.v, u1, v1);
+            lines += strfmt("%03x %d %d %d %d %d %d %016llx ui/%s/%s.png\n", t.tpage & 0x19F, cx, cy, t.u, t.v, u1, v1, (unsigned long long)key,
+                            s.sub, t.id);
+            n++;
         }
-        const int cx = clut_x(t.clut), cy = clut_y(t.clut), u1 = t.u + t.w - 1, v1 = t.v + t.h - 1;
-        const uint64_t key = texture_window_key(v, t.tpage, cx, cy, t.u, t.v, u1, v1);
-        lines += strfmt("%03x %d %d %d %d %d %d %016llx ui/map/%s.png\n", t.tpage & 0x19F, cx, cy, t.u, t.v, u1, v1, (unsigned long long)key, t.id);
-        n++;
     }
     return n;
 }
@@ -138,20 +196,8 @@ void convert_ui_textures(Disc& d, const fs::path& mods, ConvertReport& rep, Expo
     const int n = ui_map_index_lines(d, mods, lines, notes);
     for (auto& s : notes) rep.lines.push_back(s);
     if (!n) return;
-    const fs::path idx = mods / "textures" / "index.txt";
-    std::string t;
-    Bytes b;
-    if (read_file(idx, b)) t.assign(b.begin(), b.end());   // convert_textures wrote it just now (or there was nothing to write)
-    if (t.empty()) t = "# Dino Crisis ME Studio: textures from PNG (page, palette x y, window u0 v0 u1 v1, content key, picture)\n";
-    if (t.back() != '\n') t += '\n';
-    std::error_code ec;
-    fs::create_directories(idx.parent_path(), ec);
-    if (!write_text(idx, t + lines)) {
-        rep.lines.push_back("textures: cannot write " + path_u8(idx));
-        rep.errors++;
-        return;
-    }
-    rep.lines.push_back(strfmt("interface: %d changed pictures of the map screen (textures\\ui\\map)", n));
+    if (!tex_index_append(mods, lines, rep)) return;
+    rep.lines.push_back(strfmt("interface: %d changed pictures of the map screen and the item icons (textures\\ui)", n));
     rep.built++;
 }
 
